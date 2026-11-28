@@ -2,6 +2,16 @@
 
 All notable changes to **PBLang** are documented in this file.
 
+## [`5.4.2`] — 2026-11-28 (Android 12–16 Installable Dual-Signed `JAR v1` + AOSP `APK Signature Scheme v2` `0x7109871A` APK Emitter, `android:exported="true"`, Sorted AXML & Complete `resources.arsc`)
+
+- **Android 12–16 Valid & Cryptographically Signed APK Builder (`stdlib/native/mobile_native_ios_android.sapp`)**:
+  - Added mandatory **`android:exported="true"` (`0x01010010`, `TYPE_INT_BOOLEAN`)** on launcher `<activity>` for `targetSdkVersion = 34` (Android 12–16 `PackageParser` requirement) and sorted `RES_XML_RESOURCE_MAP_TYPE` + element attributes in strictly ascending Android resource ID order (`0x01010001..0x01010270`).
+  - Upgraded `build_android_resources_arsc` with full `ResTable_typeSpec` (`0x0202`) + `ResTable_type` (`0x0201`) chunks for `string/app_name` (`0x7F010000`).
+  - Implemented **Dual Cryptographic APK Signing** in pure `PBLang`:
+    1. **JAR Signature Scheme v1** (`META-INF/MANIFEST.MF`, `META-INF/CERT.SF` with `X-Android-APK-Signed: 2`, and `META-INF/CERT.RSA` PKCS#7/CMS SignedData DER using RSA-2048 SHA-256, ordered first for clean `JarFile` + `JarInputStream` verification via `jarsigner -verify`), and
+    2. **AOSP APK Signature Scheme v2 (`0x7109871A` + `APK Sig Block 42`)** with exact 1 MiB chunked SHA-256 content digests (`0x0103`), RSA-2048 PKCS#1 v1.5 signature, X.509 DER certificate, and SPKI public key, plus an independent `verify_android_apk_v2` structural, digest, and RSA-2048 signature verifier.
+  - Enforced `android:exported="true"`, JAR v1, and APK Signature Scheme v2 verification inside `tools/build_universal_devices.sapp` on every universal device release build.
+
 ## [`5.4.1`] — 2026-11-20 (100% Pure-`PBLang` Sovereign UEFI/BIOS, Quantum Cryo-FPGA & Multi-Architecture Firmware Guardian + Anti-Bricking Recovery + Dynamic CI Version Checks)
 
 - **Sovereign UEFI/BIOS, Quantum & Multi-Architecture Firmware Guardian (`stdlib/os/uefi_bios_firmware_guardian.sapp`)**:
