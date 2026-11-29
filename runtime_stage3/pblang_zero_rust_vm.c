@@ -39,7 +39,17 @@
 #include <sys/resource.h>
 #endif
 
-#define PBLANG_ZR_VERSION_STR "pblang 5.4.2 (sovereign zero-rust runtime; compat 1.5.0)"
+#define PBLANG_ZR_VERSION_STR "pblang 5.4.3 (sovereign zero-rust runtime; compat 1.5.0)"
+
+static bool zr_stdin_is_tty(void) {
+#if defined(__wasi__)
+    return false;
+#elif defined(_WIN32)
+    return _isatty(_fileno(stdin)) != 0;
+#else
+    return isatty(STDIN_FILENO) != 0;
+#endif
+}
 
 static void zr_print_version(void) {
     printf("%s\n", PBLANG_ZR_VERSION_STR);
@@ -1122,17 +1132,14 @@ static int zr_brace_balance(const char *s) {
     return bal;
 }
 
-static int zr_cmd_repl(const char *self_exe, int argc, char **argv) {
-    const char *stdlib_ov = NULL;
-    bool quiet_banner = false;
-    for (int i = 0; i < argc; i++) {
-        if (strcmp(argv[i], "--stdlib") == 0 && i + 1 < argc) stdlib_ov = argv[++i];
-        else if (strcmp(argv[i], "-q") == 0 || strcmp(argv[i], "--quiet") == 0) quiet_banner = true;
-    }
-
+static int zr_cmd_repl_with_caps(const char *self_exe, const ZrCaps *init_caps, const char *stdlib_ov, bool quiet_banner) {
     PbVM vm;
     vm_init(&vm);
-    zr_caps_allow_all(&vm.caps);
+    if (init_caps) {
+        vm.caps = *init_caps;
+    } else {
+        zr_caps_allow_all(&vm.caps);
+    }
     zr_configure_vm_paths(&vm, self_exe, "<repl>", stdlib_ov);
     zr_populate_polyglot_globals(&vm, vm.globals, NULL);
 
@@ -1255,6 +1262,25 @@ static int zr_cmd_repl(const char *self_exe, int argc, char **argv) {
     zr_buf_free(&acc);
     vm_free(&vm);
     return 0;
+}
+
+static int zr_cmd_repl(const char *self_exe, int argc, char **argv) {
+    const char *stdlib_ov = NULL;
+    bool quiet_banner = false;
+    ZrCaps rcaps;
+    zr_caps_allow_all(&rcaps);
+    bool sb = false;
+    const char *sb_env = getenv("PBLANG_SANDBOX");
+    if (sb_env && strcmp(sb_env, "1") == 0) {
+        zr_caps_init_default(&rcaps);
+        sb = true;
+    }
+    for (int i = 0; i < argc; i++) {
+        if (zr_is_cap_flag(argv[i])) zr_apply_cap_flag(&rcaps, &sb, argv[i]);
+        else if (strcmp(argv[i], "--stdlib") == 0 && i + 1 < argc) stdlib_ov = argv[++i];
+        else if (strcmp(argv[i], "-q") == 0 || strcmp(argv[i], "--quiet") == 0) quiet_banner = true;
+    }
+    return zr_cmd_repl_with_caps(self_exe, &rcaps, stdlib_ov, quiet_banner);
 }
 
 /* ---- `pblang fmt [--write] [--check] <files...>` ---- */
@@ -2802,6 +2828,11 @@ int main(int argc, char **argv) {
     }
 
     if (argc < 2) {
+        if (zr_stdin_is_tty()) {
+            int rc = zr_cmd_repl(self_exe, 0, NULL);
+            free(self_exe);
+            return rc;
+        }
         zr_print_help(argc > 0 ? argv[0] : "pblang");
         free(self_exe);
         return 0;
@@ -3094,7 +3125,12 @@ int main(int argc, char **argv) {
     }
 
     if (!target_file) {
-        fprintf(stderr, "Error: missing script path (try `pblang --help`)\n");
+        if (strcmp(sub, "run") != 0 && zr_stdin_is_tty()) {
+            int rc = zr_cmd_repl_with_caps(self_exe, &caps, stdlib_override, false);
+            free(self_exe);
+            return rc;
+        }
+        fprintf(stderr, "Error: missing script path (use `pblang repl` for interactive VM mode, or `pblang --help`)\n");
         free(self_exe);
         return 1;
     }

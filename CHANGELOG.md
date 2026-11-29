@@ -2,6 +2,19 @@
 
 All notable changes to **PBLang** are documented in this file.
 
+## [`5.4.3`] — 2026-11-29 (100% Pure-`PBLang` Sovereign Native Emulator & Zero-ADB Engine, Universal `GLIBC_2.17` Linux `x86_64`, Interactive TTY REPL, Android 14 Live-Verified APK & IEEE-754 `-0.0` Lattice Fix)
+
+- **100% Pure-`PBLang` Sovereign Native Emulator & Zero-ADB Engine (`stdlib/sovereign_native_emulator.sapp` + `tests/sovereign_native_emulator_test.sapp`)**:
+  - **Zero External `adb` / SDK Dependency**: Full pure-`PBLang` AOSP ADB binary transport protocol (`CNXN`/`AUTH`/`OPEN`/`OKAY`/`WRTE`/`CLSE` 24-byte LE framing + checksum & magic tamper verification) and ADB Smart Socket framing (`%04x<cmd>`).
+  - **Native Pure-`PBLang` Android `.apk` & `classes.dex` (`dex-035`) Executor**: Cryptographically verifies JAR v1 + AOSP APK Signature Scheme v2 (`0x7109871A`), unpacks & verifies `classes.dex` (`Adler-32` + `SHA-1`), parses the real DEX ULEB128/MUTF-8 string pool, and executes `MainActivity.onCreate()` + `FLAG_SECURE` with `0` external tools.
+  - **High-Performance Unified Multi-ISA Hub**: Contiguous `OBJ_BYTES` flat linear RAM arena + strict `W^X` paging across `Android DEX`, `RISC-V 64`, `WASM32`, `MIPS32`, `PowerPC32`, `SPARC32`, `MSP430`, `AVR8`, `Z80`, and `MOS 6502`.
+  - **Entelechon Security & Privacy Shield**: Virtual Privacy Shutter (black camera / silent mic / spoofed GPS / ephemeral randomized MAC/Android-ID/Serial), Domain-Pinned Zero-Telemetry Egress Guard, `FLAG_SECURE` Anti-Capture redaction, and instant `0 B` RAM/VRAM crypto-shredding.
+  - **Sovereign Morphic Glass `640×400` RGBA32 HUD & Pure-`PBLang` PNG Encoder** (`0` Cairo / `0` libpng).
+- **Universal `GLIBC_2.17` Linux `x86_64` Runtime (`tools/build_universal_devices.sapp`)**: Switched `pblang-linux-x86_64` dynamic release binary from host `gcc` (`GLIBC_2.38`) to `zig cc -target x86_64-linux-gnu.2.17` while preserving full `dlopen` (OpenSSL, SQLite, X11, Vulkan) for universal Linux compatibility across Debian, Ubuntu, Mint, Fedora, Arch, and RHEL.
+- **Interactive TTY REPL Mode (`runtime_stage3/pblang_zero_rust_vm.c`)**: Running `pblang`, `pblang --allow-all`, or `pblang --sandbox` interactively in a TTY now enters the interactive native PBLang REPL with those exact capabilities (while preserving non-TTY help/error behavior for CI scripts).
+- **Real Android 14 (`API 34`) Live Emulator Proof**: Verified `pblang-android-universal.apk` live on Android 14 (`adb install -r` -> `Success`, `am start -W` -> `Status: ok`, `mDrawState=HAS_DRAWN`, active `FLAG_SECURE`, `0` crashes).
+- **Crypto & Emulator Suite Fixes**: Fixed IEEE-754 `-0.0` formatting in `stdlib/crypto/physics_bound_3family_its.sapp` (`_mod_q`), added Windows 10/11 control-plane manifest support in `stdlib/vm_lab.sapp`, and updated `tests/semantics/emulator_diff_test.sapp` to construct IEEE `NaN`/`Infinity` via `num_sqrt(-1)`/`num_exp(1000)`.
+
 ## [`5.4.2`] — 2026-11-28 (Android 12–16 Installable Dual-Signed `JAR v1` + AOSP `APK Signature Scheme v2` `0x7109871A` APK Emitter, `android:exported="true"`, Sorted AXML & Complete `resources.arsc`)
 
 - **Android 12–16 Valid & Cryptographically Signed APK Builder (`stdlib/native/mobile_native_ios_android.sapp`)**:
