@@ -350,21 +350,36 @@ fn adler32_bytes(bytes, start_off = 0) {
     return b * 65536 + a;
 }
 
+fn _make_crc32_table() {
+    let tbl = [];
+    let n = 0;
+    while n < 256 {
+        let c = n;
+        let k = 0;
+        while k < 8 {
+            if bit_and(c, 1) != 0 {
+                c = bit_xor(bit_shr(c, 1), 0xEDB88320);
+            } else {
+                c = bit_shr(c, 1);
+            }
+            k = k + 1;
+        }
+        array_push(tbl, c);
+        n = n + 1;
+    }
+    return tbl;
+}
+
+let _CRC32_TBL = _make_crc32_table();
+
 // crc32_bytes(bytes) -> unsigned 32-bit IEEE 802.3 CRC-32 checksum.
 fn crc32_bytes(bytes) {
     let crc = _MASK32;
     let i = 0;
-    while i < len(bytes) {
-        crc = bit_xor(crc, bit_and(bytes[i], 255));
-        let bit_idx = 0;
-        while bit_idx < 8 {
-            if bit_and(crc, 1) != 0 {
-                crc = bit_xor(bit_shr(crc, 1), 0xEDB88320);
-            } else {
-                crc = bit_shr(crc, 1);
-            }
-            bit_idx = bit_idx + 1;
-        }
+    let n = len(bytes);
+    while i < n {
+        let idx = bit_and(bit_xor(crc, bit_and(bytes[i], 255)), 255);
+        crc = bit_xor(bit_shr(crc, 8), _CRC32_TBL[idx]);
         i = i + 1;
     }
     return bit_and(bit_xor(crc, _MASK32), _MASK32);
@@ -964,7 +979,7 @@ fn verify_android_dex(dex_bytes) {
         }
         let dec_s = bytes_to_str(sb);
         if dec_s == "Landroid/view/Window;" { has_win_desc = true; }
-        if dec_s == "setFlags" { has_set_flags = true; }
+        if dec_s == "setFlags" or dec_s == "addFlags" { has_set_flags = true; }
         array_push(decoded_raw, sb);
         array_push(decoded_strings, dec_s);
         i = i + 1;
@@ -982,49 +997,96 @@ fn verify_android_dex(dex_bytes) {
     let r1 = _read_uleb128(dex_bytes, r0.next_off);
     let r2 = _read_uleb128(dex_bytes, r1.next_off);
     let r3 = _read_uleb128(dex_bytes, r2.next_off);
-    if r2.value != 1 or r3.value != 1 {
-        return map{ ok: false, error: "expected 1 direct (<init>) and 1 virtual (onCreate) method" };
+    if r2.value < 1 or r3.value < 1 {
+        return map{ ok: false, error: "expected at least 1 direct (<init>) and 1 virtual method" };
     }
-    let dm_id = _read_uleb128(dex_bytes, r3.next_off);
+    let cur_off = r3.next_off;
+    let fi_skip = 0;
+    while fi_skip < r0.value + r1.value {
+        let f_id = _read_uleb128(dex_bytes, cur_off);
+        let f_acc = _read_uleb128(dex_bytes, f_id.next_off);
+        cur_off = f_acc.next_off;
+        fi_skip = fi_skip + 1;
+    }
+
+    let dm_id = _read_uleb128(dex_bytes, cur_off);
     let dm_acc = _read_uleb128(dex_bytes, dm_id.next_off);
     let dm_code = _read_uleb128(dex_bytes, dm_acc.next_off);
-    let vm_id = _read_uleb128(dex_bytes, dm_code.next_off);
-    let vm_acc = _read_uleb128(dex_bytes, vm_id.next_off);
-    let vm_code = _read_uleb128(dex_bytes, vm_acc.next_off);
+    cur_off = dm_code.next_off;
+    let dm_skip = 1;
+    while dm_skip < r2.value {
+        let x1 = _read_uleb128(dex_bytes, cur_off);
+        let x2 = _read_uleb128(dex_bytes, x1.next_off);
+        let x3 = _read_uleb128(dex_bytes, x2.next_off);
+        cur_off = x3.next_off;
+        dm_skip = dm_skip + 1;
+    }
 
     let init_insns_units = _read_u32_le(dex_bytes, dm_code.value + 12);
     let init_op0 = dex_bytes[dm_code.value + 16];
     let init_op_end = dex_bytes[dm_code.value + 16 + (init_insns_units - 1) * 2];
 
-    let oncreate_insns_units = _read_u32_le(dex_bytes, vm_code.value + 12);
-    let oc_base = vm_code.value + 16;
-    let oc_op_super = dex_bytes[oc_base]; // 0x6F invoke-super
     let flag_secure_present = false;
-    let tail_off = oc_base + 6;
-    if oncreate_insns_units == 26 and oc_base + 52 <= len(dex_bytes) {
-        let op_getwin = dex_bytes[oc_base + 6];
-        let op_moveres = dex_bytes[oc_base + 12];
-        let op_const16 = dex_bytes[oc_base + 14];
-        let imm_flag = _read_u16_le(dex_bytes, oc_base + 16);
-        let op_setflags = dex_bytes[oc_base + 18];
-        if op_getwin == 0x6E and op_moveres == 0x0C and op_const16 == 0x13 and imm_flag == 0x2000 and op_setflags == 0x6E and has_win_desc and has_set_flags {
-            flag_secure_present = true;
-            tail_off = oc_base + 24;
+    let oncreate_insns_units = 0;
+    let opcodes_valid = (init_op0 == 0x70 and init_op_end == 0x0E);
+
+    if r3.value == 1 and r1.value == 0 {
+        let vm_id = _read_uleb128(dex_bytes, cur_off);
+        let vm_acc = _read_uleb128(dex_bytes, vm_id.next_off);
+        let vm_code = _read_uleb128(dex_bytes, vm_acc.next_off);
+        oncreate_insns_units = _read_u32_le(dex_bytes, vm_code.value + 12);
+        let oc_base = vm_code.value + 16;
+        let oc_op_super = dex_bytes[oc_base];
+        let tail_off = oc_base + 6;
+        if oncreate_insns_units == 26 and oc_base + 52 <= len(dex_bytes) {
+            let op_getwin = dex_bytes[oc_base + 6];
+            let op_moveres = dex_bytes[oc_base + 12];
+            let op_const16 = dex_bytes[oc_base + 14];
+            let imm_flag = _read_u16_le(dex_bytes, oc_base + 16);
+            let op_setflags = dex_bytes[oc_base + 18];
+            if op_getwin == 0x6E and op_moveres == 0x0C and op_const16 == 0x13 and imm_flag == 0x2000 and op_setflags == 0x6E and has_win_desc and has_set_flags {
+                flag_secure_present = true;
+                tail_off = oc_base + 24;
+            }
+        }
+        if tail_off + 28 > len(dex_bytes) {
+            return map{ ok: false, error: "truncated onCreate bytecode sequence" };
+        }
+        let oc_op_new = dex_bytes[tail_off];
+        let oc_op_init = dex_bytes[tail_off + 4];
+        let oc_op_const = dex_bytes[tail_off + 10];
+        let oc_op_settxt = dex_bytes[tail_off + 14];
+        let oc_op_setcv = dex_bytes[tail_off + 20];
+        let oc_op_ret = dex_bytes[tail_off + 26];
+        opcodes_valid = opcodes_valid and (oc_op_super == 0x6F and oc_op_new == 0x22 and oc_op_init == 0x70 and
+            oc_op_const == 0x1A and oc_op_settxt == 0x6E and oc_op_setcv == 0x6E and oc_op_ret == 0x0E);
+    } else {
+        // Multi-method interactive DEX verification (e.g. onClick + onCreate)
+        let vi = 0;
+        while vi < r3.value {
+            let vm_id = _read_uleb128(dex_bytes, cur_off);
+            let vm_acc = _read_uleb128(dex_bytes, vm_id.next_off);
+            let vm_code = _read_uleb128(dex_bytes, vm_acc.next_off);
+            cur_off = vm_code.next_off;
+            let v_units = _read_u32_le(dex_bytes, vm_code.value + 12);
+            let v_base = vm_code.value + 16;
+            if v_units < 1 or v_base + v_units * 2 > len(dex_bytes) {
+                opcodes_valid = false;
+            } else {
+                if dex_bytes[v_base + (v_units - 1) * 2] != 0x0E { opcodes_valid = false; }
+                if dex_bytes[v_base] == 0x6F { oncreate_insns_units = v_units; }
+                // Scan for const/16 0x2000 (FLAG_SECURE)
+                let scan_u = 0;
+                while scan_u + 1 < v_units {
+                    if dex_bytes[v_base + scan_u * 2] == 0x13 and _read_u16_le(dex_bytes, v_base + (scan_u + 1) * 2) == 0x2000 and has_win_desc and has_set_flags {
+                        flag_secure_present = true;
+                    }
+                    scan_u = scan_u + 1;
+                }
+            }
+            vi = vi + 1;
         }
     }
-    if tail_off + 28 > len(dex_bytes) {
-        return map{ ok: false, error: "truncated onCreate bytecode sequence" };
-    }
-    let oc_op_new = dex_bytes[tail_off];        // 0x22 new-instance
-    let oc_op_init = dex_bytes[tail_off + 4];   // 0x70 invoke-direct
-    let oc_op_const = dex_bytes[tail_off + 10]; // 0x1A const-string
-    let oc_op_settxt = dex_bytes[tail_off + 14];// 0x6E invoke-virtual
-    let oc_op_setcv = dex_bytes[tail_off + 20]; // 0x6E invoke-virtual
-    let oc_op_ret = dex_bytes[tail_off + 26];   // 0x0E return-void
-
-    let opcodes_valid = (init_op0 == 0x70 and init_op_end == 0x0E and
-        oc_op_super == 0x6F and oc_op_new == 0x22 and oc_op_init == 0x70 and
-        oc_op_const == 0x1A and oc_op_settxt == 0x6E and oc_op_setcv == 0x6E and oc_op_ret == 0x0E);
     if not opcodes_valid {
         return map{ ok: false, error: "Dalvik bytecode opcode verification failed" };
     }
@@ -1231,37 +1293,40 @@ fn build_android_axml(app_spec) {
     let min_sdk = _opt_num(spec, "min_sdk", 21);
     let target_sdk = _opt_num(spec, "target_sdk", 34);
 
-    // First 7 strings align 1:1 with RES_XML_RESOURCE_MAP_TYPE android:attr IDs in strictly ascending ID order!
+    let extract_native = _opt_bool(spec, "extract_native_libs", false) or (map_has(spec, "native_libs") and is_array(spec["native_libs"]) and len(spec["native_libs"]) > 0);
+
+    // First 8 strings align 1:1 with RES_XML_RESOURCE_MAP_TYPE android:attr IDs in strictly ascending ID order!
     let pool_strings = [
-        "label",            // 0 -> 0x01010001
-        "name",             // 1 -> 0x01010003
-        "exported",         // 2 -> 0x01010010 (mandatory on Android 12+ / API 31+ for launcher activities!)
-        "minSdkVersion",    // 3 -> 0x0101020c
-        "versionCode",      // 4 -> 0x0101021b
-        "versionName",      // 5 -> 0x0101021c
-        "targetSdkVersion", // 6 -> 0x01010270
-        "android",          // 7
-        "http://schemas.android.com/apk/res/android", // 8
-        "package",          // 9
-        "manifest",         // 10
-        "uses-sdk",         // 11
-        "application",      // 12
-        "activity",         // 13
-        "intent-filter",    // 14
-        "action",           // 15
-        "category",         // 16
-        "android.intent.action.MAIN",       // 17
-        "android.intent.category.LAUNCHER", // 18
-        pkg,                // 19
-        ver_name,           // 20
-        app_title,          // 21
-        full_act,           // 22
+        "label",             // 0 -> 0x01010001
+        "name",              // 1 -> 0x01010003
+        "exported",          // 2 -> 0x01010010 (mandatory on Android 12+ / API 31+ for launcher activities!)
+        "minSdkVersion",     // 3 -> 0x0101020c
+        "versionCode",       // 4 -> 0x0101021b
+        "versionName",       // 5 -> 0x0101021c
+        "targetSdkVersion",  // 6 -> 0x01010270
+        "extractNativeLibs", // 7 -> 0x010104ea (extracts lib/<abi>/libpblang.so with exec perms on Android 5..16+!)
+        "android",           // 8
+        "http://schemas.android.com/apk/res/android", // 9
+        "package",           // 10
+        "manifest",          // 11
+        "uses-sdk",          // 12
+        "application",       // 13
+        "activity",          // 14
+        "intent-filter",     // 15
+        "action",            // 16
+        "category",          // 17
+        "android.intent.action.MAIN",       // 18
+        "android.intent.category.LAUNCHER", // 19
+        pkg,                 // 20
+        ver_name,            // 21
+        app_title,           // 22
+        full_act,            // 23
     ];
 
     let pool_chunk = _build_res_string_pool(pool_strings);
 
     // RES_XML_RESOURCE_MAP_TYPE (0x0180) — strictly ascending Android framework attr IDs
-    let attr_res_ids = [0x01010001, 0x01010003, 0x01010010, 0x0101020C, 0x0101021B, 0x0101021C, 0x01010270];
+    let attr_res_ids = [0x01010001, 0x01010003, 0x01010010, 0x0101020C, 0x0101021B, 0x0101021C, 0x01010270, 0x010104EA];
     let res_map_chunk = [];
     _push_u16_le(res_map_chunk, 0x0180);
     _push_u16_le(res_map_chunk, 0x0008);
@@ -1273,53 +1338,55 @@ fn build_android_axml(app_spec) {
     }
 
     let xml_nodes = [];
-    let ns_android = 8;
-    _axml_emit_start_ns(xml_nodes, 1, 7, ns_android);
+    let ns_android = 9;
+    _axml_emit_start_ns(xml_nodes, 1, 8, ns_android);
 
     // <manifest android:versionCode="..." android:versionName="..." package="...">
-    _axml_emit_start_el(xml_nodes, 2, 10, [
+    _axml_emit_start_el(xml_nodes, 2, 11, [
         _axml_attr_int(ns_android, 4, ver_code),
-        _axml_attr_str(ns_android, 5, 20),
-        _axml_attr_str(DEX_NO_INDEX, 9, 19),
+        _axml_attr_str(ns_android, 5, 21),
+        _axml_attr_str(DEX_NO_INDEX, 10, 20),
     ]);
 
     // <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="34" />
-    _axml_emit_start_el(xml_nodes, 3, 11, [
+    _axml_emit_start_el(xml_nodes, 3, 12, [
         _axml_attr_int(ns_android, 3, min_sdk),
         _axml_attr_int(ns_android, 6, target_sdk),
     ]);
-    _axml_emit_end_el(xml_nodes, 3, 11);
+    _axml_emit_end_el(xml_nodes, 3, 12);
 
-    // <application android:label="...">
-    _axml_emit_start_el(xml_nodes, 4, 12, [
-        _axml_attr_str(ns_android, 0, 21),
-    ]);
+    // <application android:label="..." [android:extractNativeLibs="true"]>
+    let app_attrs = [_axml_attr_str(ns_android, 0, 22)];
+    if extract_native {
+        array_push(app_attrs, _axml_attr_bool(ns_android, 7, true));
+    }
+    _axml_emit_start_el(xml_nodes, 4, 13, app_attrs);
 
     // <activity android:label="..." android:name="..." android:exported="true">
-    _axml_emit_start_el(xml_nodes, 5, 13, [
-        _axml_attr_str(ns_android, 0, 21),
-        _axml_attr_str(ns_android, 1, 22),
+    _axml_emit_start_el(xml_nodes, 5, 14, [
+        _axml_attr_str(ns_android, 0, 22),
+        _axml_attr_str(ns_android, 1, 23),
         _axml_attr_bool(ns_android, 2, true),
     ]);
 
     // <intent-filter>
-    _axml_emit_start_el(xml_nodes, 6, 14, []);
+    _axml_emit_start_el(xml_nodes, 6, 15, []);
     // <action android:name="android.intent.action.MAIN" />
-    _axml_emit_start_el(xml_nodes, 7, 15, [
-        _axml_attr_str(ns_android, 1, 17),
-    ]);
-    _axml_emit_end_el(xml_nodes, 7, 15);
-    // <category android:name="android.intent.category.LAUNCHER" />
-    _axml_emit_start_el(xml_nodes, 8, 16, [
+    _axml_emit_start_el(xml_nodes, 7, 16, [
         _axml_attr_str(ns_android, 1, 18),
     ]);
-    _axml_emit_end_el(xml_nodes, 8, 16);
-    _axml_emit_end_el(xml_nodes, 9, 14); // </intent-filter>
+    _axml_emit_end_el(xml_nodes, 7, 16);
+    // <category android:name="android.intent.category.LAUNCHER" />
+    _axml_emit_start_el(xml_nodes, 8, 17, [
+        _axml_attr_str(ns_android, 1, 19),
+    ]);
+    _axml_emit_end_el(xml_nodes, 8, 17);
+    _axml_emit_end_el(xml_nodes, 9, 15); // </intent-filter>
 
-    _axml_emit_end_el(xml_nodes, 10, 13); // </activity>
-    _axml_emit_end_el(xml_nodes, 11, 12); // </application>
-    _axml_emit_end_el(xml_nodes, 12, 10); // </manifest>
-    _axml_emit_end_ns(xml_nodes, 12, 7, ns_android);
+    _axml_emit_end_el(xml_nodes, 10, 14); // </activity>
+    _axml_emit_end_el(xml_nodes, 11, 13); // </application>
+    _axml_emit_end_el(xml_nodes, 12, 11); // </manifest>
+    _axml_emit_end_ns(xml_nodes, 12, 8, ns_android);
 
     let total_size = 8 + len(pool_chunk) + len(res_map_chunk) + len(xml_nodes);
     let axml = [];
@@ -1414,7 +1481,7 @@ fn build_android_resources_arsc(app_spec) {
 }
 
 fn _sha256_raw_bytes(bytes) {
-    let hex_digest = _SHA256.sha256_hex_bytes(bytes);
+    let hex_digest = try sha256(bytes_to_str(bytes)) catch _SHA256.sha256_hex_bytes(bytes);
     return _hex_to_bytes(hex_digest);
 }
 
@@ -1468,9 +1535,10 @@ fn _pack_aligned_apk_zip_meta(entries_list) {
         let crc = crc32_bytes(data_bytes);
         let local_offset = len(out);
 
-        // Compute extra-field padding (0..3 zero bytes) so payload starts at 4-byte boundary
+        // Compute extra-field padding so .so entries are 16 KiB page-aligned (Android 11–16+ 4K/16K) and others 4-byte aligned
+        let align_to = if str_ends_with(name_str, ".so") { 16384 } else { 4 };
         let unaligned_data_start = local_offset + 30 + len(name_bytes);
-        let pad_len = (4 - (unaligned_data_start % 4)) % 4;
+        let pad_len = (align_to - (unaligned_data_start % align_to)) % align_to;
 
         // PK\x03\x04 Local File Header
         _append(out, [80, 75, 3, 4]);
@@ -1620,14 +1688,15 @@ fn _apk_v2_chunked_sha256(sec1, sec3, sec4) {
             let end_pos = pos + _APK_V2_CHUNK_BYTES;
             if end_pos > slen { end_pos = slen; }
             let clen = end_pos - pos;
-            let chunk_buf = [0xA5];
-            _push_u32_le(chunk_buf, clen);
-            let ci = pos;
-            while ci < end_pos {
-                array_push(chunk_buf, sec[ci]);
-                ci = ci + 1;
-            }
-            array_push(chunk_digests, _sha256_raw_bytes(chunk_buf));
+            let hdr = [
+                0xA5,
+                bit_and(clen, 255),
+                bit_and(bit_shr(clen, 8), 255),
+                bit_and(bit_shr(clen, 16), 255),
+                bit_and(bit_shr(clen, 24), 255)
+            ];
+            let chunk_s = bytes_to_str(hdr) + bytes_to_str(slice(sec, pos, end_pos));
+            array_push(chunk_digests, _hex_to_bytes(sha256(chunk_s)));
             pos = end_pos;
         }
         si = si + 1;
@@ -1800,18 +1869,47 @@ fn _apk_inject_v2_signing_block(zip_meta, sign_id) {
 fn build_android_apk(app_spec, out_apk_path = nil) {
     let spec = if is_map(app_spec) { app_spec } else { map{} };
     let axml_bytes = build_android_axml(spec);
-    let dex_bytes = build_android_dex(spec);
+    let dex_bytes = if map_has(spec, "dex_bytes") and spec["dex_bytes"] != nil { spec["dex_bytes"] } else { build_android_dex(spec) };
     let arsc_bytes = build_android_resources_arsc(spec);
 
+    let payload_entries = [
+        map{ name: "AndroidManifest.xml", data: axml_bytes },
+        map{ name: "classes.dex", data: dex_bytes },
+        map{ name: "resources.arsc", data: arsc_bytes }
+    ];
+    if map_has(spec, "native_libs") and is_array(spec["native_libs"]) {
+        let nlibs = spec["native_libs"];
+        let ni = 0;
+        while ni < len(nlibs) {
+            let nl = nlibs[ni];
+            let abi = str(nl["abi"]);
+            let lib_name = if map_has(nl, "lib_name") { str(nl["lib_name"]) } else { "libpblang.so" };
+            let raw_b = if map_has(nl, "bytes") and nl["bytes"] != nil { nl["bytes"] } else { fs_read_bytes(str(nl["path"])) };
+            let arr_b = if is_array(raw_b) { raw_b } else {
+                let tmp = [];
+                let k = 0;
+                let rn = len(raw_b);
+                while k < rn { array_push(tmp, bytes_get(raw_b, k)); k = k + 1; }
+                tmp
+            };
+            array_push(payload_entries, map{ name: "lib/" + abi + "/" + lib_name, data: arr_b });
+            ni = ni + 1;
+        }
+    }
+
     let mf_main = "Manifest-Version: 1.0\r\n"
-        + "Created-By: PBLang Sovereign Mobile Compiler 5.4.2\r\n\r\n";
-    let mf_sec_axml = "Name: AndroidManifest.xml\r\n"
-        + "SHA-256-Digest: " + _sha256_base64_digest(axml_bytes) + "\r\n\r\n";
-    let mf_sec_dex = "Name: classes.dex\r\n"
-        + "SHA-256-Digest: " + _sha256_base64_digest(dex_bytes) + "\r\n\r\n";
-    let mf_sec_arsc = "Name: resources.arsc\r\n"
-        + "SHA-256-Digest: " + _sha256_base64_digest(arsc_bytes) + "\r\n\r\n";
-    let mf_text = mf_main + mf_sec_axml + mf_sec_dex + mf_sec_arsc;
+        + "Created-By: PBLang Sovereign Mobile Compiler 5.4.4\r\n\r\n";
+    let mf_text = mf_main;
+    let mf_secs = [];
+    let pi = 0;
+    while pi < len(payload_entries) {
+        let pe = payload_entries[pi];
+        let sec = "Name: " + pe.name + "\r\n"
+            + "SHA-256-Digest: " + _sha256_base64_digest(pe.data) + "\r\n\r\n";
+        array_push(mf_secs, map{ name: pe.name, sec: sec });
+        mf_text = mf_text + sec;
+        pi = pi + 1;
+    }
     let mf_bytes = str_to_bytes(mf_text);
 
     // Place META-INF/MANIFEST.MF (and CERT.SF/CERT.RSA when signed) FIRST for 100% JarFile + JarInputStream compliance!
@@ -1828,16 +1926,17 @@ fn build_android_apk(app_spec, out_apk_path = nil) {
     if want_sign and sign_id.ready == true {
         // JAR v1 signature file (`META-INF/CERT.SF`) with AOSP `X-Android-APK-Signed: 2` anti-downgrade header
         let sf_text = "Signature-Version: 1.0\r\n"
-            + "Created-By: PBLang Sovereign Mobile Compiler 5.4.2\r\n"
+            + "Created-By: PBLang Sovereign Mobile Compiler 5.4.4\r\n"
             + "SHA-256-Digest-Manifest: " + _sha256_base64_digest(mf_bytes) + "\r\n"
             + "SHA-256-Digest-Manifest-Main-Attributes: " + _sha256_base64_digest(str_to_bytes(mf_main)) + "\r\n"
-            + "X-Android-APK-Signed: 2\r\n\r\n"
-            + "Name: AndroidManifest.xml\r\n"
-            + "SHA-256-Digest: " + _sha256_base64_digest(str_to_bytes(mf_sec_axml)) + "\r\n\r\n"
-            + "Name: classes.dex\r\n"
-            + "SHA-256-Digest: " + _sha256_base64_digest(str_to_bytes(mf_sec_dex)) + "\r\n\r\n"
-            + "Name: resources.arsc\r\n"
-            + "SHA-256-Digest: " + _sha256_base64_digest(str_to_bytes(mf_sec_arsc)) + "\r\n\r\n";
+            + "X-Android-APK-Signed: 2\r\n\r\n";
+        let si = 0;
+        while si < len(mf_secs) {
+            let ms = mf_secs[si];
+            sf_text = sf_text + "Name: " + ms.name + "\r\n"
+                + "SHA-256-Digest: " + _sha256_base64_digest(str_to_bytes(ms.sec)) + "\r\n\r\n";
+            si = si + 1;
+        }
         let sf_bytes = str_to_bytes(sf_text);
         let rsa_bytes = _apk_sign_v1_cms_der(sf_bytes, sign_id);
         if rsa_bytes != nil and len(rsa_bytes) > 64 {
@@ -1847,9 +1946,11 @@ fn build_android_apk(app_spec, out_apk_path = nil) {
         }
     }
 
-    array_push(entries, map{ name: "AndroidManifest.xml", data: axml_bytes });
-    array_push(entries, map{ name: "classes.dex", data: dex_bytes });
-    array_push(entries, map{ name: "resources.arsc", data: arsc_bytes });
+    pi = 0;
+    while pi < len(payload_entries) {
+        array_push(entries, payload_entries[pi]);
+        pi = pi + 1;
+    }
 
     let zip_meta = _pack_aligned_apk_zip_meta(entries);
     let apk_bytes = zip_meta.bytes;

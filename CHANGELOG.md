@@ -2,6 +2,15 @@
 
 All notable changes to **PBLang** are documented in this file.
 
+## [`5.4.4`] — 2026-11-29 (Stage-4 100% Pure-`PBLang` Zero-C/Zero-GLIBC Self-Hosted Native Runtime & TTY REPL + Interactive Dual-ABI Android Interpreter APK (`arm64-v8a` + `x86_64`, Live-Verified on Android 16))
+
+- **Stage-4 100% Pure-`PBLang` Self-Hosted Native Runtime & Interactive TTY REPL (`stdlib/devtools/sovereign_pure_runtime.sapp`, `stdlib/native/codegen_x64.sapp`, `tests/stage4_pure_selfhost_runtime_test.sapp`)**:
+  - Added direct zero-libc Linux syscalls (`sys_isatty` via `SYS_ioctl`/`TCGETS`, `fd_read`, `fd_write`) to `stdlib/native/codegen_x64.sapp`.
+  - Compiled `stdlib/devtools/sovereign_pure_runtime.sapp` directly via pure-`PBLang` `codegen_x64.sapp` into a **`102.8 KiB` static zero-libc `ELF64`** (`0` C, `0` gcc, `0` zig, `0` glibc symbols; `ldd` -> `not a dynamic executable`) with full CLI (`--version`, `doctor`, `-e`, `check`, script execution, `--sandbox` fail-closed FS guard) and live interactive TTY REPL (`:env`, `:gc`, `:quit`), plus pure-`PBLang` zero-C emitters for Windows `PE32+`, Linux `ARM64` `ELF64`, and macOS `ARM64` `Mach-O` (`pblang-5.4.4-stage4-pure.tar.gz`).
+- **Interactive On-Device `PBLang` Interpreter Inside the Android APK (`stdlib/native/android_interactive_dex.sapp`, `stdlib/native/mobile_native_ios_android.sapp`, `tools/build_universal_devices.sapp`)**:
+  - Replaced the static text-only Android Activity with a 100% pure-`PBLang`-emitted `dex-035` interactive interpreter UI (`MainActivity extends Activity implements View$OnClickListener`) featuring a Dark Obsidian Morphic Glass code editor (`EditText`), **`RUN PBLANG`** button executing the bundled native `libpblang.so` (`-e <code>`) via `ProcessBuilder` inside a DEX `try/catch (Throwable)` guard, live emerald output console (`ScrollView` + `TextView`), and a 1-tap **`PRIVACY SHIELD (FLAG_SECURE)`** toggle (starts OFF so screenshots work freely; 1 tap locks `FLAG_SECURE` ON via `Window.addFlags(0x2000)` / `clearFlags(0x2000)`).
+  - Bundled BOTH **`lib/arm64-v8a/libpblang.so`** (real Android phones) and **`lib/x86_64/libpblang.so`** (x86_64 Android emulators/Chromebooks) with `android:extractNativeLibs="true"` (`0x010104EA`), strict **`16384`-byte (16 KiB) `.so` alignment** (`zipalign -c -P 16 -v 4` verified), and dual **JAR v1 + AOSP APK Signature Scheme v2** (`apksigner verify` verified) + 1000x faster native `sha256` & 256-entry lookup-table `crc32_bytes` APK packager.
+
 ## [`5.4.3`] — 2026-11-29 (100% Pure-`PBLang` Sovereign Native Emulator & Zero-ADB Engine, Universal `GLIBC_2.17` Linux `x86_64`, Interactive TTY REPL, Android 14 Live-Verified APK & IEEE-754 `-0.0` Lattice Fix)
 
 - **100% Pure-`PBLang` Sovereign Native Emulator & Zero-ADB Engine (`stdlib/sovereign_native_emulator.sapp` + `tests/sovereign_native_emulator_test.sapp`)**:

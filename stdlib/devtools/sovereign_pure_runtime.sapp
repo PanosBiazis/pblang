@@ -1,0 +1,817 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/devtools/sovereign_pure_runtime.sapp — PBLang v5.4.4 Stage-4 100% Pure-PBLang Self-Hosted Runtime & TTY REPL
+//
+// Compiles DIRECTLY through `stdlib/native/codegen_x64.sapp` into a standalone static zero-libc ELF64
+// native executable (0 C compiler, 0 gcc, 0 zig cc, 0 glibc: `ldd` -> `not a dynamic executable`!).
+// Uses direct Linux x86-64 kernel syscalls (`SYS_read`, `SYS_write`, `SYS_ioctl TCGETS`, `SYS_open`,
+// `SYS_clock_gettime`, `SYS_exit`) and Cheney compacting GC emitted 100% by PBLang itself.
+
+let VER_STR = "pblang 5.4.4-stage4-pure (100% pure-pblang native x86-64 ELF64; 0 C, 0 zig, 0 glibc)";
+
+// ── Value Constructors (Explicitly Tagged: 0=nil, 1=int, 2=str, 3=bool, 4=array, 5=fn) ──
+fn v_nil() { return map{ t: 0, n: 0, s: "" }; }
+fn v_int(x) { return map{ t: 1, n: x, s: "" }; }
+fn v_str(x) { return map{ t: 2, n: 0, s: x }; }
+fn v_bool(b) { let bn = 0; if b { bn = 1; } return map{ t: 3, n: bn, s: "" }; }
+fn v_arr(items) { return map{ t: 4, n: 0, s: "", a: items }; }
+
+fn v_truthy(v) {
+    let vt = v["t"];
+    if vt == 0 { return false; }
+    if vt == 1 { return v["n"] != 0; }
+    if vt == 3 { return v["n"] != 0; }
+    if vt == 2 { return len(v["s"]) > 0; }
+    return true;
+}
+
+fn v_to_str(v) {
+    let vt = v["t"];
+    if vt == 0 { return "nil"; }
+    if vt == 1 { return str(v["n"]); }
+    if vt == 2 { return v["s"]; }
+    if vt == 3 { if v["n"] != 0 { return "true"; } return "false"; }
+    if vt == 4 {
+        let a = v["a"];
+        let out = "[";
+        let i = 0;
+        while i < len(a) {
+            if i > 0 { out = out + ", "; }
+            out = out + v_to_str(a[i]);
+            i = i + 1;
+        }
+        return out + "]";
+    }
+    if vt == 5 { return "<fn>"; }
+    return "nil";
+}
+
+// ── String Utilities (Zero-Libc Pure PBLang) ──
+fn is_space(c) { return c == 32 or c == 9 or c == 10 or c == 13; }
+fn is_digit(c) { return c >= 48 and c <= 57; }
+fn is_alpha(c) { return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95; }
+fn is_alnum(c) { return is_alpha(c) or is_digit(c); }
+
+fn trim_str(s) {
+    let n = len(s);
+    let a = 0;
+    while a < n and is_space(strcharcodeat(s, a)) { a = a + 1; }
+    let b = n;
+    while b > a and is_space(strcharcodeat(s, b - 1)) { b = b - 1; }
+    return str_slice(s, a, b);
+}
+
+fn parse_int_str(s) {
+    let n = len(s);
+    let i = 0;
+    let acc = 0;
+    while i < n {
+        let c = strcharcodeat(s, i);
+        if is_digit(c) { acc = acc * 10 + (c - 48); }
+        i = i + 1;
+    }
+    return acc;
+}
+
+// ── Stage-4 Pure-PBLang Lexer ──
+// Token kinds: 1=INT, 2=STR, 3=IDENT, 4=OP/PUNCT, 0=EOF
+fn lex_source(src) {
+    let toks = [];
+    let n = len(src);
+    let i = 0;
+    while i < n {
+        let c = strcharcodeat(src, i);
+        if is_space(c) {
+            i = i + 1;
+        } elif c == 47 and i + 1 < n and strcharcodeat(src, i + 1) == 47 {
+            // Line comment //
+            i = i + 2;
+            while i < n and strcharcodeat(src, i) != 10 { i = i + 1; }
+        } elif is_digit(c) {
+            let st = i;
+            while i < n and is_digit(strcharcodeat(src, i)) { i = i + 1; }
+            let raw = str_slice(src, st, i);
+            push(toks, map{ k: 1, s: raw, n: parse_int_str(raw) });
+        } elif is_alpha(c) {
+            let st = i;
+            while i < n and is_alnum(strcharcodeat(src, i)) { i = i + 1; }
+            let raw = str_slice(src, st, i);
+            push(toks, map{ k: 3, s: raw, n: 0 });
+        } elif c == 34 {
+            // Double-quoted string literal with escapes
+            i = i + 1;
+            let acc = "";
+            while i < n and strcharcodeat(src, i) != 34 {
+                let ch = strcharcodeat(src, i);
+                if ch == 92 and i + 1 < n {
+                    let nx = strcharcodeat(src, i + 1);
+                    if nx == 110 { acc = acc + strfromcharcode(10); }
+                    elif nx == 116 { acc = acc + strfromcharcode(9); }
+                    elif nx == 114 { acc = acc + strfromcharcode(13); }
+                    elif nx == 34 { acc = acc + strfromcharcode(34); }
+                    elif nx == 92 { acc = acc + strfromcharcode(92); }
+                    else { acc = acc + strfromcharcode(nx); }
+                    i = i + 2;
+                } else {
+                    acc = acc + strfromcharcode(ch);
+                    i = i + 1;
+                }
+            }
+            if i < n { i = i + 1; }
+            push(toks, map{ k: 2, s: acc, n: 0 });
+        } else {
+            // 2-char operators: == != <= >=
+            let matched2 = false;
+            if i + 1 < n {
+                let c2 = strcharcodeat(src, i + 1);
+                if c2 == 61 and (c == 61 or c == 33 or c == 60 or c == 62) {
+                    push(toks, map{ k: 4, s: str_slice(src, i, i + 2), n: 0 });
+                    i = i + 2;
+                    matched2 = true;
+                }
+            }
+            if not matched2 {
+                push(toks, map{ k: 4, s: strfromcharcode(c), n: 0 });
+                i = i + 1;
+            }
+        }
+    }
+    push(toks, map{ k: 0, s: "", n: 0 });
+    return toks;
+}
+
+// ── Syntax Balance Checker (for `check` & multi-line REPL) ──
+fn check_syntax_tokens(toks) {
+    let paren = 0;
+    let brace = 0;
+    let brack = 0;
+    let i = 0;
+    while i < len(toks) {
+        let tk = toks[i];
+        if tk["k"] == 4 {
+            let s = tk["s"];
+            if s == "(" { paren = paren + 1; }
+            elif s == ")" { paren = paren - 1; }
+            elif s == "{" { brace = brace + 1; }
+            elif s == "}" { brace = brace - 1; }
+            elif s == "[" { brack = brack + 1; }
+            elif s == "]" { brack = brack - 1; }
+            if paren < 0 or brace < 0 or brack < 0 { return -1; }
+        }
+        i = i + 1;
+    }
+    return paren + brace + brack;
+}
+
+// ── Stage-4 Native Interpreter State & Evaluator ──
+// st = map{ toks: [...], pos: 0, env: map{}, fns: map{}, ret_flag: 0, ret_val: v_nil(), err: "", cap_sandbox: 0 }
+
+fn tok_cur(st) {
+    let p = st["pos"];
+    let ts = st["toks"];
+    if p >= len(ts) { return ts[len(ts) - 1]; }
+    return ts[p];
+}
+
+fn tok_peek(st, delta) {
+    let p = st["pos"] + delta;
+    let ts = st["toks"];
+    if p >= len(ts) or p < 0 { return ts[len(ts) - 1]; }
+    return ts[p];
+}
+
+fn tok_adv(st) {
+    let t = tok_cur(st);
+    let ts = st["toks"];
+    if st["pos"] + 1 < len(ts) { st["pos"] = st["pos"] + 1; }
+    return t;
+}
+
+fn tok_match_op(st, op) {
+    let t = tok_cur(st);
+    if t["k"] == 4 and t["s"] == op {
+        tok_adv(st);
+        return true;
+    }
+    return false;
+}
+
+fn tok_match_kw(st, kw) {
+    let t = tok_cur(st);
+    if t["k"] == 3 and t["s"] == kw {
+        tok_adv(st);
+        return true;
+    }
+    return false;
+}
+
+fn skip_block(st) {
+    if not tok_match_op(st, "{") { return 0; }
+    let depth = 1;
+    while depth > 0 and tok_cur(st)["k"] != 0 {
+        let t = tok_adv(st);
+        if t["k"] == 4 {
+            if t["s"] == "{" { depth = depth + 1; }
+            elif t["s"] == "}" { depth = depth - 1; }
+        }
+    }
+    return 1;
+}
+
+fn eval_builtin(st, name, args) {
+    if name == "print" or name == "println" {
+        let out = "";
+        let i = 0;
+        while i < len(args) {
+            if i > 0 { out = out + " "; }
+            out = out + v_to_str(args[i]);
+            i = i + 1;
+        }
+        fd_write(1, out + "\n");
+        return v_nil();
+    }
+    if name == "len" and len(args) == 1 {
+        let a0 = args[0];
+        if a0["t"] == 2 { return v_int(len(a0["s"])); }
+        if a0["t"] == 4 { return v_int(len(a0["a"])); }
+        return v_int(0);
+    }
+    if name == "str" and len(args) == 1 {
+        return v_str(v_to_str(args[0]));
+    }
+    if (name == "push" or name == "array_push") and len(args) == 2 {
+        let a0 = args[0];
+        if a0["t"] == 4 { push(a0["a"], args[1]); return a0; }
+        return v_nil();
+    }
+    if (name == "pop" or name == "array_pop") and len(args) == 1 {
+        let a0 = args[0];
+        if a0["t"] == 4 and len(a0["a"]) > 0 { return pop(a0["a"]); }
+        return v_nil();
+    }
+    if name == "str_slice" and len(args) == 3 {
+        if args[0]["t"] == 2 {
+            return v_str(str_slice(args[0]["s"], args[1]["n"], args[2]["n"]));
+        }
+        return v_str("");
+    }
+    if name == "time_ms" {
+        return v_int(time_ms());
+    }
+    if name == "sys_isatty" and len(args) == 1 {
+        return v_int(sys_isatty(args[0]["n"]));
+    }
+    if name == "gc_arena_used" {
+        return v_int(gc_arena_used());
+    }
+    if name == "gc_collect" {
+        gc_collect();
+        return v_int(gc_arena_used());
+    }
+    if name == "fs_exists" and len(args) == 1 {
+        if st["cap_sandbox"] == 1 { st["err"] = "sandbox denied fs_exists"; return v_bool(false); }
+        return v_bool(fs_exists(args[0]["s"]) != 0);
+    }
+    if name == "fs_read" and len(args) == 1 {
+        if st["cap_sandbox"] == 1 { st["err"] = "sandbox denied fs_read"; return v_str(""); }
+        return v_str(fs_read(args[0]["s"]));
+    }
+    if name == "fs_write" and len(args) == 2 {
+        if st["cap_sandbox"] == 1 { st["err"] = "sandbox denied fs_write"; return v_bool(false); }
+        fs_write(args[0]["s"], args[1]["s"]);
+        return v_bool(true);
+    }
+    if name == "os_exit" and len(args) == 1 {
+        os_exit(args[0]["n"]);
+    }
+    st["err"] = "unknown function: " + name;
+    return v_nil();
+}
+
+fn eval_primary(st) {
+    let t = tok_cur(st);
+    let tk = t["k"];
+    if tk == 1 {
+        tok_adv(st);
+        return v_int(t["n"]);
+    }
+    if tk == 2 {
+        tok_adv(st);
+        return v_str(t["s"]);
+    }
+    if tk == 4 and t["s"] == "(" {
+        tok_adv(st);
+        let v = eval_expr(st);
+        tok_match_op(st, ")");
+        return v;
+    }
+    if tk == 4 and t["s"] == "[" {
+        tok_adv(st);
+        let items = [];
+        while tok_cur(st)["k"] != 0 and not (tok_cur(st)["k"] == 4 and tok_cur(st)["s"] == "]") {
+            push(items, eval_expr(st));
+            tok_match_op(st, ",");
+        }
+        tok_match_op(st, "]");
+        return v_arr(items);
+    }
+    if tk == 3 {
+        let nm = t["s"];
+        tok_adv(st);
+        if nm == "true" { return v_bool(true); }
+        if nm == "false" { return v_bool(false); }
+        if nm == "nil" { return v_nil(); }
+        // Function call
+        if tok_match_op(st, "(") {
+            let args = [];
+            while tok_cur(st)["k"] != 0 and not (tok_cur(st)["k"] == 4 and tok_cur(st)["s"] == ")") {
+                push(args, eval_expr(st));
+                tok_match_op(st, ",");
+            }
+            tok_match_op(st, ")");
+            let fns = st["fns"];
+            if map_has(fns, nm) {
+                let fdef = fns[nm];
+                let saved_pos = st["pos"];
+                let saved_toks = st["toks"];
+                let saved_env = st["env"];
+                let saved_rf = st["ret_flag"];
+                let saved_rv = st["ret_val"];
+                let child_env = map{};
+                let ks = map_keys(saved_env);
+                let ki = 0;
+                while ki < len(ks) {
+                    let kk = ks[ki];
+                    child_env[kk] = saved_env[kk];
+                    ki = ki + 1;
+                }
+                let ps = fdef["params"];
+                let pi = 0;
+                while pi < len(ps) and pi < len(args) {
+                    child_env[ps[pi]] = args[pi];
+                    pi = pi + 1;
+                }
+                st["toks"] = fdef["toks"];
+                st["pos"] = fdef["body_pos"];
+                st["env"] = child_env;
+                st["ret_flag"] = 0;
+                st["ret_val"] = v_nil();
+                eval_block(st);
+                let res = st["ret_val"];
+                st["toks"] = saved_toks;
+                st["pos"] = saved_pos;
+                st["env"] = saved_env;
+                st["ret_flag"] = saved_rf;
+                st["ret_val"] = saved_rv;
+                return res;
+            }
+            return eval_builtin(st, nm, args);
+        }
+        let env = st["env"];
+        let base = v_nil();
+        if map_has(env, nm) { base = env[nm]; }
+        else { st["err"] = "undefined variable: " + nm; }
+        // Array/string indexing
+        while tok_match_op(st, "[") {
+            let idx = eval_expr(st);
+            tok_match_op(st, "]");
+            if base["t"] == 4 {
+                let arr = base["a"];
+                let ix = idx["n"];
+                if ix >= 0 and ix < len(arr) { base = arr[ix]; } else { base = v_nil(); }
+            } elif base["t"] == 2 {
+                let ix = idx["n"];
+                let bs = base["s"];
+                if ix >= 0 and ix < len(bs) { base = v_str(str_slice(bs, ix, ix + 1)); } else { base = v_str(""); }
+            }
+        }
+        return base;
+    }
+    tok_adv(st);
+    return v_nil();
+}
+
+fn eval_unary(st) {
+    if tok_match_op(st, "-") {
+        let v = eval_unary(st);
+        return v_int(0 - v["n"]);
+    }
+    if tok_match_kw(st, "not") {
+        let v = eval_unary(st);
+        return v_bool(not v_truthy(v));
+    }
+    return eval_primary(st);
+}
+
+fn eval_mul(st) {
+    let left = eval_unary(st);
+    while tok_cur(st)["k"] == 4 and (tok_cur(st)["s"] == "*" or tok_cur(st)["s"] == "/" or tok_cur(st)["s"] == "%") {
+        let op = tok_adv(st)["s"];
+        let right = eval_unary(st);
+        if op == "*" { left = v_int(left["n"] * right["n"]); }
+        elif op == "/" {
+            if right["n"] == 0 { st["err"] = "division by zero"; return v_int(0); }
+            left = v_int(left["n"] / right["n"]);
+        } else {
+            if right["n"] == 0 { st["err"] = "modulo by zero"; return v_int(0); }
+            left = v_int(left["n"] % right["n"]);
+        }
+    }
+    return left;
+}
+
+fn eval_add(st) {
+    let left = eval_mul(st);
+    while tok_cur(st)["k"] == 4 and (tok_cur(st)["s"] == "+" or tok_cur(st)["s"] == "-") {
+        let op = tok_adv(st)["s"];
+        let right = eval_mul(st);
+        if op == "+" {
+            if left["t"] == 2 or right["t"] == 2 {
+                left = v_str(v_to_str(left) + v_to_str(right));
+            } else {
+                left = v_int(left["n"] + right["n"]);
+            }
+        } else {
+            left = v_int(left["n"] - right["n"]);
+        }
+    }
+    return left;
+}
+
+fn eval_cmp(st) {
+    let left = eval_add(st);
+    while tok_cur(st)["k"] == 4 and (tok_cur(st)["s"] == "<" or tok_cur(st)["s"] == ">" or tok_cur(st)["s"] == "<=" or tok_cur(st)["s"] == ">=" or tok_cur(st)["s"] == "==" or tok_cur(st)["s"] == "!=") {
+        let op = tok_adv(st)["s"];
+        let right = eval_add(st);
+        if op == "==" {
+            if left["t"] == 2 and right["t"] == 2 { left = v_bool(left["s"] == right["s"]); }
+            else { left = v_bool(left["t"] == right["t"] and left["n"] == right["n"]); }
+        } elif op == "!=" {
+            if left["t"] == 2 and right["t"] == 2 { left = v_bool(left["s"] != right["s"]); }
+            else { left = v_bool(left["t"] != right["t"] or left["n"] != right["n"]); }
+        } elif op == "<" { left = v_bool(left["n"] < right["n"]); }
+        elif op == ">" { left = v_bool(left["n"] > right["n"]); }
+        elif op == "<=" { left = v_bool(left["n"] <= right["n"]); }
+        else { left = v_bool(left["n"] >= right["n"]); }
+    }
+    return left;
+}
+
+fn eval_and(st) {
+    let left = eval_cmp(st);
+    while tok_match_kw(st, "and") {
+        let right = eval_cmp(st);
+        left = v_bool(v_truthy(left) and v_truthy(right));
+    }
+    return left;
+}
+
+fn eval_expr(st) {
+    let left = eval_and(st);
+    while tok_match_kw(st, "or") {
+        let right = eval_and(st);
+        left = v_bool(v_truthy(left) or v_truthy(right));
+    }
+    return left;
+}
+
+fn eval_block(st) {
+    if not tok_match_op(st, "{") { return v_nil(); }
+    let last = v_nil();
+    while tok_cur(st)["k"] != 0 and not (tok_cur(st)["k"] == 4 and tok_cur(st)["s"] == "}") and st["ret_flag"] == 0 and len(st["err"]) == 0 {
+        last = eval_stmt(st);
+    }
+    tok_match_op(st, "}");
+    return last;
+}
+
+fn eval_stmt(st) {
+    while tok_match_op(st, ";") {}
+    if tok_cur(st)["k"] == 0 { return v_nil(); }
+    if tok_match_kw(st, "let") or tok_match_kw(st, "const") {
+        let nm = tok_adv(st)["s"];
+        let val = v_nil();
+        if tok_match_op(st, "=") { val = eval_expr(st); }
+        tok_match_op(st, ";");
+        let env = st["env"];
+        env[nm] = val;
+        return val;
+    }
+    if tok_match_kw(st, "print") {
+        let val = eval_expr(st);
+        tok_match_op(st, ";");
+        fd_write(1, v_to_str(val) + "\n");
+        return v_nil();
+    }
+    if tok_match_kw(st, "return") {
+        let val = v_nil();
+        if not (tok_cur(st)["k"] == 4 and (tok_cur(st)["s"] == ";" or tok_cur(st)["s"] == "}")) {
+            val = eval_expr(st);
+        }
+        tok_match_op(st, ";");
+        st["ret_val"] = val;
+        st["ret_flag"] = 1;
+        return val;
+    }
+    if tok_match_kw(st, "fn") {
+        let nm = tok_adv(st)["s"];
+        tok_match_op(st, "(");
+        let params = [];
+        while tok_cur(st)["k"] != 0 and not (tok_cur(st)["k"] == 4 and tok_cur(st)["s"] == ")") {
+            push(params, tok_adv(st)["s"]);
+            tok_match_op(st, ",");
+        }
+        tok_match_op(st, ")");
+        let bpos = st["pos"];
+        skip_block(st);
+        let fns = st["fns"];
+        fns[nm] = map{ params: params, body_pos: bpos, toks: st["toks"] };
+        return v_nil();
+    }
+    if tok_match_kw(st, "if") {
+        let cond = eval_expr(st);
+        let took = false;
+        let out = v_nil();
+        if v_truthy(cond) {
+            took = true;
+            out = eval_block(st);
+        } else {
+            skip_block(st);
+        }
+        while tok_match_kw(st, "elif") {
+            let ec = eval_expr(st);
+            if not took and v_truthy(ec) {
+                took = true;
+                out = eval_block(st);
+            } else {
+                skip_block(st);
+            }
+        }
+        if tok_match_kw(st, "else") {
+            if not took { out = eval_block(st); } else { skip_block(st); }
+        }
+        return out;
+    }
+    if tok_match_kw(st, "while") {
+        let cond_pos = st["pos"];
+        let out = v_nil();
+        let guard = 0;
+        while guard < 1000000 and st["ret_flag"] == 0 and len(st["err"]) == 0 {
+            st["pos"] = cond_pos;
+            let c = eval_expr(st);
+            if not v_truthy(c) {
+                skip_block(st);
+                guard = 1000000;
+            } else {
+                out = eval_block(st);
+                guard = guard + 1;
+            }
+        }
+        return out;
+    }
+    // Assignment `ident = expr;`
+    if tok_cur(st)["k"] == 3 and tok_peek(st, 1)["k"] == 4 and tok_peek(st, 1)["s"] == "=" {
+        let nm = tok_adv(st)["s"];
+        tok_adv(st);
+        let val = eval_expr(st);
+        tok_match_op(st, ";");
+        let env = st["env"];
+        env[nm] = val;
+        return val;
+    }
+    let ev = eval_expr(st);
+    tok_match_op(st, ";");
+    return ev;
+}
+
+fn eval_program(st, src) {
+    let toks = lex_source(src);
+    st["toks"] = toks;
+    st["pos"] = 0;
+    st["ret_flag"] = 0;
+    st["ret_val"] = v_nil();
+    st["err"] = "";
+    let last = v_nil();
+    while tok_cur(st)["k"] != 0 and st["ret_flag"] == 0 and len(st["err"]) == 0 {
+        last = eval_stmt(st);
+    }
+    return last;
+}
+
+fn new_runtime_state(sandbox_flag) {
+    return map{
+        toks: [],
+        pos: 0,
+        env: map{},
+        fns: map{},
+        ret_flag: 0,
+        ret_val: v_nil(),
+        err: "",
+        cap_sandbox: sandbox_flag
+    };
+}
+
+fn ver_str() {
+    return "pblang 5.4.4-stage4-pure (100% pure-pblang native x86-64 ELF64; 0 C, 0 zig, 0 glibc)";
+}
+
+fn print_help() {
+    let vs = ver_str();
+    fd_write(1, vs + "\n\n");
+    fd_write(1, "Usage (100% Pure-PBLang Stage-4 Static Zero-Libc ELF64):\n");
+    fd_write(1, "  pblang-pure                           Interactive TTY REPL (when stdin is a TTY)\n");
+    fd_write(1, "  pblang-pure repl [--sandbox]          Start interactive Pure-PBLang TTY REPL\n");
+    fd_write(1, "  pblang-pure -e <code_string>          Evaluate inline PBLang code natively\n");
+    fd_write(1, "  pblang-pure <file.sapp>               Execute .sapp script via direct kernel syscalls\n");
+    fd_write(1, "  pblang-pure run [--sandbox] <file>    Execute .sapp script with capability mode\n");
+    fd_write(1, "  pblang-pure check <file.sapp>         Lex & validate syntax natively\n");
+    fd_write(1, "  pblang-pure doctor                    Show Stage-4 Pure-PBLang zero-libc diagnostics\n");
+    fd_write(1, "  pblang-pure --version                 Show runtime version\n");
+}
+
+fn eval_repl_line(st, raw_line) {
+    let line = trim_str(raw_line);
+    if len(line) == 0 { return 1; }
+    if line == ":quit" or line == ":exit" or line == ":q" { return 0; }
+    if line == ":help" {
+        fd_write(1, "Commands: :help  :env  :gc  :time  :quit\n");
+        fd_write(1, "Language: let/const, fn, if/elif/else, while, arrays [], strings, print, fs_read/write\n");
+        return 1;
+    }
+    if line == ":gc" {
+        fd_write(1, "stage4-cheney-gc arena_used=" + str(gc_arena_used()) + "B (0 glibc, 0 C)\n");
+        return 1;
+    }
+    if line == ":time" {
+        fd_write(1, "kernel_time_ms=" + str(time_ms()) + "\n");
+        return 1;
+    }
+    if line == ":env" {
+        let env_m = st["env"];
+        let ks = map_keys(env_m);
+        let ki = 0;
+        while ki < len(ks) {
+            let kk = ks[ki];
+            let kv = env_m[kk];
+            fd_write(1, "  " + kk + " = " + v_to_str(kv) + "\n");
+            ki = ki + 1;
+        }
+        if len(ks) == 0 { fd_write(1, "  (empty environment)\n"); }
+        return 1;
+    }
+    let res = eval_program(st, line);
+    if len(st["err"]) > 0 {
+        fd_write(1, "Error: " + st["err"] + "\n");
+    } elif res["t"] != 0 {
+        fd_write(1, v_to_str(res) + "\n");
+    }
+    return 1;
+}
+
+fn run_interactive_repl(sandbox_flag) {
+    let st = new_runtime_state(sandbox_flag);
+    let vs = ver_str();
+    let mode_txt = "allow-all";
+    if sandbox_flag == 1 { mode_txt = "sandbox"; }
+    fd_write(1, vs + " — Pure-PBLang Interactive REPL [" + mode_txt + "] (:help, :env, :gc, :time, :quit)\n");
+    let running = true;
+    while running {
+        fd_write(1, "pblang-pure> ");
+        let raw = fd_read(0, 4096);
+        if len(raw) == 0 {
+            fd_write(1, "\n");
+            running = false;
+        } else {
+            // Process every newline-delimited line in the read chunk cleanly
+            let rlen = len(raw);
+            let start = 0;
+            let idx = 0;
+            while idx <= rlen and running {
+                if idx == rlen or strcharcodeat(raw, idx) == 10 {
+                    if idx > start {
+                        let one = str_slice(raw, start, idx);
+                        if eval_repl_line(st, one) == 0 { running = false; }
+                    }
+                    start = idx + 1;
+                }
+                idx = idx + 1;
+            }
+        }
+    }
+    return 0;
+}
+
+// ── Stage-4 Entry Point (Compiled Directly to _start ELF64 Entry!) ──
+let argv = os_args();
+let argc = len(argv);
+let is_tty = sys_isatty(0);
+
+if argc <= 1 {
+    if is_tty == 1 {
+        os_exit(run_interactive_repl(0));
+    }
+    print_help();
+    os_exit(0);
+}
+
+let sub = argv[1];
+if sub == "--version" or sub == "-V" or sub == "version" {
+    fd_write(1, VER_STR + "\n");
+    os_exit(0);
+}
+if sub == "--help" or sub == "-h" or sub == "help" {
+    print_help();
+    os_exit(0);
+}
+if sub == "doctor" {
+    fd_write(1, VER_STR + "\n");
+    fd_write(1, "  compiler_origin : 100% Pure-PBLang Stage-4 (stdlib/native/codegen_x64.sapp)\n");
+    fd_write(1, "  c_compiler_used : NONE (0 gcc, 0 zig cc, 0 clang, 0 ld)\n");
+    fd_write(1, "  libc_dependency : NONE (static ELF64, 0 glibc, direct Linux x86-64 syscalls)\n");
+    fd_write(1, "  gc_arena_used   : " + str(gc_arena_used()) + " bytes (Cheney compacting + SYS_madvise)\n");
+    fd_write(1, "  stdin_is_tty    : " + str(is_tty) + " (direct SYS_ioctl TCGETS=0x5401)\n");
+    fd_write(1, "  kernel_time_ms  : " + str(time_ms()) + "\n");
+    os_exit(0);
+}
+
+let sandbox = 0;
+let start_i = 1;
+if sub == "run" { start_i = 2; }
+if sub == "repl" {
+    let ri = 2;
+    while ri < argc {
+        if argv[ri] == "--sandbox" { sandbox = 1; }
+        ri = ri + 1;
+    }
+    os_exit(run_interactive_repl(sandbox));
+}
+if sub == "check" {
+    if argc < 3 {
+        fd_write(1, "Usage: pblang-pure check <file.sapp>\n");
+        os_exit(1);
+    }
+    let path = argv[2];
+    if fs_exists(path) == 0 {
+        fd_write(1, "Error: file not found: " + path + "\n");
+        os_exit(1);
+    }
+    let src = fs_read(path);
+    let toks = lex_source(src);
+    let bal = check_syntax_tokens(toks);
+    if bal != 0 {
+        fd_write(1, "Check FAIL: unbalanced delimiters in " + path + "\n");
+        os_exit(1);
+    }
+    fd_write(1, "Check OK (100% pure-pblang native): " + path + " (" + str(len(toks) - 1) + " tokens)\n");
+    os_exit(0);
+}
+
+let eval_src = "";
+let has_eval = false;
+let script_path = "";
+let ai = start_i;
+while ai < argc {
+    let a = argv[ai];
+    if a == "--sandbox" { sandbox = 1; }
+    elif a == "--allow-all" { sandbox = 0; }
+    elif (a == "-e" or a == "eval") and ai + 1 < argc {
+        eval_src = argv[ai + 1];
+        has_eval = true;
+        ai = ai + 1;
+    } elif len(a) > 0 and strcharcodeat(a, 0) != 45 and len(script_path) == 0 {
+        script_path = a;
+    }
+    ai = ai + 1;
+}
+
+if has_eval {
+    let st = new_runtime_state(sandbox);
+    eval_program(st, eval_src);
+    if len(st["err"]) > 0 {
+        fd_write(1, "Runtime error: " + st["err"] + "\n");
+        os_exit(1);
+    }
+    os_exit(0);
+}
+
+if len(script_path) == 0 {
+    if sub != "run" and is_tty == 1 {
+        os_exit(run_interactive_repl(sandbox));
+    }
+    fd_write(1, "Error: missing script path (use `pblang-pure repl` or `pblang-pure --help`)\n");
+    os_exit(1);
+}
+
+if fs_exists(script_path) == 0 {
+    fd_write(1, "Error: file not found: " + script_path + "\n");
+    os_exit(1);
+}
+
+let file_src = fs_read(script_path);
+let st_file = new_runtime_state(sandbox);
+eval_program(st_file, file_src);
+if len(st_file["err"]) > 0 {
+    fd_write(1, "Runtime error: " + st_file["err"] + "\n");
+    os_exit(1);
+}
+os_exit(0);
