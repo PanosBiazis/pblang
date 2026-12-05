@@ -465,84 +465,256 @@ static int zr_strict_verify_refs(const PbFunc *fn, PbMap *defs, PbVM *vm, const 
     return errs;
 }
 
-static int zr_cmd_check_file_ex(const char *self_exe, const char *target_file,
-                                const char *stdlib_override, bool strict_mode, bool syntax_only, bool json_mode) {
-    uint8_t *raw = NULL;
-    size_t raw_len = 0;
-    if (!zr_read_entire_file(target_file, &raw, &raw_len)) {
-        fprintf(stderr, "check: cannot read '%s'\n", target_file);
-        return 1;
+static void zr_fprint_json_str(FILE *fp, const char *s) {
+    fputc('"', fp);
+    if (s) {
+        for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+            unsigned char c = *p;
+            if (c == '"') fputs("\\\"", fp);
+            else if (c == '\\') fputs("\\\\", fp);
+            else if (c == '\b') fputs("\\b", fp);
+            else if (c == '\f') fputs("\\f", fp);
+            else if (c == '\n') fputs("\\n", fp);
+            else if (c == '\r') fputs("\\r", fp);
+            else if (c == '\t') fputs("\\t", fp);
+            else if (c < 0x20u) fprintf(fp, "\\u%04x", (unsigned)c);
+            else fputc((int)c, fp);
+        }
     }
-    bool is_pbck = (raw_len >= 4 && (memcmp(raw, "PBCK", 4) == 0 || memcmp(raw, "PBSH", 4) == 0));
-    PbVM vm;
-    vm_init(&vm);
-    zr_configure_vm_paths(&vm, self_exe, target_file, stdlib_override);
-    PbFunc *fn = NULL;
+    fputc('"', fp);
+}
+
+typedef struct {
+    const char *path;
+    uint32_t code_len;
+    uint32_t const_len;
+    bool is_pbck;
+    bool ok;
     char err[512];
-    err[0] = '\0';
-    if (is_pbck) {
-        char derr[256];
-        derr[0] = '\0';
-        fn = pbck_deserialize_script(&vm, raw, raw_len, derr);
-        if (!fn) snprintf(err, sizeof(err), "%s", derr);
-    } else {
-        fn = zr_compile_sapp(&vm, (const char *)raw, raw_len, target_file, err);
-    }
-    free(raw);
-    if (!fn) {
-        fprintf(stderr, "Check failed (%s): %s\n", target_file, err[0] ? err : "invalid syntax");
-        vm_free(&vm);
+} ZrCheckEntry;
+
+static int zr_cmd_check_files_ex(const char *self_exe, const char *const *targets, size_t target_count,
+                                 const char *stdlib_override, bool strict_mode, bool strict_sql_mode,
+                                 bool syntax_only, bool json_mode) {
+    if (!targets || target_count == 0) {
+        fprintf(stderr, "Usage: pblang check [--strict] [--strict-sql] [--json] [--syntax-only] [--stdlib <dir>] [--] <file.sapp> [file2.sapp ...]\n");
         return 1;
     }
-    if (syntax_only || is_pbck) {
-        printf("OK (syntax): %s (%u instructions)\n", target_file, fn->code_len);
-        vm_free(&vm);
-        return 0;
+    if (target_count > (SIZE_MAX / sizeof(ZrCheckEntry))) {
+        fprintf(stderr, "check: argument list too large\n");
+        return 1;
     }
 
-    /* Delegate to full 5-pass static checker (9D SI units, EUR/USD, CAD/Presburger contracts, Quantum No-Cloning) if stdlib is present */
+    ZrCheckEntry *entries = (ZrCheckEntry *)zr_xcalloc(target_count, sizeof(ZrCheckEntry));
     char sc_cand[4160];
     sc_cand[0] = '\0';
-    if (vm.stdlib_root && *vm.stdlib_root) {
-        snprintf(sc_cand, sizeof(sc_cand), "%.4080s/static_checker.sapp", vm.stdlib_root);
-    }
-    uint32_t code_len_saved = fn->code_len;
-    uint32_t const_len_saved = fn->const_len;
-    if (sc_cand[0] && zr_file_exists_reg(sc_cand)) {
-        vm_free(&vm);
-        ZrCaps scaps;
-        zr_caps_allow_all(&scaps);
-        char *cargs[4];
-        int cn = 0;
-        if (strict_mode) cargs[cn++] = (char *)"--strict";
-        if (json_mode) cargs[cn++] = (char *)"--json";
-        cargs[cn++] = (char *)target_file;
-        const char *eval_sc = "let SC = import(\"stdlib:static_checker.sapp\"); SC.cli_check_entry(os_args());";
-        int rc = zr_cmd_eval(self_exe, eval_sc, &scaps, stdlib_override, cn, cargs);
-        if (rc == 0 && !json_mode) {
-            printf("OK: %s (%u instructions, %u constants%s)\n",
-                   target_file, code_len_saved, const_len_saved, strict_mode ? ", strict + SI/contracts verified" : ", SI/contracts verified");
+
+    size_t pre_errors = 0;
+    size_t sapp_valid_count = 0;
+    size_t pbck_valid_count = 0;
+
+    /* Pass 1: Fast native Fail-Closed regular-file check + native bytecode compile/syntax verification for ALL N files. */
+    for (size_t i = 0; i < target_count; i++) {
+        const char *target_file = targets[i];
+        ZrCheckEntry *ent = &entries[i];
+        ent->path = target_file ? target_file : "";
+
+        if (!target_file || !target_file[0]) {
+            snprintf(ent->err, sizeof(ent->err), "empty file path");
+            pre_errors++;
+            if (!json_mode) fprintf(stderr, "check: empty file path\n");
+            continue;
         }
-        return rc;
+        /* Security: reject directories, FIFOs, sockets, and device nodes Fail-Closed (prevents hangs on /dev/zero or dirs). */
+        if (!zr_file_exists_reg(target_file)) {
+            snprintf(ent->err, sizeof(ent->err), "not a readable regular file: '%s'", target_file);
+            pre_errors++;
+            if (!json_mode) fprintf(stderr, "check: cannot read regular file '%s'\n", target_file);
+            continue;
+        }
+
+        uint8_t *raw = NULL;
+        size_t raw_len = 0;
+        if (!zr_read_entire_file(target_file, &raw, &raw_len)) {
+            snprintf(ent->err, sizeof(ent->err), "cannot read '%s'", target_file);
+            pre_errors++;
+            if (!json_mode) fprintf(stderr, "check: cannot read '%s'\n", target_file);
+            continue;
+        }
+
+        bool is_pbck = (raw_len >= 4 && (memcmp(raw, "PBCK", 4) == 0 || memcmp(raw, "PBSH", 4) == 0));
+        ent->is_pbck = is_pbck;
+
+        PbVM vm;
+        vm_init(&vm);
+        zr_configure_vm_paths(&vm, self_exe, target_file, stdlib_override);
+        if (!sc_cand[0] && vm.stdlib_root && *vm.stdlib_root) {
+            snprintf(sc_cand, sizeof(sc_cand), "%.4080s/static_checker.sapp", vm.stdlib_root);
+        }
+
+        PbFunc *fn = NULL;
+        char err[512];
+        err[0] = '\0';
+        if (is_pbck) {
+            char derr[256];
+            derr[0] = '\0';
+            fn = pbck_deserialize_script(&vm, raw, raw_len, derr);
+            if (!fn) snprintf(err, sizeof(err), "%s", derr[0] ? derr : "corrupt bytecode container");
+        } else {
+            fn = zr_compile_sapp(&vm, (const char *)raw, raw_len, target_file, err);
+        }
+        free(raw);
+
+        if (!fn) {
+            snprintf(ent->err, sizeof(ent->err), "%s", err[0] ? err : "invalid syntax");
+            pre_errors++;
+            if (!json_mode) fprintf(stderr, "Check failed (%s): %s\n", target_file, ent->err);
+            vm_free(&vm);
+            continue;
+        }
+
+        ent->code_len = fn->code_len;
+        ent->const_len = fn->const_len;
+        ent->ok = true;
+
+        /* Fallback strict symbol check when stdlib static_checker.sapp is unavailable */
+        if (!syntax_only && !is_pbck && strict_mode && (!sc_cand[0] || !zr_file_exists_reg(sc_cand))) {
+            vm_push_root(&vm, val_obj(fn));
+            zr_populate_polyglot_globals(&vm, vm.globals, fn);
+            PbMap *defs = pb_map_new_raw(&vm, 64);
+            vm_push_root(&vm, val_obj(defs));
+            zr_strict_collect_defs(fn, defs, &vm);
+            int serrs = zr_strict_verify_refs(fn, defs, &vm, target_file);
+            vm_pop_roots(&vm, 2);
+            if (serrs > 0) {
+                ent->ok = false;
+                snprintf(ent->err, sizeof(ent->err), "strict check found %d unresolved identifier(s)", serrs);
+                pre_errors++;
+            }
+        }
+
+        vm_free(&vm);
+        if (ent->ok) {
+            if (is_pbck) pbck_valid_count++;
+            else sapp_valid_count++;
+        }
     }
 
-    if (strict_mode) {
-        vm_push_root(&vm, val_obj(fn));
-        zr_populate_polyglot_globals(&vm, vm.globals, fn);
-        PbMap *defs = pb_map_new_raw(&vm, 64);
-        vm_push_root(&vm, val_obj(defs));
-        zr_strict_collect_defs(fn, defs, &vm);
-        int serrs = zr_strict_verify_refs(fn, defs, &vm, target_file);
-        vm_pop_roots(&vm, 2);
-        if (serrs > 0) {
-            vm_free(&vm);
-            return 1;
+    bool have_sc = (!syntax_only && sc_cand[0] && zr_file_exists_reg(sc_cand));
+
+    /* Fast path: --syntax-only OR no stdlib static_checker.sapp OR only PBCK/failed files */
+    if (!have_sc || sapp_valid_count == 0) {
+        if (json_mode) {
+            fputs("{\"ok\":", stdout);
+            fputs(pre_errors == 0 ? "true" : "false", stdout);
+            fprintf(stdout, ",\"total_errors\":%zu,\"checked_files\":%zu,\"reports\":[", pre_errors, target_count);
+            for (size_t i = 0; i < target_count; i++) {
+                if (i > 0) fputc(',', stdout);
+                fputs("{\"ok\":", stdout);
+                fputs(entries[i].ok ? "true" : "false", stdout);
+                fputs(",\"file\":", stdout);
+                zr_fprint_json_str(stdout, entries[i].path);
+                fprintf(stdout, ",\"error_count\":%d,\"instructions\":%u,\"constants\":%u",
+                        entries[i].ok ? 0 : 1, entries[i].code_len, entries[i].const_len);
+                if (!entries[i].ok) {
+                    fputs(",\"error\":", stdout);
+                    zr_fprint_json_str(stdout, entries[i].err);
+                }
+                fputc('}', stdout);
+            }
+            fputs("]}\n", stdout);
+        } else {
+            for (size_t i = 0; i < target_count; i++) {
+                if (!entries[i].ok) continue;
+                if (syntax_only || entries[i].is_pbck) {
+                    printf("OK (syntax): %s (%u instructions)\n", entries[i].path, entries[i].code_len);
+                } else {
+                    printf("OK: %s (%u instructions, %u constants%s)\n",
+                           entries[i].path, entries[i].code_len, entries[i].const_len,
+                           strict_mode ? ", strict verified" : "");
+                }
+            }
+        }
+        free(entries);
+        return pre_errors > 0 ? 1 : 0;
+    }
+
+    /* Pass 2: Batched SINGLE-VM invocation of stdlib/static_checker.sapp over ALL valid .sapp files (O(1) VM startup for unlimited args!). */
+    if (json_mode && pre_errors > 0) {
+        /* Emit unified valid JSON including pre-check failures without garbling JSON output. */
+        fputs("{\"ok\":false,", stdout);
+        fprintf(stdout, "\"total_errors\":%zu,\"checked_files\":%zu,\"reports\":[", pre_errors, target_count);
+        for (size_t i = 0; i < target_count; i++) {
+            if (i > 0) fputc(',', stdout);
+            fputs("{\"ok\":", stdout);
+            fputs(entries[i].ok ? "true" : "false", stdout);
+            fputs(",\"file\":", stdout);
+            zr_fprint_json_str(stdout, entries[i].path);
+            fprintf(stdout, ",\"error_count\":%d", entries[i].ok ? 0 : 1);
+            if (!entries[i].ok) {
+                fputs(",\"error\":", stdout);
+                zr_fprint_json_str(stdout, entries[i].err);
+            }
+            fputc('}', stdout);
+        }
+        fputs("]}\n", stdout);
+        free(entries);
+        return 1;
+    }
+
+    size_t max_cargs = sapp_valid_count + 5;
+    if (max_cargs > (size_t)INT_MAX || max_cargs > (SIZE_MAX / sizeof(char *))) {
+        fprintf(stderr, "check: too many files for static checker batch\n");
+        free(entries);
+        return 1;
+    }
+    char **cargs = (char **)zr_xcalloc(max_cargs, sizeof(char *));
+    int cn = 0;
+    if (strict_mode) cargs[cn++] = (char *)"--strict";
+    if (strict_sql_mode) cargs[cn++] = (char *)"--strict-sql";
+    if (json_mode) cargs[cn++] = (char *)"--json";
+    cargs[cn++] = (char *)"--"; /* End-of-options barrier: prevents flag injection on dash-prefixed filenames! */
+    for (size_t i = 0; i < target_count; i++) {
+        if (entries[i].ok && !entries[i].is_pbck) {
+            cargs[cn++] = (char *)entries[i].path;
         }
     }
-    printf("OK: %s (%u instructions, %u constants%s)\n",
-           target_file, fn->code_len, fn->const_len, strict_mode ? ", strict verified" : "");
-    vm_free(&vm);
-    return 0;
+
+    ZrCaps scaps;
+    zr_caps_allow_all(&scaps);
+    const char *eval_sc = "let SC = import(\"stdlib:static_checker.sapp\"); SC.cli_check_entry(os_args());";
+    int sc_rc = zr_cmd_eval(self_exe, eval_sc, &scaps, stdlib_override, cn, cargs);
+    free(cargs);
+
+    if (!json_mode) {
+        if (sc_rc == 0) {
+            for (size_t i = 0; i < target_count; i++) {
+                if (!entries[i].ok) continue;
+                if (entries[i].is_pbck) {
+                    printf("OK (syntax): %s (%u instructions)\n", entries[i].path, entries[i].code_len);
+                } else {
+                    printf("OK: %s (%u instructions, %u constants%s)\n",
+                           entries[i].path, entries[i].code_len, entries[i].const_len,
+                           strict_mode ? ", strict + SI/contracts verified" : ", SI/contracts verified");
+                }
+            }
+        } else if (pbck_valid_count > 0) {
+            for (size_t i = 0; i < target_count; i++) {
+                if (entries[i].ok && entries[i].is_pbck) {
+                    printf("OK (syntax): %s (%u instructions)\n", entries[i].path, entries[i].code_len);
+                }
+            }
+        }
+    }
+
+    free(entries);
+    return (pre_errors > 0 || sc_rc != 0) ? 1 : 0;
+}
+
+static int zr_cmd_check_file_ex(const char *self_exe, const char *target_file,
+                                const char *stdlib_override, bool strict_mode, bool syntax_only, bool json_mode) {
+    const char *one[1] = { target_file };
+    return zr_cmd_check_files_ex(self_exe, one, 1, stdlib_override, strict_mode, false, syntax_only, json_mode);
 }
 
 static int zr_cmd_check_file(const char *self_exe, const char *target_file, const char *stdlib_override) {
@@ -3030,24 +3202,71 @@ int main(int argc, char **argv) {
         return rc;
     }
     if (strcmp(sub, "check") == 0 || strcmp(sub, "--check") == 0) {
-        const char *target = NULL;
+        const char **targets = NULL;
+        size_t target_cnt = 0;
+        size_t target_cap = 0;
         const char *stdlib_ov = NULL;
         bool strict_mode = false;
+        bool strict_sql_mode = false;
         bool syntax_only = false;
         bool json_mode = false;
+        bool after_sep = false;
+
         for (int i = 2; i < argc; i++) {
-            if (strcmp(argv[i], "--stdlib") == 0 && i + 1 < argc) stdlib_ov = argv[++i];
-            else if (strcmp(argv[i], "--strict") == 0) strict_mode = true;
-            else if (strcmp(argv[i], "--syntax-only") == 0) syntax_only = true;
-            else if (strcmp(argv[i], "--json") == 0) json_mode = true;
-            else if (argv[i][0] != '-' && !target) target = argv[i];
+            const char *a = argv[i];
+            if (!after_sep && strcmp(a, "--") == 0) {
+                after_sep = true;
+                continue;
+            }
+            if (!after_sep && strcmp(a, "--stdlib") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "check: --stdlib requires a directory argument\n");
+                    free(targets);
+                    free(self_exe);
+                    return 1;
+                }
+                stdlib_ov = argv[++i];
+                continue;
+            }
+            if (!after_sep && strcmp(a, "--strict") == 0) { strict_mode = true; continue; }
+            if (!after_sep && strcmp(a, "--strict-sql") == 0) { strict_sql_mode = true; continue; }
+            if (!after_sep && strcmp(a, "--syntax-only") == 0) { syntax_only = true; continue; }
+            if (!after_sep && strcmp(a, "--json") == 0) { json_mode = true; continue; }
+            if (!after_sep && a[0] == '-' && a[1] != '\0') {
+                fprintf(stderr, "check: unknown flag '%s' (use `--` before filenames starting with `-`)\n", a);
+                free(targets);
+                free(self_exe);
+                return 1;
+            }
+            if (target_cnt == target_cap) {
+                size_t next_cap = target_cap ? (target_cap <= (SIZE_MAX / 2) ? target_cap * 2 : 0) : 16;
+                if (next_cap == 0 || next_cap > (SIZE_MAX / sizeof(const char *))) {
+                    fprintf(stderr, "check: out of memory growing file argument list\n");
+                    free(targets);
+                    free(self_exe);
+                    return 1;
+                }
+                const char **grown = (const char **)realloc(targets, next_cap * sizeof(const char *));
+                if (!grown) {
+                    fprintf(stderr, "check: out of memory\n");
+                    free(targets);
+                    free(self_exe);
+                    return 1;
+                }
+                targets = grown;
+                target_cap = next_cap;
+            }
+            targets[target_cnt++] = a;
         }
-        if (!target) {
-            fprintf(stderr, "Usage: pblang check [--strict] [--json] [--syntax-only] <file.sapp>\n");
+        if (target_cnt == 0) {
+            fprintf(stderr, "Usage: pblang check [--strict] [--strict-sql] [--json] [--syntax-only] [--stdlib <dir>] [--] <file.sapp> [file2.sapp ...]\n");
+            free(targets);
             free(self_exe);
             return 1;
         }
-        int rc = zr_cmd_check_file_ex(self_exe, target, stdlib_ov, strict_mode, syntax_only, json_mode);
+        int rc = zr_cmd_check_files_ex(self_exe, targets, target_cnt, stdlib_ov,
+                                       strict_mode, strict_sql_mode, syntax_only, json_mode);
+        free(targets);
         free(self_exe);
         return rc;
     }
