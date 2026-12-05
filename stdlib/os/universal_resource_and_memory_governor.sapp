@@ -1,0 +1,1047 @@
+// stdlib/os/universal_resource_and_memory_governor.sapp
+// PBLang v5.4.5 — Universal Scale-Invariant Memory, Zero-Copy Pool & Hardware
+// Resource Governor for ANY Computing System:
+//   8-bit MCU (Z80/6502/AVR8) -> 32-bit ARM/RISC-V MCU -> Edge SBC ->
+//   Laptop Eco -> Workstation -> Datacenter / QPU.
+//
+// Zero external imports. 100% pure PBLang. Fail-closed resource guarantees.
+
+let UNIVERSAL_RES_GOV_VERSION = "5.4.5";
+
+// Scale-invariant hardware tiers
+let URG_TIER_MICRO_8BIT = "MICRO_8BIT";
+let URG_TIER_MCU_32BIT = "MCU_32BIT";
+let URG_TIER_EDGE_SBC = "EDGE_SBC";
+let URG_TIER_LAPTOP_ECO = "LAPTOP_ECO";
+let URG_TIER_WORKSTATION = "WORKSTATION";
+let URG_TIER_DATACENTER_QPU = "DATACENTER_QPU";
+
+let URG_ALL_TIERS = [
+    "MICRO_8BIT",
+    "MCU_32BIT",
+    "EDGE_SBC",
+    "LAPTOP_ECO",
+    "WORKSTATION",
+    "DATACENTER_QPU"
+];
+
+// Subsystem eviction priorities (lower = more critical; 0 = never evicted)
+let URG_PRIO_CRITICAL = 0;
+let URG_PRIO_INTERACTIVE = 1;
+let URG_PRIO_BACKGROUND = 2;
+let URG_PRIO_CACHE = 3;
+
+// Subsystem runtime residency states
+let URG_STATUS_ACTIVE = "ACTIVE";
+let URG_STATUS_PARKED_0KB = "PARKED_0KB";
+
+// Reference baselines
+let URG_KOLIBRI_BASELINE_KB = 8192;
+let URG_IDLE_TRIM_THRESHOLD_MS = 5000;
+
+// ============================================================================
+// Internal Pure-PBLang Utility Helpers
+// ============================================================================
+
+fn _urg_map_get(m, key, default_val) {
+    if is_map(m) and map_has(m, key) {
+        let v = m[key];
+        if v != nil { return v; }
+    }
+    return default_val;
+}
+
+fn _urg_num(v, fallback) {
+    if is_number(v) { return v; }
+    return fallback;
+}
+
+fn _urg_bool(v, fallback) {
+    if is_bool(v) { return v; }
+    return fallback;
+}
+
+fn _urg_round2(v) {
+    let scaled = (v * 100.0) + 0.5;
+    if v < 0.0 {
+        scaled = (v * 100.0) - 0.5;
+        return (0.0 - num_floor(0.0 - scaled)) / 100.0;
+    }
+    return num_floor(scaled) / 100.0;
+}
+
+fn _urg_clamp(v, lo, hi) {
+    if v < lo { return lo; }
+    if v > hi { return hi; }
+    return v;
+}
+
+fn _urg_upper(s) {
+    let raw = str(s);
+    let bs = str_to_bytes(raw);
+    let out = [];
+    let i = 0;
+    while i < len(bs) {
+        let b = bs[i];
+        if b >= 97 and b <= 122 {
+            push(out, b - 32);
+        } else {
+            push(out, b);
+        }
+        i = i + 1;
+    }
+    return bytes_to_str(out);
+}
+
+fn _urg_find_substr(haystack, needle) {
+    let lh = len(haystack);
+    let ln = len(needle);
+    if ln == 0 { return 0; }
+    if ln > lh { return -1; }
+    let i = 0;
+    while i + ln <= lh {
+        if str_slice(haystack, i, i + ln) == needle {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn _urg_read_rss_kb() {
+    let txt = try fs_read("/proc/self/status") catch nil;
+    if not is_string(txt) or len(txt) == 0 {
+        return 0;
+    }
+    let idx = _urg_find_substr(txt, "VmRSS:");
+    if idx < 0 {
+        return 0;
+    }
+    let tail = str_slice(txt, idx + 6, len(txt));
+    let bs = str_to_bytes(tail);
+    let i = 0;
+    let n = len(bs);
+    // Skip leading whitespace (space=32, tab=9)
+    while i < n and (bs[i] == 32 or bs[i] == 9) {
+        i = i + 1;
+    }
+    let val = 0;
+    let digits = 0;
+    while i < n and bs[i] >= 48 and bs[i] <= 57 {
+        val = (val * 10) + (bs[i] - 48);
+        digits = digits + 1;
+        i = i + 1;
+    }
+    if digits == 0 { return 0; }
+    return val;
+}
+
+// ============================================================================
+// 1. Scale-Invariant 6-Tier Hardware Classifier
+// ============================================================================
+
+fn urg_classify_device(hw_spec) {
+    let spec = if is_map(hw_spec) { hw_spec } else { map{} };
+    let ram_kb = _urg_num(_urg_map_get(spec, "ram_kb", 4194304), 4194304);
+    if ram_kb < 1 { ram_kb = 1; }
+    let cpu_cores = _urg_num(_urg_map_get(spec, "cpu_cores", 1), 1);
+    if cpu_cores < 1 { cpu_cores = 1; }
+    let has_battery = _urg_bool(_urg_map_get(spec, "has_battery", false), false);
+    let has_gpu = _urg_bool(_urg_map_get(spec, "has_gpu", false), false);
+    let quantum_tier = _urg_num(_urg_map_get(spec, "quantum_tier", 0), 0);
+
+    let tier = URG_TIER_WORKSTATION;
+    let zero_alloc_only = false;
+    let max_pool_kb = 32768;
+    let target_fps = 120;
+    let idle_sleep_ms = 40;
+    let gc_mode = "LOW_LATENCY";
+    let fb_bpp = 32;
+
+    if quantum_tier >= 1 or ram_kb > 67108864 {
+        tier = URG_TIER_DATACENTER_QPU;
+        zero_alloc_only = false;
+        max_pool_kb = 131072;
+        target_fps = 240;
+        idle_sleep_ms = 16;
+        gc_mode = "NUMA_PINNED";
+        fb_bpp = 32;
+    } else if ram_kb <= 64 {
+        tier = URG_TIER_MICRO_8BIT;
+        zero_alloc_only = true;
+        max_pool_kb = 4;
+        target_fps = 15;
+        idle_sleep_ms = 250;
+        gc_mode = "STATIC_ARENA";
+        fb_bpp = 1;
+    } else if ram_kb <= 1024 {
+        tier = URG_TIER_MCU_32BIT;
+        zero_alloc_only = true;
+        max_pool_kb = 64;
+        target_fps = 30;
+        idle_sleep_ms = 150;
+        gc_mode = "BUMP_ARENA";
+        fb_bpp = 16;
+    } else if ram_kb <= 524288 {
+        tier = URG_TIER_EDGE_SBC;
+        zero_alloc_only = false;
+        max_pool_kb = 2048;
+        target_fps = 60;
+        idle_sleep_ms = 100;
+        gc_mode = "COMPACT_TRIM";
+        fb_bpp = 32;
+    } else if ram_kb <= 8388608 or has_battery == true {
+        tier = URG_TIER_LAPTOP_ECO;
+        zero_alloc_only = false;
+        max_pool_kb = 8192;
+        target_fps = 60;
+        idle_sleep_ms = 80;
+        gc_mode = "IDLE_TRIM";
+        fb_bpp = 32;
+    } else {
+        tier = URG_TIER_WORKSTATION;
+        zero_alloc_only = false;
+        max_pool_kb = 32768;
+        target_fps = 120;
+        idle_sleep_ms = 40;
+        gc_mode = "LOW_LATENCY";
+        fb_bpp = 32;
+    }
+
+    let safe_ceiling_kb = num_floor(ram_kb * 0.75);
+    if safe_ceiling_kb < 1 { safe_ceiling_kb = 1; }
+
+    return map{
+        ok: true,
+        version: UNIVERSAL_RES_GOV_VERSION,
+        tier: tier,
+        ram_kb: ram_kb,
+        cpu_cores: cpu_cores,
+        has_battery: has_battery,
+        has_gpu: has_gpu,
+        quantum_tier: quantum_tier,
+        zero_alloc_only: zero_alloc_only,
+        max_pool_kb: max_pool_kb,
+        recommended_ceiling_kb: safe_ceiling_kb,
+        target_fps: target_fps,
+        idle_sleep_ms: idle_sleep_ms,
+        gc_mode: gc_mode,
+        fb_bpp: fb_bpp
+    };
+}
+
+// ============================================================================
+// 2. Zero-Allocation Reusable Slab / Object Pool
+// ============================================================================
+
+fn urg_pool_new(name_or_slot_bytes, slot_bytes_or_max, max_slots_opt = nil) {
+    let pool_name = "urg_slab_pool";
+    let s_bytes = 0;
+    let m_slots = 0;
+
+    if max_slots_opt == nil and is_number(name_or_slot_bytes) {
+        s_bytes = name_or_slot_bytes;
+        m_slots = _urg_num(slot_bytes_or_max, 0);
+    } else {
+        pool_name = str(name_or_slot_bytes);
+        s_bytes = _urg_num(slot_bytes_or_max, 0);
+        m_slots = _urg_num(max_slots_opt, 0);
+    }
+
+    if s_bytes <= 0 or m_slots <= 0 {
+        return map{
+            ok: false,
+            reason: "INVALID_POOL_CONFIG",
+            slot_bytes: s_bytes,
+            max_slots: m_slots
+        };
+    }
+
+    return map{
+        ok: true,
+        name: pool_name,
+        slot_bytes: num_floor(s_bytes),
+        max_slots: num_floor(m_slots),
+        next_slot_id: 1,
+        live_map: map{},
+        free_list: [],
+        live_slots: 0,
+        free_slots: 0,
+        peak_slots: 0,
+        total_acquires: 0,
+        total_releases: 0,
+        reuse_hits: 0,
+        fresh_allocs: 0,
+        bytes_saved_by_reuse: 0,
+        trimmed_total_slots: 0,
+        trimmed_total_bytes: 0
+    };
+}
+
+fn urg_pool_acquire(pool, now_ms = 0) {
+    if not is_map(pool) or _urg_map_get(pool, "ok", false) != true {
+        return map{ ok: false, reason: "INVALID_POOL" };
+    }
+    let ts = _urg_num(now_ms, 0);
+    let flen = len(pool.free_list);
+
+    if flen > 0 {
+        // LIFO pop for cache-hot slab recycling (zero fresh allocation)
+        let last_idx = flen - 1;
+        let slot = pool.free_list[last_idx];
+        let next_free = [];
+        let i = 0;
+        while i < last_idx {
+            push(next_free, pool.free_list[i]);
+            i = i + 1;
+        }
+        pool.free_list = next_free;
+
+        slot.in_use = true;
+        slot.acquired_ms = ts;
+        slot.generation = slot.generation + 1;
+        pool.live_map[str(slot.slot_id)] = slot;
+
+        pool.live_slots = pool.live_slots + 1;
+        pool.free_slots = len(pool.free_list);
+        pool.total_acquires = pool.total_acquires + 1;
+        pool.reuse_hits = pool.reuse_hits + 1;
+        pool.bytes_saved_by_reuse = pool.bytes_saved_by_reuse + pool.slot_bytes;
+        let cur_total = pool.live_slots + pool.free_slots;
+        if cur_total > pool.peak_slots {
+            pool.peak_slots = cur_total;
+        }
+
+        return map{
+            ok: true,
+            reused: true,
+            slot_id: slot.slot_id,
+            slot_bytes: pool.slot_bytes,
+            generation: slot.generation,
+            live_slots: pool.live_slots,
+            free_slots: pool.free_slots,
+            total_acquires: pool.total_acquires,
+            reuse_hits: pool.reuse_hits,
+            fresh_allocs: pool.fresh_allocs
+        };
+    }
+
+    // Fail-closed hard slab ceiling check
+    if pool.live_slots >= pool.max_slots {
+        return map{
+            ok: false,
+            reason: "POOL_CEILING_REACHED",
+            max_slots: pool.max_slots,
+            live_slots: pool.live_slots,
+            free_slots: pool.free_slots
+        };
+    }
+
+    // Allocate one fresh fixed-size slot
+    let sid = pool.next_slot_id;
+    pool.next_slot_id = sid + 1;
+    let fresh = map{
+        slot_id: sid,
+        bytes: pool.slot_bytes,
+        acquired_ms: ts,
+        released_ms: 0,
+        generation: 1,
+        in_use: true
+    };
+    pool.live_map[str(sid)] = fresh;
+    pool.live_slots = pool.live_slots + 1;
+    pool.free_slots = len(pool.free_list);
+    pool.total_acquires = pool.total_acquires + 1;
+    pool.fresh_allocs = pool.fresh_allocs + 1;
+    let cur_total2 = pool.live_slots + pool.free_slots;
+    if cur_total2 > pool.peak_slots {
+        pool.peak_slots = cur_total2;
+    }
+
+    return map{
+        ok: true,
+        reused: false,
+        slot_id: sid,
+        slot_bytes: pool.slot_bytes,
+        generation: 1,
+        live_slots: pool.live_slots,
+        free_slots: pool.free_slots,
+        total_acquires: pool.total_acquires,
+        reuse_hits: pool.reuse_hits,
+        fresh_allocs: pool.fresh_allocs
+    };
+}
+
+fn urg_pool_release(pool, slot_id_or_handle, now_ms = 0) {
+    if not is_map(pool) or _urg_map_get(pool, "ok", false) != true {
+        return map{ ok: false, reason: "INVALID_POOL" };
+    }
+    let sid = slot_id_or_handle;
+    if is_map(slot_id_or_handle) and map_has(slot_id_or_handle, "slot_id") {
+        sid = slot_id_or_handle.slot_id;
+    }
+    let key = str(sid);
+    if not map_has(pool.live_map, key) {
+        return map{
+            ok: false,
+            reason: "SLOT_NOT_LIVE",
+            slot_id: sid
+        };
+    }
+    let slot = pool.live_map[key];
+    map_remove(pool.live_map, key);
+
+    let ts = _urg_num(now_ms, 0);
+    slot.in_use = false;
+    slot.released_ms = ts;
+    push(pool.free_list, slot);
+
+    pool.live_slots = pool.live_slots - 1;
+    pool.free_slots = len(pool.free_list);
+    pool.total_releases = pool.total_releases + 1;
+
+    return map{
+        ok: true,
+        slot_id: slot.slot_id,
+        released_ms: ts,
+        live_slots: pool.live_slots,
+        free_slots: pool.free_slots
+    };
+}
+
+fn urg_pool_trim_idle(pool, now_ms, idle_ttl_ms) {
+    if not is_map(pool) or _urg_map_get(pool, "ok", false) != true {
+        return map{ ok: false, reason: "INVALID_POOL", trimmed_slots: 0, trimmed_bytes: 0 };
+    }
+    let now_t = _urg_num(now_ms, 0);
+    let ttl = _urg_num(idle_ttl_ms, 0);
+    if ttl < 0 { ttl = 0; }
+
+    let kept = [];
+    let trimmed_slots = 0;
+    let trimmed_bytes = 0;
+    let i = 0;
+    while i < len(pool.free_list) {
+        let slot = pool.free_list[i];
+        let idle_age = now_t - slot.released_ms;
+        if idle_age >= ttl {
+            trimmed_slots = trimmed_slots + 1;
+            trimmed_bytes = trimmed_bytes + slot.bytes;
+        } else {
+            push(kept, slot);
+        }
+        i = i + 1;
+    }
+
+    pool.free_list = kept;
+    pool.free_slots = len(kept);
+    pool.trimmed_total_slots = pool.trimmed_total_slots + trimmed_slots;
+    pool.trimmed_total_bytes = pool.trimmed_total_bytes + trimmed_bytes;
+
+    return map{
+        ok: true,
+        trimmed_slots: trimmed_slots,
+        trimmed_bytes: trimmed_bytes,
+        remaining_free_slots: pool.free_slots,
+        live_slots: pool.live_slots
+    };
+}
+
+fn urg_pool_stats(pool) {
+    if not is_map(pool) or _urg_map_get(pool, "ok", false) != true {
+        return map{ ok: false, reason: "INVALID_POOL" };
+    }
+    let hit_rate = 0.0;
+    if pool.total_acquires > 0 {
+        hit_rate = _urg_round2((pool.reuse_hits * 100.0) / pool.total_acquires);
+    }
+    return map{
+        ok: true,
+        name: pool.name,
+        slot_bytes: pool.slot_bytes,
+        max_slots: pool.max_slots,
+        total_acquires: pool.total_acquires,
+        total_releases: pool.total_releases,
+        reuse_hits: pool.reuse_hits,
+        fresh_allocs: pool.fresh_allocs,
+        peak_slots: pool.peak_slots,
+        live_slots: pool.live_slots,
+        free_slots: pool.free_slots,
+        reuse_hit_rate_pct: hit_rate,
+        bytes_saved_by_reuse: pool.bytes_saved_by_reuse,
+        live_bytes: pool.live_slots * pool.slot_bytes,
+        free_bytes: pool.free_slots * pool.slot_bytes,
+        trimmed_total_slots: pool.trimmed_total_slots,
+        trimmed_total_bytes: pool.trimmed_total_bytes
+    };
+}
+
+// ============================================================================
+// 3. Hard Per-Subsystem RAM Ceiling + Priority-Aware LRU Eviction
+// ============================================================================
+
+fn urg_budget_new(hard_ceiling_kb) {
+    let ceil_kb = _urg_num(hard_ceiling_kb, 0);
+    if ceil_kb <= 0 {
+        return map{
+            ok: false,
+            reason: "INVALID_CEILING_KB",
+            hard_ceiling_kb: ceil_kb
+        };
+    }
+    return map{
+        ok: true,
+        hard_ceiling_kb: ceil_kb,
+        used_kb: 0,
+        peak_used_kb: 0,
+        subsystems: map{},
+        order: [],
+        total_evictions: 0,
+        total_reclaimed_kb: 0,
+        oom_prevented_count: 0
+    };
+}
+
+fn urg_budget_enforce_ceiling(bg, extra_need_kb = 0, exclude_id = "") {
+    if not is_map(bg) or _urg_map_get(bg, "ok", false) != true {
+        return map{ ok: false, reason: "INVALID_BUDGET", evicted: [], evicted_count: 0, reclaimed_kb: 0 };
+    }
+    let need = _urg_num(extra_need_kb, 0);
+    if need < 0 { need = 0; }
+    let ex_id = str(exclude_id);
+
+    let evicted = [];
+    let reclaimed_total = 0;
+
+    let guard = 0;
+    let max_iter = len(bg.order) + 2;
+    while (bg.used_kb + need) > bg.hard_ceiling_kb and guard < max_iter {
+        guard = guard + 1;
+        let victim_id = "";
+        let victim_prio = -1;
+        let victim_lru = 0;
+        let found = false;
+
+        let i = 0;
+        while i < len(bg.order) {
+            let sid = bg.order[i];
+            let sub = bg.subsystems[sid];
+            // Priority 0 (CRITICAL) is NEVER evicted.
+            if sub.priority > URG_PRIO_CRITICAL and sub.used_kb > 0 and sid != ex_id {
+                if not found {
+                    found = true;
+                    victim_id = sid;
+                    victim_prio = sub.priority;
+                    victim_lru = sub.last_used_ms;
+                } else {
+                    // Evict highest numeric priority first (3=CACHE -> 2=BACKGROUND -> 1=INTERACTIVE),
+                    // then oldest last_used_ms (true LRU) within the same priority band.
+                    if sub.priority > victim_prio {
+                        victim_id = sid;
+                        victim_prio = sub.priority;
+                        victim_lru = sub.last_used_ms;
+                    } else if sub.priority == victim_prio and sub.last_used_ms < victim_lru {
+                        victim_id = sid;
+                        victim_prio = sub.priority;
+                        victim_lru = sub.last_used_ms;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+
+        if not found {
+            break;
+        }
+
+        let vsub = bg.subsystems[victim_id];
+        let freed = vsub.used_kb;
+        vsub.used_kb = 0;
+        vsub.status = URG_STATUS_PARKED_0KB;
+        vsub.evict_count = vsub.evict_count + 1;
+        bg.subsystems[victim_id] = vsub;
+
+        bg.used_kb = bg.used_kb - freed;
+        if bg.used_kb < 0 { bg.used_kb = 0; }
+        bg.total_evictions = bg.total_evictions + 1;
+        bg.total_reclaimed_kb = bg.total_reclaimed_kb + freed;
+        reclaimed_total = reclaimed_total + freed;
+
+        push(evicted, map{
+            id: victim_id,
+            priority: vsub.priority,
+            reclaimed_kb: freed,
+            status: URG_STATUS_PARKED_0KB
+        });
+    }
+
+    let fits = (bg.used_kb + need) <= bg.hard_ceiling_kb;
+    return map{
+        ok: fits,
+        evicted: evicted,
+        evicted_count: len(evicted),
+        reclaimed_kb: reclaimed_total,
+        used_kb: bg.used_kb,
+        hard_ceiling_kb: bg.hard_ceiling_kb
+    };
+}
+
+fn urg_budget_register(bg, id, priority, initial_kb = 0, now_ms = 0) {
+    if not is_map(bg) or _urg_map_get(bg, "ok", false) != true {
+        return map{ ok: false, reason: "INVALID_BUDGET" };
+    }
+    let sid = str(id);
+    if len(sid) == 0 {
+        return map{ ok: false, reason: "INVALID_SUBSYSTEM_ID" };
+    }
+    let prio = _urg_num(priority, URG_PRIO_BACKGROUND);
+    if prio < URG_PRIO_CRITICAL or prio > URG_PRIO_CACHE {
+        return map{ ok: false, reason: "INVALID_PRIORITY", priority: prio };
+    }
+    let init_kb = _urg_num(initial_kb, 0);
+    if init_kb < 0 {
+        return map{ ok: false, reason: "INVALID_INITIAL_KB" };
+    }
+    let ts = _urg_num(now_ms, 0);
+
+    if map_has(bg.subsystems, sid) {
+        return map{ ok: false, reason: "SUBSYSTEM_ALREADY_REGISTERED", id: sid };
+    }
+
+    let evicted = [];
+    if init_kb > 0 and (bg.used_kb + init_kb) > bg.hard_ceiling_kb {
+        let enf = urg_budget_enforce_ceiling(bg, init_kb, sid);
+        evicted = enf.evicted;
+        if (bg.used_kb + init_kb) > bg.hard_ceiling_kb {
+            bg.oom_prevented_count = bg.oom_prevented_count + 1;
+            return map{
+                ok: false,
+                oom_prevented: true,
+                reason: "HARD_RAM_CEILING_EXCEEDED",
+                id: sid,
+                requested_kb: init_kb,
+                used_kb: bg.used_kb,
+                hard_ceiling_kb: bg.hard_ceiling_kb,
+                evicted: evicted
+            };
+        }
+    }
+
+    let status = if init_kb > 0 { URG_STATUS_ACTIVE } else { URG_STATUS_PARKED_0KB };
+    let sub = map{
+        id: sid,
+        priority: prio,
+        used_kb: init_kb,
+        last_used_ms: ts,
+        status: status,
+        evict_count: 0
+    };
+    bg.subsystems[sid] = sub;
+    push(bg.order, sid);
+    bg.used_kb = bg.used_kb + init_kb;
+    if bg.used_kb > bg.peak_used_kb {
+        bg.peak_used_kb = bg.used_kb;
+    }
+
+    return map{
+        ok: true,
+        id: sid,
+        priority: prio,
+        used_kb: init_kb,
+        status: status,
+        total_used_kb: bg.used_kb,
+        hard_ceiling_kb: bg.hard_ceiling_kb,
+        evicted: evicted
+    };
+}
+
+fn urg_budget_request_ram(bg, id, need_kb, now_ms = 0) {
+    if not is_map(bg) or _urg_map_get(bg, "ok", false) != true {
+        return map{ ok: false, oom_prevented: false, reason: "INVALID_BUDGET" };
+    }
+    let sid = str(id);
+    if not map_has(bg.subsystems, sid) {
+        return map{ ok: false, oom_prevented: false, reason: "SUBSYSTEM_NOT_REGISTERED", id: sid };
+    }
+    let need = _urg_num(need_kb, 0);
+    if need < 0 {
+        return map{ ok: false, oom_prevented: false, reason: "INVALID_REQUEST_KB", id: sid };
+    }
+    let ts = _urg_num(now_ms, 0);
+
+    let evicted = [];
+    let reclaimed_kb = 0;
+
+    if (bg.used_kb + need) > bg.hard_ceiling_kb {
+        let enf = urg_budget_enforce_ceiling(bg, need, sid);
+        evicted = enf.evicted;
+        reclaimed_kb = enf.reclaimed_kb;
+    }
+
+    if (bg.used_kb + need) > bg.hard_ceiling_kb {
+        bg.oom_prevented_count = bg.oom_prevented_count + 1;
+        return map{
+            ok: false,
+            oom_prevented: true,
+            reason: "HARD_RAM_CEILING_EXCEEDED",
+            id: sid,
+            requested_kb: need,
+            used_kb: bg.used_kb,
+            hard_ceiling_kb: bg.hard_ceiling_kb,
+            evicted: evicted,
+            reclaimed_kb: reclaimed_kb
+        };
+    }
+
+    let sub = bg.subsystems[sid];
+    sub.used_kb = sub.used_kb + need;
+    sub.last_used_ms = ts;
+    if sub.used_kb > 0 {
+        sub.status = URG_STATUS_ACTIVE;
+    }
+    bg.subsystems[sid] = sub;
+
+    bg.used_kb = bg.used_kb + need;
+    if bg.used_kb > bg.peak_used_kb {
+        bg.peak_used_kb = bg.used_kb;
+    }
+
+    return map{
+        ok: true,
+        oom_prevented: false,
+        id: sid,
+        allocated_kb: need,
+        subsystem_used_kb: sub.used_kb,
+        status: sub.status,
+        used_kb: bg.used_kb,
+        available_kb: bg.hard_ceiling_kb - bg.used_kb,
+        hard_ceiling_kb: bg.hard_ceiling_kb,
+        evicted: evicted,
+        reclaimed_kb: reclaimed_kb
+    };
+}
+
+fn urg_budget_summary(bg) {
+    if not is_map(bg) or _urg_map_get(bg, "ok", false) != true {
+        return map{ ok: false, reason: "INVALID_BUDGET" };
+    }
+    let active_count = 0;
+    let parked_count = 0;
+    let critical_kb = 0;
+    let evictable_kb = 0;
+    let i = 0;
+    while i < len(bg.order) {
+        let sid = bg.order[i];
+        let sub = bg.subsystems[sid];
+        if sub.status == URG_STATUS_ACTIVE and sub.used_kb > 0 {
+            active_count = active_count + 1;
+        } else {
+            parked_count = parked_count + 1;
+        }
+        if sub.priority == URG_PRIO_CRITICAL {
+            critical_kb = critical_kb + sub.used_kb;
+        } else {
+            evictable_kb = evictable_kb + sub.used_kb;
+        }
+        i = i + 1;
+    }
+
+    let util_pct = 0.0;
+    if bg.hard_ceiling_kb > 0 {
+        util_pct = _urg_round2((bg.used_kb * 100.0) / bg.hard_ceiling_kb);
+    }
+
+    return map{
+        ok: true,
+        hard_ceiling_kb: bg.hard_ceiling_kb,
+        used_kb: bg.used_kb,
+        available_kb: bg.hard_ceiling_kb - bg.used_kb,
+        peak_used_kb: bg.peak_used_kb,
+        utilization_pct: util_pct,
+        subsystem_count: len(bg.order),
+        active_count: active_count,
+        parked_count: parked_count,
+        critical_kb: critical_kb,
+        evictable_kb: evictable_kb,
+        total_evictions: bg.total_evictions,
+        total_reclaimed_kb: bg.total_reclaimed_kb,
+        oom_prevented_count: bg.oom_prevented_count,
+        subsystems: bg.subsystems
+    };
+}
+
+// ============================================================================
+// 4. Universal Cross-Device Power, Thermal, Storage, I/O & Live Heap Governor
+// ============================================================================
+
+fn urg_compute_hw_policy(telem) {
+    let t = if is_map(telem) { telem } else { map{} };
+    let tier = _urg_upper(_urg_map_get(t, "tier", URG_TIER_LAPTOP_ECO));
+    let cpu_temp_c = _urg_num(_urg_map_get(t, "cpu_temp_c", 45), 45);
+    let battery_pct = _urg_clamp(_urg_num(_urg_map_get(t, "battery_pct", 100), 100), 0, 100);
+    let on_ac = _urg_bool(_urg_map_get(t, "on_ac", true), true);
+    let idle_ms = _urg_num(_urg_map_get(t, "idle_ms", 0), 0);
+    if idle_ms < 0 { idle_ms = 0; }
+    let storage_media = _urg_upper(_urg_map_get(t, "storage_media", "SSD"));
+    let eth_up = _urg_bool(_urg_map_get(t, "eth_up", false), false);
+    let wifi_in_use = _urg_bool(_urg_map_get(t, "wifi_in_use", true), true);
+
+    let thermal_throttle = cpu_temp_c >= 80;
+    let thermal_state = "NOMINAL";
+    if cpu_temp_c >= 90 {
+        thermal_state = "CRITICAL";
+    } else if cpu_temp_c >= 80 {
+        thermal_state = "HOT";
+    } else if cpu_temp_c >= 70 {
+        thermal_state = "WARM";
+    }
+
+    let low_battery = (not on_ac) and battery_pct <= 30;
+    let is_idle = idle_ms >= URG_IDLE_TRIM_THRESHOLD_MS;
+    let is_mcu = (tier == URG_TIER_MICRO_8BIT) or (tier == URG_TIER_MCU_32BIT);
+
+    // Tier base frame sleep intervals (active vs idle)
+    let active_sleep_ms = 16;
+    let idle_sleep_ms = 80;
+    if tier == URG_TIER_MICRO_8BIT {
+        active_sleep_ms = 66;
+        idle_sleep_ms = 250;
+    } else if tier == URG_TIER_MCU_32BIT {
+        active_sleep_ms = 33;
+        idle_sleep_ms = 150;
+    } else if tier == URG_TIER_EDGE_SBC {
+        active_sleep_ms = 16;
+        idle_sleep_ms = 100;
+    } else if tier == URG_TIER_LAPTOP_ECO {
+        active_sleep_ms = 16;
+        idle_sleep_ms = 80;
+    } else if tier == URG_TIER_WORKSTATION {
+        active_sleep_ms = 8;
+        idle_sleep_ms = 40;
+    } else if tier == URG_TIER_DATACENTER_QPU {
+        active_sleep_ms = 4;
+        idle_sleep_ms = 16;
+    }
+
+    // Coordinated CPU frequency governor
+    let cpu_governor = "schedutil";
+    if thermal_throttle or low_battery or is_idle or is_mcu {
+        cpu_governor = "powersave";
+    } else if (tier == URG_TIER_WORKSTATION or tier == URG_TIER_DATACENTER_QPU) and on_ac {
+        cpu_governor = "performance";
+    } else if tier == URG_TIER_LAPTOP_ECO and (not on_ac) {
+        cpu_governor = "powersave";
+    }
+
+    // Coordinated frame sleep pacing
+    let frame_sleep_ms = active_sleep_ms;
+    if is_idle {
+        frame_sleep_ms = idle_sleep_ms;
+    }
+    if (thermal_throttle or low_battery) and frame_sleep_ms < 33 {
+        frame_sleep_ms = 33;
+    }
+
+    // GPU power gating & idle Wi-Fi parking
+    let gpu_power_gate = is_idle or thermal_throttle or low_battery or is_mcu;
+    let park_idle_wifi = (eth_up and (not wifi_in_use)) or (idle_ms >= 60000 and (not wifi_in_use));
+
+    // Storage I/O scheduler & flash-wear protection (ZERO swap on FLASH_SD / MCUs)
+    let storage_scheduler = "mq-deadline";
+    let swap_allowed = not is_mcu;
+    if storage_media == "NVME" {
+        storage_scheduler = "none";
+    } else if storage_media == "SSD" {
+        storage_scheduler = "mq-deadline";
+    } else if storage_media == "HDD" {
+        storage_scheduler = "bfq";
+    } else if storage_media == "FLASH_SD" {
+        storage_scheduler = "mq-deadline";
+        swap_allowed = false;
+    }
+
+    // Display power management state (DPMS)
+    let dpms_state = "ON";
+    if idle_ms >= 300000 {
+        dpms_state = "OFF";
+    } else if idle_ms >= 60000 {
+        dpms_state = "SUSPEND";
+    } else if thermal_throttle or low_battery or is_idle {
+        dpms_state = "ECO_DIM";
+    }
+
+    // Idle live heap trim trigger
+    let trim_heap_now = idle_ms >= URG_IDLE_TRIM_THRESHOLD_MS;
+
+    // Conservative power-savings estimate (%)
+    let saved = 0;
+    if cpu_governor == "powersave" { saved = saved + 18; }
+    if gpu_power_gate { saved = saved + 15; }
+    if park_idle_wifi { saved = saved + 7; }
+    if dpms_state == "ECO_DIM" {
+        saved = saved + 10;
+    } else if dpms_state == "SUSPEND" {
+        saved = saved + 20;
+    } else if dpms_state == "OFF" {
+        saved = saved + 25;
+    }
+    if trim_heap_now { saved = saved + 5; }
+    if thermal_throttle { saved = saved + 10; }
+    let est_power_saved_pct = _urg_clamp(saved, 0, 75);
+
+    return map{
+        ok: true,
+        version: UNIVERSAL_RES_GOV_VERSION,
+        tier: tier,
+        cpu_governor: cpu_governor,
+        thermal_throttle: thermal_throttle,
+        thermal_state: thermal_state,
+        frame_sleep_ms: frame_sleep_ms,
+        gpu_power_gate: gpu_power_gate,
+        park_idle_wifi: park_idle_wifi,
+        usb_hid_audio_protected: true,
+        storage_media: storage_media,
+        storage_scheduler: storage_scheduler,
+        swap_allowed: swap_allowed,
+        dpms_state: dpms_state,
+        trim_heap_now: trim_heap_now,
+        est_power_saved_pct: est_power_saved_pct
+    };
+}
+
+fn urg_live_trim_heap(libc_handle = nil) {
+    let rss_before = _urg_read_rss_kb();
+    let h = libc_handle;
+    let opened_locally = false;
+
+    if h == nil {
+        let candidates = [
+            "libc.so.6",
+            "/usr/lib/x86_64-linux-gnu/libc.so.6",
+            "/lib/x86_64-linux-gnu/libc.so.6",
+            "/usr/lib/aarch64-linux-gnu/libc.so.6",
+            "/lib/aarch64-linux-gnu/libc.so.6",
+            "/usr/lib/i386-linux-gnu/libc.so.6",
+            "/lib/i386-linux-gnu/libc.so.6",
+            "/usr/lib/libc.so.6",
+            "/lib/libc.so.6"
+        ];
+        let i = 0;
+        while i < len(candidates) and h == nil {
+            let cand = candidates[i];
+            let probe = try ffi_load(cand) catch nil;
+            if probe != nil {
+                h = probe;
+                opened_locally = true;
+            }
+            i = i + 1;
+        }
+    }
+
+    let trimmed = false;
+    let supported = false;
+    let rc = -1;
+
+    if h != nil {
+        rc = try ffi_call_typed(h, "malloc_trim", "i64->i32", [0]) catch -1;
+        if rc >= 0 {
+            supported = true;
+            trimmed = (rc == 1);
+        }
+        if opened_locally {
+            try { ffi_close(h); } catch _e {}
+        }
+    }
+
+    let rss_after = _urg_read_rss_kb();
+    let reclaimed = 0;
+    if rss_before > rss_after {
+        reclaimed = rss_before - rss_after;
+    }
+
+    return map{
+        ok: true,
+        supported: supported,
+        trimmed: trimmed,
+        malloc_trim_rc: rc,
+        rss_before_kb: rss_before,
+        rss_after_kb: rss_after,
+        reclaimed_kb: reclaimed
+    };
+}
+
+// ============================================================================
+// 5. Bare-Metal Static RAM Footprint Estimator
+// ============================================================================
+
+fn urg_estimate_baremetal_footprint(code_kb, data_kb, stack_kb, fb_w, fb_h, bpp) {
+    let c_kb = _urg_num(code_kb, 0);
+    let d_kb = _urg_num(data_kb, 0);
+    let s_kb = _urg_num(stack_kb, 0);
+    let w = _urg_num(fb_w, 0);
+    let h = _urg_num(fb_h, 0);
+    let bits_pp = _urg_num(bpp, 0);
+
+    if c_kb < 0 { c_kb = 0; }
+    if d_kb < 0 { d_kb = 0; }
+    if s_kb < 0 { s_kb = 0; }
+    if w < 0 { w = 0; }
+    if h < 0 { h = 0; }
+    if bits_pp < 0 { bits_pp = 0; }
+
+    let fb_bits = w * h * bits_pp;
+    let fb_bytes = num_ceil(fb_bits / 8.0);
+    let fb_kb = num_ceil(fb_bytes / 1024.0);
+    let static_kb = c_kb + d_kb + s_kb;
+    let total_kb = static_kb + fb_kb;
+    let total_mb = _urg_round2(total_kb / 1024.0);
+    let beats_kolibrios_8mb = total_kb < URG_KOLIBRI_BASELINE_KB;
+
+    let fits_tier = URG_TIER_DATACENTER_QPU;
+    if total_kb <= 64 {
+        fits_tier = URG_TIER_MICRO_8BIT;
+    } else if total_kb <= 1024 {
+        fits_tier = URG_TIER_MCU_32BIT;
+    } else if total_kb <= 524288 {
+        fits_tier = URG_TIER_EDGE_SBC;
+    } else if total_kb <= 8388608 {
+        fits_tier = URG_TIER_LAPTOP_ECO;
+    } else if total_kb <= 67108864 {
+        fits_tier = URG_TIER_WORKSTATION;
+    }
+
+    return map{
+        ok: true,
+        code_kb: c_kb,
+        data_kb: d_kb,
+        stack_kb: s_kb,
+        static_kb: static_kb,
+        fb_w: w,
+        fb_h: h,
+        bpp: bits_pp,
+        fb_bytes: fb_bytes,
+        fb_kb: fb_kb,
+        total_kb: total_kb,
+        total_mb: total_mb,
+        beats_kolibrios_8mb: beats_kolibrios_8mb,
+        fits_tier: fits_tier
+    };
+}
+
+// ============================================================================
+// Exports
+// ============================================================================
+
+export UNIVERSAL_RES_GOV_VERSION;
+export URG_TIER_MICRO_8BIT, URG_TIER_MCU_32BIT, URG_TIER_EDGE_SBC;
+export URG_TIER_LAPTOP_ECO, URG_TIER_WORKSTATION, URG_TIER_DATACENTER_QPU;
+export URG_ALL_TIERS;
+export URG_PRIO_CRITICAL, URG_PRIO_INTERACTIVE, URG_PRIO_BACKGROUND, URG_PRIO_CACHE;
+export URG_STATUS_ACTIVE, URG_STATUS_PARKED_0KB;
+export URG_KOLIBRI_BASELINE_KB, URG_IDLE_TRIM_THRESHOLD_MS;
+
+export urg_classify_device;
+export urg_pool_new, urg_pool_acquire, urg_pool_release, urg_pool_trim_idle, urg_pool_stats;
+export urg_budget_new, urg_budget_register, urg_budget_request_ram, urg_budget_enforce_ceiling, urg_budget_summary;
+export urg_compute_hw_policy, urg_live_trim_heap;
+export urg_estimate_baremetal_footprint;

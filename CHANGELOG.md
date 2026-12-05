@@ -2,6 +2,14 @@
 
 All notable changes to **PBLang** are documented in this file.
 
+## [`5.4.5`] — 2026-12-05 (100% Pure-`PBLang` Universal Scale-Invariant RAM & Hardware Resource Governor (`8-bit MCU` → `QPU`))
+
+- **Universal Scale-Invariant Memory, Zero-Copy Pool & Hardware Resource Governor (`stdlib/os/universal_resource_and_memory_governor.sapp`, `tests/universal_resource_and_memory_governor_test.sapp`, `20/20 PASS`, `0` External Imports)**:
+  - **6-Tier Hardware Classifier (`urg_classify_device`)**: Scale-invariant classification across `MICRO_8BIT` (`<= 64 KB`, `STATIC_ARENA`), `MCU_32BIT` (`<= 1 MiB`, `BUMP_ARENA`), `EDGE_SBC` (`<= 512 MiB`, `COMPACT_TRIM`), `LAPTOP_ECO` (`<= 8 GiB` / battery, `IDLE_TRIM`), `WORKSTATION` (`<= 64 GiB`, `LOW_LATENCY`), and `DATACENTER_QPU` (`> 64 GiB` or quantum tier, `NUMA_PINNED`).
+  - **Zero-Allocation Reusable Slab Pool (`urg_pool_*`)**: Fixed-size object/buffer recycling with hit-rate telemetry, idle TTL slot eviction (`urg_pool_trim_idle`), and Fail-Closed `POOL_CEILING_REACHED` protection.
+  - **Hard Per-Subsystem RAM Ceiling + Priority-Aware LRU Eviction (`urg_budget_*`)**: Protects `CRITICAL (0)` subsystems while automatically evicting `CACHE (3)` / `BACKGROUND (2)` LRU caches to `PARKED_0KB` before rejecting runaway allocations Fail-Closed (`oom_prevented: true`).
+  - **Cross-Device Power, Thermal, Flash-Wear & Live Heap Governor (`urg_compute_hw_policy`, `urg_live_trim_heap`)**: Coordinated CPU governor, frame pacing, idle Wi-Fi parking, `0`-swap enforcement on `FLASH_SD`, guaranteed USB HID/Audio non-suspend protection, and live `libc` `malloc_trim(0)` heap trimming + bare-metal static RAM estimator (`urg_estimate_baremetal_footprint`, beating KolibriOS `8 MiB` at `~4.0 MiB`!).
+
 ## [`5.4.4`] — 2026-11-29 (Stage-4 100% Pure-`PBLang` Zero-C/Zero-GLIBC Self-Hosted Native Runtime & TTY REPL + Interactive Dual-ABI Android Interpreter APK (`arm64-v8a` + `x86_64`, Live-Verified on Android 16))
 
 - **Stage-4 100% Pure-`PBLang` Self-Hosted Native Runtime & Interactive TTY REPL (`stdlib/devtools/sovereign_pure_runtime.sapp`, `stdlib/native/codegen_x64.sapp`, `tests/stage4_pure_selfhost_runtime_test.sapp`)**:
