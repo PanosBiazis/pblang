@@ -1,15 +1,15 @@
 // stdlib/ai/multimodal_perception_nd.sapp
-// PBLang v5.5.0 — Universal Human + AI Multimodal Perception Standard Library:
-//   1. N-D Heatmap Engine (1D/2D/3D/4D+, N-D coordinate decoder, top-K hotspots, ASCII, diff)
-//   2. UI / Visual Spatial Layout & Quality Inspector (WCAG 2.1 contrast, overlap/clipping, 8x6 occupancy)
-//   3. Audio / Signal / Sensor Analyzer (RMS/dB/peak/crest/ZCR/clipping/silence + pure-PBLang DFT & 7-band profile)
-//   4. Video / Framebuffer Temporal Motion, Freeze, Stutter & Tearing Auditor
+// PBLang v5.6.0 — Universal Human + AI Multimodal Perception Standard Library:
+//   1. N-D Heatmap, Separable 2D Gaussian Blur, 3x3 Sobel Edges & 4-Connected Components
+//   2. UI / Visual Spatial Layout, WCAG 2.1 Contrast, Colorblindness (CVD) Audit & Touch Targets
+//   3. Audio / Signal / Sensor Analyzer (Waveform, O(N log N) Radix-2 FFT, STFT Spectrogram & DFT)
+//   4. Video / Framebuffer Temporal Motion, Block-Matching Optical Flow, Freeze, Stutter & Tearing
 //   5. Bidirectional UI/Object <-> Exact Source-Code Spatial Map (CodeSpatialBinder + .sapp scanner)
 //
 // Zero external imports. 100% pure PBLang. Fail-closed validation.
 // Licensed under Apache-2.0.
 
-let PERCEPTION_ND_VERSION = "5.5.0";
+let PERCEPTION_ND_VERSION = "5.6.0";
 let PERCEPTION_ASCII_RAMP = " .:-=+*#%@";
 let PERCEPTION_WCAG_AA = 4.5;
 let PERCEPTION_WCAG_AA_LARGE = 3.0;
@@ -943,6 +943,471 @@ fn sig_analyze_waveform(samples, sample_rate = 44100, opts = nil) {
     };
 }
 
+fn _perc_is_pow2(n) {
+    if n < 1 { return false; }
+    let v = num_floor(n);
+    if v != n { return false; }
+    while v > 1 {
+        if v % 2 != 0 { return false; }
+        v = num_floor(v / 2);
+    }
+    return true;
+}
+
+fn _perc_next_pow2_clamped(n, min_p, max_p) {
+    let target = num_floor(n);
+    if target <= min_p { return min_p; }
+    if target >= max_p { return max_p; }
+    let p = min_p;
+    while p < target and p < max_p {
+        p = p * 2;
+    }
+    if p > max_p { p = max_p; }
+    return p;
+}
+
+fn _perc_fft_core(re_in, im_in, n_fft) {
+    let re = [];
+    let im = [];
+    let i = 0;
+    while i < n_fft {
+        array_push(re, re_in[i] * 1.0);
+        array_push(im, im_in[i] * 1.0);
+        i = i + 1;
+    }
+
+    // In-place bit-reversal permutation (pure arithmetic, zero bitwise ops)
+    let half_n = num_floor(n_fft / 2);
+    let j = 0;
+    i = 0;
+    while i < n_fft {
+        if i < j {
+            let tr = re[i];
+            re[i] = re[j];
+            re[j] = tr;
+            let ti = im[i];
+            im[i] = im[j];
+            im[j] = ti;
+        }
+        let bit = half_n;
+        while bit > 0 and j >= bit {
+            j = j - bit;
+            bit = num_floor(bit / 2);
+        }
+        j = j + bit;
+        i = i + 1;
+    }
+
+    // Precompute twiddle factors once: W_N^k = exp(-i * 2*pi*k / N) for k = 0..N/2-1
+    let tw_re = [];
+    let tw_im = [];
+    let inv_n = _PERC_TWO_PI / (n_fft * 1.0);
+    let tk = 0;
+    while tk < half_n {
+        let ang = (0.0 - inv_n) * (tk * 1.0);
+        array_push(tw_re, num_cos(ang));
+        array_push(tw_im, num_sin(ang));
+        tk = tk + 1;
+    }
+
+    // Iterative Cooley-Tukey Radix-2 butterfly passes: O(N log N)
+    let size = 2;
+    while size <= n_fft {
+        let half = num_floor(size / 2);
+        let step = num_floor(n_fft / size);
+        let start = 0;
+        while start < n_fft {
+            let k = 0;
+            while k < half {
+                let tw_idx = k * step;
+                let wr = tw_re[tw_idx];
+                let wi = tw_im[tw_idx];
+                let u_idx = start + k;
+                let v_idx = u_idx + half;
+                let vr = re[v_idx];
+                let vi = im[v_idx];
+                let tr = (wr * vr) - (wi * vi);
+                let ti = (wr * vi) + (wi * vr);
+                let ur = re[u_idx];
+                let ui = im[u_idx];
+                re[u_idx] = ur + tr;
+                im[u_idx] = ui + ti;
+                re[v_idx] = ur - tr;
+                im[v_idx] = ui - ti;
+                k = k + 1;
+            }
+            start = start + size;
+        }
+        size = size * 2;
+    }
+
+    return map{ re: re, im: im };
+}
+
+fn sig_fft_radix2(samples, sample_rate = 44100, opts = nil) {
+    if not is_array(samples) or len(samples) < 2 {
+        return map{ ok: false, error: "INSUFFICIENT_SAMPLES" };
+    }
+    if _perc_is_nan_or_inf(sample_rate) or sample_rate <= 0 {
+        return map{ ok: false, error: "INVALID_SAMPLE_RATE" };
+    }
+
+    let t0 = time_ms();
+    let raw_n = len(samples);
+    let win_name = str_lower(str(_perc_opt(opts, "window", "hann")));
+    if win_name != "hann" and win_name != "hamming" and win_name != "rect" {
+        return map{ ok: false, error: "INVALID_WINDOW", window: win_name };
+    }
+
+    let req_n = _perc_opt(opts, "n_fft", nil);
+    let n_fft = 8;
+    if req_n != nil {
+        if not _perc_is_pos_int(req_n) {
+            return map{ ok: false, error: "INVALID_N_FFT" };
+        }
+        n_fft = _perc_next_pow2_clamped(req_n, 8, 4096);
+    } else {
+        n_fft = _perc_next_pow2_clamped(raw_n, 8, 4096);
+    }
+
+    let copy_n = num_min(raw_n, n_fft);
+    let i = 0;
+    while i < copy_n {
+        if _perc_is_nan_or_inf(samples[i]) {
+            return map{ ok: false, error: "NON_FINITE_SAMPLE", index: i };
+        }
+        i = i + 1;
+    }
+
+    // Apply window and zero-pad/slice to n_fft
+    let re_in = [];
+    let im_in = [];
+    let win_sum = 0.0;
+    let denom_w = if n_fft > 1 { (n_fft - 1) * 1.0 } else { 1.0 };
+    i = 0;
+    while i < n_fft {
+        let w = 1.0;
+        if win_name == "hann" {
+            w = 0.5 * (1.0 - num_cos((_PERC_TWO_PI * (i * 1.0)) / denom_w));
+        } else if win_name == "hamming" {
+            w = 0.54 - 0.46 * num_cos((_PERC_TWO_PI * (i * 1.0)) / denom_w);
+        }
+        let x = if i < copy_n { samples[i] * 1.0 } else { 0.0 };
+        array_push(re_in, x * w);
+        array_push(im_in, 0.0);
+        win_sum = win_sum + w;
+        i = i + 1;
+    }
+    if win_sum <= 1e-12 { win_sum = n_fft * 1.0; }
+
+    let fft_res = _perc_fft_core(re_in, im_in, n_fft);
+    let re = fft_res.re;
+    let im = fft_res.im;
+
+    let sr = sample_rate * 1.0;
+    let nyquist_bin = num_floor(n_fft / 2);
+    let bin_hz = sr / (n_fft * 1.0);
+
+    let bins = [];
+    let magnitudes = [];
+    let phases = [];
+    let freqs_hz = [];
+
+    let b_sub_bass = 0.0;
+    let b_bass = 0.0;
+    let b_low_mid = 0.0;
+    let b_mid = 0.0;
+    let b_high_mid = 0.0;
+    let b_presence = 0.0;
+    let b_air = 0.0;
+    let centroid_num = 0.0;
+    let centroid_den = 0.0;
+
+    let k = 0;
+    while k <= nyquist_bin {
+        let rk = re[k];
+        let ik = im[k];
+        let scale = if k == 0 or k == nyquist_bin {
+            1.0 / win_sum
+        } else {
+            2.0 / win_sum
+        };
+        let mag = num_sqrt((rk * rk) + (ik * ik)) * scale;
+        let phase = num_atan2(ik, rk);
+        let freq = (k * 1.0) * bin_hz;
+
+        array_push(bins, k);
+        array_push(magnitudes, mag);
+        array_push(phases, phase);
+        array_push(freqs_hz, freq);
+
+        if k >= 1 {
+            centroid_num = centroid_num + (freq * mag);
+            centroid_den = centroid_den + mag;
+            let energy = mag * mag;
+            if freq >= 20.0 and freq < 60.0 {
+                b_sub_bass = b_sub_bass + energy;
+            } else if freq >= 60.0 and freq < 250.0 {
+                b_bass = b_bass + energy;
+            } else if freq >= 250.0 and freq < 500.0 {
+                b_low_mid = b_low_mid + energy;
+            } else if freq >= 500.0 and freq < 2000.0 {
+                b_mid = b_mid + energy;
+            } else if freq >= 2000.0 and freq < 4000.0 {
+                b_high_mid = b_high_mid + energy;
+            } else if freq >= 4000.0 and freq < 6000.0 {
+                b_presence = b_presence + energy;
+            } else if freq >= 6000.0 {
+                b_air = b_air + energy;
+            }
+        }
+        k = k + 1;
+    }
+
+    let num_bins = len(bins);
+    let top_k = num_floor(_perc_opt(opts, "top_k", 5));
+    if top_k < 1 { top_k = 1; }
+    if top_k > (num_bins - 1) { top_k = num_bins - 1; }
+
+    let used = [];
+    let u = 0;
+    while u < num_bins {
+        array_push(used, false);
+        u = u + 1;
+    }
+
+    let top_peaks = [];
+    let p = 0;
+    while p < top_k {
+        let best_k = -1;
+        let best_mag = -1.0;
+        let s_i = 1;
+        while s_i < num_bins {
+            if not used[s_i] and magnitudes[s_i] > best_mag {
+                best_k = s_i;
+                best_mag = magnitudes[s_i];
+            }
+            s_i = s_i + 1;
+        }
+        if best_k < 0 { break; }
+        used[best_k] = true;
+        array_push(top_peaks, map{
+            bin: best_k,
+            freq_hz: freqs_hz[best_k],
+            mag: magnitudes[best_k],
+            phase: phases[best_k]
+        });
+        p = p + 1;
+    }
+
+    let spectral_centroid = if centroid_den > 1e-12 {
+        centroid_num / centroid_den
+    } else {
+        0.0
+    };
+    let dominant_freq = if len(top_peaks) > 0 { top_peaks[0].freq_hz } else { 0.0 };
+    let elapsed_ms = num_max(0.0, time_ms() - t0);
+
+    return map{
+        ok: true,
+        n_fft: n_fft,
+        sample_rate: sr,
+        bin_hz: bin_hz,
+        window: win_name,
+        bins: bins,
+        magnitudes: magnitudes,
+        phases: phases,
+        freqs_hz: freqs_hz,
+        top_peaks: top_peaks,
+        dominant_freq_hz: dominant_freq,
+        spectral_centroid_hz: spectral_centroid,
+        band_energy: map{
+            sub_bass: b_sub_bass,
+            bass: b_bass,
+            low_mid: b_low_mid,
+            mid: b_mid,
+            high_mid: b_high_mid,
+            presence: b_presence,
+            air: b_air
+        },
+        elapsed_ms: elapsed_ms
+    };
+}
+
+fn sig_stft_spectrogram(samples, sample_rate = 44100, frame_size = 64, hop_size = 32, opts = nil) {
+    if not is_array(samples) or len(samples) < 4 {
+        return map{ ok: false, error: "INSUFFICIENT_SAMPLES" };
+    }
+    if _perc_is_nan_or_inf(sample_rate) or sample_rate <= 0 {
+        return map{ ok: false, error: "INVALID_SAMPLE_RATE" };
+    }
+    if not _perc_is_pos_int(frame_size) {
+        return map{ ok: false, error: "INVALID_FRAME_SIZE" };
+    }
+    let fsize = _perc_next_pow2_clamped(frame_size, 8, 1024);
+    if not _perc_is_pos_int(hop_size) or num_floor(hop_size) > fsize {
+        return map{ ok: false, error: "INVALID_HOP_SIZE" };
+    }
+    let hstep = num_floor(hop_size);
+    let win_name = str_lower(str(_perc_opt(opts, "window", "hann")));
+    if win_name != "hann" and win_name != "hamming" and win_name != "rect" {
+        return map{ ok: false, error: "INVALID_WINDOW", window: win_name };
+    }
+
+    let n = len(samples);
+    let i = 0;
+    while i < n {
+        if _perc_is_nan_or_inf(samples[i]) {
+            return map{ ok: false, error: "NON_FINITE_SAMPLE", index: i };
+        }
+        i = i + 1;
+    }
+
+    let sr = sample_rate * 1.0;
+    let spec_matrix = [];
+    let frame_times_ms = [];
+    let peak_freq_track = [];
+    let freqs_hz = [];
+    let global_max = 0.0;
+
+    let starts = [];
+    if n < fsize {
+        array_push(starts, 0);
+    } else {
+        let pos = 0;
+        while (pos + fsize) <= n {
+            array_push(starts, pos);
+            pos = pos + hstep;
+        }
+    }
+
+    let fi = 0;
+    while fi < len(starts) {
+        let s0 = starts[fi];
+        let seg = [];
+        let j = 0;
+        while j < fsize {
+            let idx = s0 + j;
+            if idx < n {
+                array_push(seg, samples[idx] * 1.0);
+            } else {
+                array_push(seg, 0.0);
+            }
+            j = j + 1;
+        }
+        let fres = sig_fft_radix2(seg, sr, map{ n_fft: fsize, window: win_name, top_k: 1 });
+        if not fres.ok { return fres; }
+        if fi == 0 {
+            freqs_hz = fres.freqs_hz;
+        }
+        let mags = fres.magnitudes;
+        let mi = 0;
+        while mi < len(mags) {
+            if mags[mi] > global_max { global_max = mags[mi]; }
+            mi = mi + 1;
+        }
+        array_push(spec_matrix, mags);
+        array_push(frame_times_ms, ((s0 + (fsize * 0.5)) * 1000.0) / sr);
+        if len(fres.top_peaks) > 0 and fres.top_peaks[0].mag > 1e-9 {
+            array_push(peak_freq_track, fres.top_peaks[0].freq_hz);
+        } else {
+            array_push(peak_freq_track, 0.0);
+        }
+        fi = fi + 1;
+    }
+
+    let num_frames = len(spec_matrix);
+    let num_bins = len(freqs_hz);
+
+    // Half-wave rectified spectral flux per frame for onset/transient detection
+    let flux_vals = [];
+    let flux_sum = 0.0;
+    let t = 0;
+    while t < num_frames {
+        if t == 0 {
+            array_push(flux_vals, 0.0);
+        } else {
+            let prev_m = spec_matrix[t - 1];
+            let cur_m = spec_matrix[t];
+            let fl = 0.0;
+            let k = 1;
+            while k < num_bins {
+                let diff = cur_m[k] - prev_m[k];
+                if diff > 0.0 {
+                    fl = fl + diff;
+                }
+                k = k + 1;
+            }
+            array_push(flux_vals, fl);
+            flux_sum = flux_sum + fl;
+        }
+        t = t + 1;
+    }
+
+    let onset_frames = [];
+    let onset_thresh = 0.0;
+    if num_frames > 1 {
+        let f_cnt = (num_frames - 1) * 1.0;
+        let f_mean = flux_sum / f_cnt;
+        let f_var = 0.0;
+        t = 1;
+        while t < num_frames {
+            let d = flux_vals[t] - f_mean;
+            f_var = f_var + (d * d);
+            t = t + 1;
+        }
+        let f_std = num_sqrt(f_var / f_cnt);
+        let sigma_mul = _perc_opt(opts, "onset_sigma", 1.15) * 1.0;
+        onset_thresh = num_max(1e-4, f_mean + (sigma_mul * f_std));
+
+        t = 1;
+        while t < num_frames {
+            let cur_f = flux_vals[t];
+            if cur_f > onset_thresh {
+                let ge_prev = cur_f >= flux_vals[t - 1];
+                let ge_next = (t == (num_frames - 1)) or (cur_f >= flux_vals[t + 1]);
+                if ge_prev and ge_next {
+                    array_push(onset_frames, t);
+                }
+            }
+            t = t + 1;
+        }
+    }
+
+    // Render human + AI readable ASCII spectrogram (rows=freq high->low, cols=time frames)
+    let flat_ascii = [];
+    let br = num_bins - 1;
+    while br >= 0 {
+        let tc = 0;
+        while tc < num_frames {
+            let mv = spec_matrix[tc][br];
+            let nv = if global_max > 1e-12 { mv / global_max } else { 0.0 };
+            array_push(flat_ascii, _perc_clamp(nv, 0.0, 1.0));
+            tc = tc + 1;
+        }
+        br = br - 1;
+    }
+    let ascii_spec = nd_heatmap_render_ascii(flat_ascii, num_bins, num_frames);
+
+    return map{
+        ok: true,
+        sample_rate: sr,
+        frame_size: fsize,
+        hop_size: hstep,
+        window: win_name,
+        num_frames: num_frames,
+        num_bins: num_bins,
+        freqs_hz: freqs_hz,
+        frame_times_ms: frame_times_ms,
+        spectrogram: spec_matrix,
+        spectral_flux: flux_vals,
+        onset_threshold: onset_thresh,
+        onset_frames: onset_frames,
+        peak_freq_track_hz: peak_freq_track,
+        ascii_spectrogram: ascii_spec
+    };
+}
+
 fn sig_dft_spectrum(samples, sample_rate = 44100, max_bins = 64) {
     if not is_array(samples) or len(samples) < 2 {
         return map{ ok: false, error: "INSUFFICIENT_SAMPLES" };
@@ -982,18 +1447,46 @@ fn sig_dft_spectrum(samples, sample_rate = 44100, max_bins = 64) {
     let centroid_num = 0.0;
     let centroid_den = 0.0;
 
+    // Fast path: O(N log N) Radix-2 FFT when N is a power of 2 in 8..4096
+    let use_fft = _perc_is_pow2(n) and n >= 8 and n <= 4096;
+    let fft_re = [];
+    let fft_im = [];
+    if use_fft {
+        let im_zeros = [];
+        let zi = 0;
+        while zi < n {
+            array_push(im_zeros, 0.0);
+            zi = zi + 1;
+        }
+        let fres = _perc_fft_core(samples, im_zeros, n);
+        fft_re = fres.re;
+        fft_im = fres.im;
+    }
+
     let k = 0;
     while k <= max_k {
         let re = 0.0;
         let im = 0.0;
-        let w_step = (_PERC_TWO_PI * (k * 1.0)) / (n * 1.0);
-        let t = 0;
-        while t < n {
-            let x = samples[t] * 1.0;
-            let ang = w_step * (t * 1.0);
-            re = re + x * num_cos(ang);
-            im = im - x * num_sin(ang);
-            t = t + 1;
+        if use_fft {
+            re = fft_re[k];
+            im = fft_im[k];
+        } else {
+            let w_step = (_PERC_TWO_PI * (k * 1.0)) / (n * 1.0);
+            let c_step = num_cos(w_step);
+            let s_step = num_sin(w_step);
+            let cur_c = 1.0;
+            let cur_s = 0.0;
+            let t = 0;
+            while t < n {
+                let x = samples[t] * 1.0;
+                re = re + (x * cur_c);
+                im = im - (x * cur_s);
+                let next_c = (cur_c * c_step) - (cur_s * s_step);
+                let next_s = (cur_s * c_step) + (cur_c * s_step);
+                cur_c = next_c;
+                cur_s = next_s;
+                t = t + 1;
+            }
         }
         let scale = if k == 0 or (n % 2 == 0 and k == nyquist_bin) {
             1.0 / (n * 1.0)
@@ -1506,6 +1999,651 @@ fn code_spatial_scan_source_hints(file_path, source_text) {
 }
 
 // ============================================================================
+// 6. 2D Spatial Filtering, Sobel Edge Detection & Connected Components (v5.6.0)
+// ============================================================================
+
+fn nd_conv2d_gaussian(rows, cols, grid_vals) {
+    let fl = _perc_flatten_2d(rows, cols, grid_vals);
+    if not fl.ok { return fl; }
+    let r_n = num_floor(rows);
+    let c_n = num_floor(cols);
+    let src = fl.flat;
+    let total = r_n * c_n;
+
+    let in_sum = 0.0;
+    let i = 0;
+    while i < total {
+        if _perc_is_nan_or_inf(src[i]) {
+            return map{ ok: false, error: "NON_FINITE_VALUE", index: i };
+        }
+        in_sum = in_sum + (src[i] * 1.0);
+        i = i + 1;
+    }
+
+    // Separable [1, 2, 1] / 4.0 horizontal pass (clamp-to-edge boundary)
+    let tmp = [];
+    let r = 0;
+    while r < r_n {
+        let base = r * c_n;
+        let c = 0;
+        while c < c_n {
+            let cl = if c > 0 { c - 1 } else { 0 };
+            let cr = if (c + 1) < c_n { c + 1 } else { c_n - 1 };
+            let val = 0.25 * (src[base + cl] * 1.0) +
+                      0.50 * (src[base + c] * 1.0) +
+                      0.25 * (src[base + cr] * 1.0);
+            array_push(tmp, val);
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+
+    // Separable [1, 2, 1] / 4.0 vertical pass
+    let out = [];
+    let out_sum = 0.0;
+    let mn = 0.0;
+    let mx = 0.0;
+    r = 0;
+    while r < r_n {
+        let ru = if r > 0 { r - 1 } else { 0 };
+        let rd = if (r + 1) < r_n { r + 1 } else { r_n - 1 };
+        let bu = ru * c_n;
+        let bc = r * c_n;
+        let bd = rd * c_n;
+        let c = 0;
+        while c < c_n {
+            let val = 0.25 * tmp[bu + c] + 0.50 * tmp[bc + c] + 0.25 * tmp[bd + c];
+            if r == 0 and c == 0 {
+                mn = val;
+                mx = val;
+            } else {
+                if val < mn { mn = val; }
+                if val > mx { mx = val; }
+            }
+            out_sum = out_sum + val;
+            array_push(out, val);
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+
+    let hm = nd_heatmap_from_2d(r_n, c_n, out, map{ top_k: 3 });
+
+    return map{
+        ok: true,
+        rows: r_n,
+        cols: c_n,
+        count: total,
+        values: out,
+        input_mean: in_sum / (total * 1.0),
+        output_mean: out_sum / (total * 1.0),
+        min: mn,
+        max: mx,
+        ascii: hm.ascii
+    };
+}
+
+fn nd_sobel_edges(rows, cols, grid_vals) {
+    let fl = _perc_flatten_2d(rows, cols, grid_vals);
+    if not fl.ok { return fl; }
+    let r_n = num_floor(rows);
+    let c_n = num_floor(cols);
+    let src = fl.flat;
+    let total = r_n * c_n;
+
+    let i = 0;
+    while i < total {
+        if _perc_is_nan_or_inf(src[i]) {
+            return map{ ok: false, error: "NON_FINITE_VALUE", index: i };
+        }
+        i = i + 1;
+    }
+
+    let gx_vals = [];
+    let gy_vals = [];
+    let edge_mag = [];
+    let max_edge = 0.0;
+
+    let r = 0;
+    while r < r_n {
+        let ru = if r > 0 { r - 1 } else { 0 };
+        let rd = if (r + 1) < r_n { r + 1 } else { r_n - 1 };
+        let bu = ru * c_n;
+        let bc = r * c_n;
+        let bd = rd * c_n;
+        let c = 0;
+        while c < c_n {
+            let cl = if c > 0 { c - 1 } else { 0 };
+            let cr = if (c + 1) < c_n { c + 1 } else { c_n - 1 };
+
+            let p00 = src[bu + cl] * 1.0;
+            let p01 = src[bu + c] * 1.0;
+            let p02 = src[bu + cr] * 1.0;
+            let p10 = src[bc + cl] * 1.0;
+            let p12 = src[bc + cr] * 1.0;
+            let p20 = src[bd + cl] * 1.0;
+            let p21 = src[bd + c] * 1.0;
+            let p22 = src[bd + cr] * 1.0;
+
+            let gx = (0.0 - p00) + p02 - (2.0 * p10) + (2.0 * p12) - p20 + p22;
+            let gy = (0.0 - p00) - (2.0 * p01) - p02 + p20 + (2.0 * p21) + p22;
+            let mag = num_sqrt((gx * gx) + (gy * gy));
+            if mag > max_edge { max_edge = mag; }
+
+            array_push(gx_vals, gx);
+            array_push(gy_vals, gy);
+            array_push(edge_mag, mag);
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+
+    let edge_thresh = num_max(1e-6, max_edge * 0.25);
+    let edge_count = 0;
+    let norm_mag = [];
+    i = 0;
+    while i < total {
+        let m = edge_mag[i];
+        if max_edge > 1e-9 and m >= edge_thresh {
+            edge_count = edge_count + 1;
+        }
+        let nm = if max_edge > 1e-12 { m / max_edge } else { 0.0 };
+        array_push(norm_mag, _perc_clamp(nm, 0.0, 1.0));
+        i = i + 1;
+    }
+
+    let edge_density_pct = (edge_count * 100.0) / (total * 1.0);
+    let ascii_edges = nd_heatmap_render_ascii(norm_mag, r_n, c_n);
+
+    return map{
+        ok: true,
+        rows: r_n,
+        cols: c_n,
+        count: total,
+        gx: gx_vals,
+        gy: gy_vals,
+        edge_mag: edge_mag,
+        max_edge: max_edge,
+        edge_count: edge_count,
+        edge_density_pct: edge_density_pct,
+        ascii_edges: ascii_edges
+    };
+}
+
+fn nd_connected_components(rows, cols, grid_vals, threshold = 0.5) {
+    let fl = _perc_flatten_2d(rows, cols, grid_vals);
+    if not fl.ok { return fl; }
+    if _perc_is_nan_or_inf(threshold) {
+        return map{ ok: false, error: "INVALID_THRESHOLD" };
+    }
+
+    let r_n = num_floor(rows);
+    let c_n = num_floor(cols);
+    let src = fl.flat;
+    let total = r_n * c_n;
+    let thresh = threshold * 1.0;
+
+    let visited = [];
+    let label_map = [];
+    let i = 0;
+    while i < total {
+        if _perc_is_nan_or_inf(src[i]) {
+            return map{ ok: false, error: "NON_FINITE_VALUE", index: i };
+        }
+        array_push(visited, false);
+        array_push(label_map, 0);
+        i = i + 1;
+    }
+
+    let raw_regions = [];
+    let next_id = 0;
+    let r = 0;
+    while r < r_n {
+        let c = 0;
+        while c < c_n {
+            let start_idx = r * c_n + c;
+            if (not visited[start_idx]) and ((src[start_idx] * 1.0) >= thresh) {
+                next_id = next_id + 1;
+                let stack = [start_idx];
+                visited[start_idx] = true;
+
+                let area = 0;
+                let min_x = c;
+                let max_x = c;
+                let min_y = r;
+                let max_y = r;
+                let sum_x = 0.0;
+                let sum_y = 0.0;
+                let peak_val = src[start_idx] * 1.0;
+
+                while len(stack) > 0 {
+                    let cur = array_pop(stack);
+                    let cy = num_floor(cur / c_n);
+                    let cx = cur - (cy * c_n);
+                    let val = src[cur] * 1.0;
+
+                    label_map[cur] = next_id;
+                    area = area + 1;
+                    sum_x = sum_x + (cx * 1.0);
+                    sum_y = sum_y + (cy * 1.0);
+                    if cx < min_x { min_x = cx; }
+                    if cx > max_x { max_x = cx; }
+                    if cy < min_y { min_y = cy; }
+                    if cy > max_y { max_y = cy; }
+                    if val > peak_val { peak_val = val; }
+
+                    // 4-connected neighbors: up, down, left, right
+                    if cy > 0 {
+                        let nb = (cy - 1) * c_n + cx;
+                        if (not visited[nb]) and ((src[nb] * 1.0) >= thresh) {
+                            visited[nb] = true;
+                            array_push(stack, nb);
+                        }
+                    }
+                    if (cy + 1) < r_n {
+                        let nb = (cy + 1) * c_n + cx;
+                        if (not visited[nb]) and ((src[nb] * 1.0) >= thresh) {
+                            visited[nb] = true;
+                            array_push(stack, nb);
+                        }
+                    }
+                    if cx > 0 {
+                        let nb = cy * c_n + (cx - 1);
+                        if (not visited[nb]) and ((src[nb] * 1.0) >= thresh) {
+                            visited[nb] = true;
+                            array_push(stack, nb);
+                        }
+                    }
+                    if (cx + 1) < c_n {
+                        let nb = cy * c_n + (cx + 1);
+                        if (not visited[nb]) and ((src[nb] * 1.0) >= thresh) {
+                            visited[nb] = true;
+                            array_push(stack, nb);
+                        }
+                    }
+                }
+
+                let bw = (max_x - min_x) + 1;
+                let bh = (max_y - min_y) + 1;
+                array_push(raw_regions, map{
+                    id: next_id,
+                    area: area,
+                    bbox: [min_x, min_y, bw, bh],
+                    cx: sum_x / (area * 1.0),
+                    cy: sum_y / (area * 1.0),
+                    peak_val: peak_val
+                });
+            }
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+
+    // Sort regions descending by area, then descending by peak_val
+    let nr = len(raw_regions);
+    let a = 1;
+    while a < nr {
+        let key = raw_regions[a];
+        let b = a - 1;
+        while b >= 0 {
+            let cur = raw_regions[b];
+            let swap_needed = (key.area > cur.area) or (key.area == cur.area and key.peak_val > cur.peak_val);
+            if not swap_needed { break; }
+            raw_regions[b + 1] = cur;
+            b = b - 1;
+        }
+        raw_regions[b + 1] = key;
+        a = a + 1;
+    }
+
+    let regions = [];
+    let ri = 0;
+    while ri < nr {
+        let reg = raw_regions[ri];
+        array_push(regions, map{
+            id: ri + 1,
+            area: reg.area,
+            bbox: reg.bbox,
+            cx: reg.cx,
+            cy: reg.cy,
+            peak_val: reg.peak_val
+        });
+        ri = ri + 1;
+    }
+
+    return map{
+        ok: true,
+        rows: r_n,
+        cols: c_n,
+        threshold: thresh,
+        region_count: len(regions),
+        regions: regions,
+        label_map: label_map
+    };
+}
+
+// ============================================================================
+// 7. Block-Matching 2D Optical Flow (SAD) (v5.6.0)
+// ============================================================================
+
+fn vid_optical_flow_blocks(frame_a, frame_b, width, height, block_size = 4, search_r = 2) {
+    if not _perc_is_pos_int(width) or not _perc_is_pos_int(height) {
+        return map{ ok: false, error: "INVALID_DIMENSIONS" };
+    }
+    if not _perc_is_pos_int(block_size) {
+        return map{ ok: false, error: "INVALID_BLOCK_SIZE" };
+    }
+    if not is_number(search_r) or _perc_is_nan_or_inf(search_r) or search_r < 0 or num_floor(search_r) != search_r {
+        return map{ ok: false, error: "INVALID_SEARCH_RADIUS" };
+    }
+
+    let w = num_floor(width);
+    let h = num_floor(height);
+    let bsize = num_floor(block_size);
+    let srad = num_floor(search_r);
+
+    if bsize > w or bsize > h {
+        return map{ ok: false, error: "BLOCK_EXCEEDS_FRAME" };
+    }
+
+    let fla = _perc_flatten_2d(h, w, frame_a);
+    if not fla.ok { return map{ ok: false, error: "FRAME_A_SHAPE_MISMATCH" }; }
+    let flb = _perc_flatten_2d(h, w, frame_b);
+    if not flb.ok { return map{ ok: false, error: "FRAME_B_SHAPE_MISMATCH" }; }
+
+    let fa = fla.flat;
+    let fb = flb.flat;
+    let npix = w * h;
+    let pi = 0;
+    while pi < npix {
+        if _perc_is_nan_or_inf(fa[pi]) or _perc_is_nan_or_inf(fb[pi]) {
+            return map{ ok: false, error: "NON_FINITE_PIXEL", index: pi };
+        }
+        pi = pi + 1;
+    }
+
+    let vectors = [];
+    let active_count = 0;
+    let sum_dx = 0.0;
+    let sum_dy = 0.0;
+    let sum_mag = 0.0;
+
+    let by = 0;
+    while (by + bsize) <= h {
+        let bx = 0;
+        while (bx + bsize) <= w {
+            // Compute zero-motion SAD first (tie-breaks prefer static zero shift)
+            let sad0 = 0.0;
+            let br = 0;
+            while br < bsize {
+                let row_off = (by + br) * w + bx;
+                let bc = 0;
+                while bc < bsize {
+                    sad0 = sad0 + num_abs((fa[row_off + bc] * 1.0) - (fb[row_off + bc] * 1.0));
+                    bc = bc + 1;
+                }
+                br = br + 1;
+            }
+
+            let best_dx = 0;
+            let best_dy = 0;
+            let best_sad = sad0;
+
+            if sad0 > 1e-6 and srad > 0 {
+                let dy = 0 - srad;
+                while dy <= srad {
+                    let ty = by + dy;
+                    if ty >= 0 and (ty + bsize) <= h {
+                        let dx = 0 - srad;
+                        while dx <= srad {
+                            let tx = bx + dx;
+                            if tx >= 0 and (tx + bsize) <= w {
+                                let sad = 0.0;
+                                let r2 = 0;
+                                while r2 < bsize {
+                                    let off_a = (by + r2) * w + bx;
+                                    let off_b = (ty + r2) * w + tx;
+                                    let c2 = 0;
+                                    while c2 < bsize {
+                                        sad = sad + num_abs((fa[off_a + c2] * 1.0) - (fb[off_b + c2] * 1.0));
+                                        c2 = c2 + 1;
+                                    }
+                                    r2 = r2 + 1;
+                                }
+                                let cur_dist = num_abs(dx) + num_abs(dy);
+                                let best_dist = num_abs(best_dx) + num_abs(best_dy);
+                                if (sad < (best_sad - 1e-6)) or (num_abs(sad - best_sad) <= 1e-6 and cur_dist < best_dist) {
+                                    best_sad = sad;
+                                    best_dx = dx;
+                                    best_dy = dy;
+                                }
+                            }
+                            dx = dx + 1;
+                        }
+                    }
+                    dy = dy + 1;
+                }
+            }
+
+            array_push(vectors, map{
+                bx: bx,
+                by: by,
+                dx: best_dx,
+                dy: best_dy,
+                sad: best_sad
+            });
+
+            if best_dx != 0 or best_dy != 0 {
+                active_count = active_count + 1;
+                sum_dx = sum_dx + (best_dx * 1.0);
+                sum_dy = sum_dy + (best_dy * 1.0);
+                sum_mag = sum_mag + num_sqrt((best_dx * best_dx * 1.0) + (best_dy * best_dy * 1.0));
+            }
+            bx = bx + bsize;
+        }
+        by = by + bsize;
+    }
+
+    let nblk = len(vectors);
+    let mean_dx = if active_count > 0 { sum_dx / (active_count * 1.0) } else { 0.0 };
+    let mean_dy = if active_count > 0 { sum_dy / (active_count * 1.0) } else { 0.0 };
+    let g_mean_dx = if nblk > 0 { sum_dx / (nblk * 1.0) } else { 0.0 };
+    let g_mean_dy = if nblk > 0 { sum_dy / (nblk * 1.0) } else { 0.0 };
+
+    let res_mag = num_sqrt((sum_dx * sum_dx) + (sum_dy * sum_dy));
+    let coherence = if sum_mag > 1e-12 { _perc_clamp(res_mag / sum_mag, 0.0, 1.0) } else { 0.0 };
+
+    let dom_dir = "STATIC";
+    if active_count > 0 and (num_abs(mean_dx) >= 0.15 or num_abs(mean_dy) >= 0.15) {
+        if num_abs(mean_dx) >= num_abs(mean_dy) {
+            dom_dir = if mean_dx > 0.0 { "RIGHT" } else { "LEFT" };
+        } else {
+            dom_dir = if mean_dy > 0.0 { "DOWN" } else { "UP" };
+        }
+    }
+
+    return map{
+        ok: true,
+        width: w,
+        height: h,
+        block_size: bsize,
+        search_r: srad,
+        block_count: nblk,
+        active_block_count: active_count,
+        vectors: vectors,
+        mean_dx: mean_dx,
+        mean_dy: mean_dy,
+        global_mean_dx: g_mean_dx,
+        global_mean_dy: g_mean_dy,
+        dominant_direction: dom_dir,
+        motion_coherence: coherence
+    };
+}
+
+// ============================================================================
+// 8. UI Colorblindness (CVD) Contrast Audit & Touch Target Inspector (v5.6.0)
+// ============================================================================
+
+fn _perc_srgb_delinearize(lin_c) {
+    let c = _perc_clamp(lin_c, 0.0, 1.0);
+    let s = if c <= 0.0031308 {
+        12.92 * c
+    } else {
+        (1.055 * num_pow(c, 1.0 / 2.4)) - 0.055
+    };
+    return _perc_clamp(s * 255.0, 0.0, 255.0);
+}
+
+fn _perc_cvd_transform_rgb(rgb, profile) {
+    let r = _perc_srgb_linearize(rgb[0]);
+    let g = _perc_srgb_linearize(rgb[1]);
+    let b = _perc_srgb_linearize(rgb[2]);
+
+    let nr = r;
+    let ng = g;
+    let nb = b;
+
+    if profile == "protanopia" {
+        nr = (0.152286 * r) + (1.052583 * g) - (0.204868 * b);
+        ng = (0.114503 * r) + (0.786281 * g) + (0.099216 * b);
+        nb = (0.0 - 0.003882 * r) - (0.048116 * g) + (1.051998 * b);
+    } else if profile == "deuteranopia" {
+        nr = (0.367322 * r) + (0.860646 * g) - (0.227968 * b);
+        ng = (0.280085 * r) + (0.672501 * g) + (0.047413 * b);
+        nb = (0.0 - 0.011820 * r) + (0.042940 * g) + (0.968881 * b);
+    } else if profile == "tritanopia" {
+        nr = (1.255528 * r) - (0.076749 * g) - (0.178779 * b);
+        ng = (0.0 - 0.078411 * r) + (0.930809 * g) + (0.147602 * b);
+        nb = (0.004733 * r) + (0.691367 * g) + (0.303900 * b);
+    }
+
+    return [
+        _perc_srgb_delinearize(nr),
+        _perc_srgb_delinearize(ng),
+        _perc_srgb_delinearize(nb)
+    ];
+}
+
+fn ui_colorblind_contrast_audit(rgb_fg, rgb_bg) {
+    if not _perc_validate_rgb(rgb_fg) or not _perc_validate_rgb(rgb_bg) {
+        return map{ ok: false, error: "INVALID_RGB_COLOR" };
+    }
+
+    let res_norm = ui_compute_contrast_wcag(rgb_fg, rgb_bg);
+    let fg_p = _perc_cvd_transform_rgb(rgb_fg, "protanopia");
+    let bg_p = _perc_cvd_transform_rgb(rgb_bg, "protanopia");
+    let res_prot = ui_compute_contrast_wcag(fg_p, bg_p);
+    res_prot["sim_fg"] = fg_p;
+    res_prot["sim_bg"] = bg_p;
+
+    let fg_d = _perc_cvd_transform_rgb(rgb_fg, "deuteranopia");
+    let bg_d = _perc_cvd_transform_rgb(rgb_bg, "deuteranopia");
+    let res_deut = ui_compute_contrast_wcag(fg_d, bg_d);
+    res_deut["sim_fg"] = fg_d;
+    res_deut["sim_bg"] = bg_d;
+
+    let fg_t = _perc_cvd_transform_rgb(rgb_fg, "tritanopia");
+    let bg_t = _perc_cvd_transform_rgb(rgb_bg, "tritanopia");
+    let res_trit = ui_compute_contrast_wcag(fg_t, bg_t);
+    res_trit["sim_fg"] = fg_t;
+    res_trit["sim_bg"] = bg_t;
+
+    let min_ratio = res_norm.ratio;
+    let worst_profile = "normal";
+    if res_prot.ratio < min_ratio {
+        min_ratio = res_prot.ratio;
+        worst_profile = "protanopia";
+    }
+    if res_deut.ratio < min_ratio {
+        min_ratio = res_deut.ratio;
+        worst_profile = "deuteranopia";
+    }
+    if res_trit.ratio < min_ratio {
+        min_ratio = res_trit.ratio;
+        worst_profile = "tritanopia";
+    }
+
+    let all_aa = res_norm.passes_aa and res_prot.passes_aa and res_deut.passes_aa and res_trit.passes_aa;
+    let all_aaa = res_norm.passes_aaa and res_prot.passes_aaa and res_deut.passes_aaa and res_trit.passes_aaa;
+
+    return map{
+        ok: true,
+        normal: res_norm,
+        protanopia: res_prot,
+        deuteranopia: res_deut,
+        tritanopia: res_trit,
+        min_ratio: min_ratio,
+        worst_profile: worst_profile,
+        all_vision_aa_pass: all_aa,
+        all_vision_aaa_pass: all_aaa
+    };
+}
+
+fn ui_check_touch_targets(boxes, min_w = 32, min_h = 32) {
+    if not is_array(boxes) {
+        return map{ ok: false, error: "INVALID_BOXES" };
+    }
+    if _perc_is_nan_or_inf(min_w) or _perc_is_nan_or_inf(min_h) or min_w <= 0 or min_h <= 0 {
+        return map{ ok: false, error: "INVALID_MIN_TARGET_SIZE" };
+    }
+
+    let mw = min_w * 1.0;
+    let mh = min_h * 1.0;
+    let audited_count = 0;
+    let undersized_ids = [];
+    let undersized = [];
+
+    let i = 0;
+    while i < len(boxes) {
+        let b = boxes[i];
+        if not is_map(b) {
+            return map{ ok: false, error: "INVALID_BOX_ENTRY", index: i };
+        }
+        let is_inter = _perc_opt(b, "interactive", true);
+        if is_inter != false {
+            audited_count = audited_count + 1;
+            let bid = str(_perc_opt(b, "id", "box_" + str(i)));
+            let bw = _perc_opt(b, "w", 0.0) * 1.0;
+            let bh = _perc_opt(b, "h", 0.0) * 1.0;
+            if bw < mw or bh < mh {
+                array_push(undersized_ids, bid);
+                array_push(undersized, map{
+                    id: bid,
+                    w: bw,
+                    h: bh,
+                    min_w: mw,
+                    min_h: mh,
+                    deficit_w: num_max(0.0, mw - bw),
+                    deficit_h: num_max(0.0, mh - bh)
+                });
+            }
+        }
+        i = i + 1;
+    }
+
+    let under_cnt = len(undersized);
+    let pass_cnt = audited_count - under_cnt;
+    let pass_rate_pct = if audited_count > 0 {
+        (pass_cnt * 100.0) / (audited_count * 1.0)
+    } else {
+        100.0
+    };
+
+    return map{
+        ok: true,
+        min_w: mw,
+        min_h: mh,
+        audited_count: audited_count,
+        pass_count: pass_cnt,
+        undersized_count: under_cnt,
+        undersized_ids: undersized_ids,
+        undersized: undersized,
+        pass_rate_pct: pass_rate_pct,
+        all_passed: under_cnt == 0
+    };
+}
+
+// ============================================================================
 // Exports
 // ============================================================================
 
@@ -1516,7 +2654,9 @@ export PERCEPTION_AUDIO_BANDS;
 
 export nd_index_to_coords, nd_coords_to_index;
 export nd_heatmap_render_ascii, nd_heatmap_from_nd, nd_heatmap_from_2d, nd_heatmap_diff;
+export nd_conv2d_gaussian, nd_sobel_edges, nd_connected_components;
 export ui_compute_contrast_wcag, ui_analyze_layout_boxes;
-export sig_analyze_waveform, sig_dft_spectrum;
-export vid_analyze_frame_sequence;
+export ui_colorblind_contrast_audit, ui_check_touch_targets;
+export sig_analyze_waveform, sig_dft_spectrum, sig_fft_radix2, sig_stft_spectrogram;
+export vid_analyze_frame_sequence, vid_optical_flow_blocks;
 export code_spatial_bind_objects, code_spatial_lookup_point, code_spatial_scan_source_hints;

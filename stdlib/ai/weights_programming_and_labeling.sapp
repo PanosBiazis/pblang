@@ -1,24 +1,26 @@
 // stdlib/ai/weights_programming_and_labeling.sapp
-// PBLang v5.5.0 — Deterministic AI Weights Programming & Universal Multimodal
+// PBLang v5.6.0 — Deterministic AI Weights Programming & Universal Multimodal
 // Dataset Organize / Labeling Standard Library (For Humans, Teams & AI Agents).
 //   1. Deterministic AI Weights Programming Engine:
 //      - Versioned model/layer registry with Fail-Closed shape verification
 //      - Weight inspection + 2D magnitude heatmap + dead rows + NaN/Inf detection
 //      - Surgical neuron patching (SET / SCALE / ADD / CLAMP / ZERO_NEURON) + audit log
-//      - Deterministic magnitude pruning, symmetric INT8 quantization, exact LoRA B@A merge
+//      - Magnitude pruning, Structured N:M pruning, Wanda saliency scoring & pruning
+//      - Symmetric INT8, Per-Group INT4, OCP FP8 E4M3 quantization
+//      - Exact LoRA B@A merge, multi-adapter LoRA compose/unmerge, Power-Iteration SVD
 //      - Exact checkpoint diff & cosine similarity
 //   2. Universal Multimodal Organize & Labeling Engine:
 //      - Structured taxonomy registry with Fail-Closed strict validation
 //      - Multimodal item registration & SHA-256 content fingerprinting
 //      - Multi-kind annotations (bbox, polygon, time_span, freq_band, code_span, tag)
 //      - Deterministic rule-based auto-labeling, deterministic train/val/test organizer
-//      - Dataset quality auditor (unlabeled, duplicates, imbalance, low-conf AI, OOB)
-//      - Deterministic JSONL manifest exporter
+//      - Dataset quality auditor, Active Learning batch selector, Cohen's Kappa & Mean IoU
+//      - Deterministic JSONL, COCO JSON & normalized YOLO exporters
 //
 // Zero external imports. 100% pure PBLang. Fail-closed validation.
 // Licensed under Apache-2.0.
 
-let WEIGHTS_LABEL_VERSION = "5.5.0";
+let WEIGHTS_LABEL_VERSION = "5.6.0";
 let WPROG_ASCII_RAMP = " .:-=+*#%@";
 let WPROG_PATCH_MODES = ["SET", "SCALE", "ADD", "CLAMP", "ZERO_NEURON"];
 let ORG_MODALITIES = [
@@ -1503,6 +1505,1410 @@ fn org_export_manifest_jsonl(ds) {
 }
 
 // ============================================================================
+// 3. v5.6.0 Advanced Quantization, Structured/Wanda Pruning, SVD & LoRA Compose
+// ============================================================================
+
+fn _wl_round6(v) {
+    if _wl_is_nan_or_inf(v) { return 0.0; }
+    let sc = v * 1000000.0;
+    if sc >= 0.0 {
+        return num_floor(sc + 0.5) / 1000000.0;
+    }
+    return (0.0 - num_floor((0.0 - sc) + 0.5)) / 1000000.0;
+}
+
+fn wprog_quantize_int4_group(model, layer_name, group_size = 8) {
+    if not is_map(model) or _wl_opt(model, "ok", false) != true {
+        return map{ ok: false, error: "INVALID_MODEL" };
+    }
+    if not is_string(layer_name) or not map_has(model.layers, layer_name) {
+        return map{ ok: false, error: "LAYER_NOT_FOUND", layer: layer_name };
+    }
+    if not _wl_is_pos_int(group_size) {
+        return map{ ok: false, error: "INVALID_GROUP_SIZE" };
+    }
+
+    let layer = model.layers[layer_name];
+    let ws = layer.weights;
+    let total = len(ws);
+    let gs = num_floor(group_size);
+
+    let i = 0;
+    while i < total {
+        if _wl_is_nan_or_inf(ws[i]) {
+            return map{ ok: false, error: "NON_FINITE_WEIGHT", index: i };
+        }
+        i = i + 1;
+    }
+
+    let scales = [];
+    let q4_weights = [];
+    let dequant_weights = [];
+    let sq_err = 0.0;
+    let group_count = 0;
+
+    let offset = 0;
+    while offset < total {
+        let end = num_min(offset + gs, total);
+        let g_max = 0.0;
+        let k = offset;
+        while k < end {
+            let aw = num_abs(ws[k] * 1.0);
+            if aw > g_max { g_max = aw; }
+            k = k + 1;
+        }
+
+        let scale = if g_max > 1e-12 { g_max / 7.0 } else { 1.0 };
+        array_push(scales, scale);
+        group_count = group_count + 1;
+
+        k = offset;
+        while k < end {
+            let w = ws[k] * 1.0;
+            let q = num_round(w / scale);
+            if q < -7 { q = -7; }
+            if q > 7 { q = 7; }
+            let qi = num_floor(q);
+            array_push(q4_weights, qi);
+            let dq = (qi * 1.0) * scale;
+            array_push(dequant_weights, dq);
+            let err = w - dq;
+            sq_err = sq_err + (err * err);
+            k = k + 1;
+        }
+        offset = end;
+    }
+
+    let mse = if total > 0 { sq_err / (total * 1.0) } else { 0.0 };
+    // Double-quantized 4-bit per-group scale overhead (~4 bits/group -> 7.11x..8.0x vs FP32)
+    let orig_bits = (total * 32.0);
+    let quant_bits_dq = (total * 4.0) + (group_count * 4.0);
+    let quant_bits_fp16 = (total * 4.0) + (group_count * 16.0);
+    let comp_ratio = if quant_bits_dq > 0.0 { orig_bits / quant_bits_dq } else { 1.0 };
+    let comp_fp16 = if quant_bits_fp16 > 0.0 { orig_bits / quant_bits_fp16 } else { 1.0 };
+
+    return map{
+        ok: true,
+        layer: layer_name,
+        rows: layer.rows,
+        cols: layer.cols,
+        count: total,
+        group_size: gs,
+        group_count: group_count,
+        scales: scales,
+        q4_weights: q4_weights,
+        dequant_weights: dequant_weights,
+        dequant_mse: mse,
+        compression_ratio: comp_ratio,
+        fp16_scale_compression_ratio: comp_fp16
+    };
+}
+
+fn _wl_quant_one_fp8_e4m3(w) {
+    // OCP FP8 E4M3FN: 1 sign bit, 4-bit exponent (bias 7), 3-bit mantissa, max finite = 448.0
+    let sign = if w < 0.0 { -1.0 } else { 1.0 };
+    let a = num_abs(w);
+    if a == 0.0 { return map{ val: 0.0, saturated: false }; }
+    if a >= 448.0 { return map{ val: sign * 448.0, saturated: true }; }
+
+    // Subnormal range: < 2^-6 (0.015625), step = 2^-9 (1/512)
+    if a < 0.015625 {
+        let m = num_round(a * 512.0);
+        if m < 0.0 { m = 0.0; }
+        if m > 8.0 { m = 8.0; }
+        return map{ val: sign * (m / 512.0), saturated: false };
+    }
+
+    // Normal range: 2^-6 <= a < 448.0
+    let exp = num_floor(num_log2(a));
+    if exp < -6 { exp = -6; }
+    if exp > 8 { exp = 8; }
+    let p2 = num_pow(2.0, exp * 1.0);
+    let mant_q = num_round(((a / p2) - 1.0) * 8.0);
+    if mant_q >= 8.0 {
+        mant_q = 0.0;
+        exp = exp + 1;
+        p2 = p2 * 2.0;
+    }
+    let mag = (1.0 + (mant_q / 8.0)) * p2;
+    if mag > 448.0 {
+        return map{ val: sign * 448.0, saturated: true };
+    }
+    return map{ val: sign * mag, saturated: false };
+}
+
+fn wprog_quantize_fp8_e4m3(model, layer_name) {
+    if not is_map(model) or _wl_opt(model, "ok", false) != true {
+        return map{ ok: false, error: "INVALID_MODEL" };
+    }
+    if not is_string(layer_name) or not map_has(model.layers, layer_name) {
+        return map{ ok: false, error: "LAYER_NOT_FOUND", layer: layer_name };
+    }
+
+    let layer = model.layers[layer_name];
+    let ws = layer.weights;
+    let total = len(ws);
+
+    let dequant_weights = [];
+    let sq_err = 0.0;
+    let max_abs_err = 0.0;
+    let sat_count = 0;
+
+    let i = 0;
+    while i < total {
+        if _wl_is_nan_or_inf(ws[i]) {
+            return map{ ok: false, error: "NON_FINITE_WEIGHT", index: i };
+        }
+        let w = ws[i] * 1.0;
+        let qres = _wl_quant_one_fp8_e4m3(w);
+        let dq = qres.val;
+        if qres.saturated { sat_count = sat_count + 1; }
+        array_push(dequant_weights, dq);
+        let err = num_abs(w - dq);
+        if err > max_abs_err { max_abs_err = err; }
+        sq_err = sq_err + (err * err);
+        i = i + 1;
+    }
+
+    let mse = if total > 0 { sq_err / (total * 1.0) } else { 0.0 };
+
+    return map{
+        ok: true,
+        layer: layer_name,
+        format: "FP8_E4M3",
+        rows: layer.rows,
+        cols: layer.cols,
+        count: total,
+        max_representable: 448.0,
+        saturated_count: sat_count,
+        dequant_weights: dequant_weights,
+        dequant_mse: mse,
+        max_abs_err: max_abs_err,
+        compression_ratio: 2.0,
+        compression_ratio_vs_fp32: 4.0
+    };
+}
+
+fn wprog_prune_nm_structured(model, layer_name, keep_n = 2, block_m = 4) {
+    if not is_map(model) or _wl_opt(model, "ok", false) != true {
+        return map{ ok: false, error: "INVALID_MODEL" };
+    }
+    if not is_string(layer_name) or not map_has(model.layers, layer_name) {
+        return map{ ok: false, error: "LAYER_NOT_FOUND", layer: layer_name };
+    }
+    if not _wl_is_pos_int(keep_n) or not _wl_is_pos_int(block_m) {
+        return map{ ok: false, error: "INVALID_NM_PARAMS" };
+    }
+    let kn = num_floor(keep_n);
+    let bm = num_floor(block_m);
+    if kn > bm {
+        return map{ ok: false, error: "KEEP_EXCEEDS_BLOCK", keep_n: kn, block_m: bm };
+    }
+
+    let layer = model.layers[layer_name];
+    let rows = layer.rows;
+    let cols = layer.cols;
+    let ws = layer.weights;
+    let total = len(ws);
+
+    let i = 0;
+    while i < total {
+        if _wl_is_nan_or_inf(ws[i]) {
+            return map{ ok: false, error: "NON_FINITE_WEIGHT", index: i };
+        }
+        i = i + 1;
+    }
+
+    let orig_energy = 0.0;
+    let retained_energy = 0.0;
+    let pruned_count = 0;
+    let zero_after = 0;
+
+    let r = 0;
+    while r < rows {
+        let base = r * cols;
+        let c0 = 0;
+        while c0 < cols {
+            let c_end = num_min(c0 + bm, cols);
+            let blen = c_end - c0;
+            let k_keep = num_min(kn, blen);
+
+            let keep_flags = [];
+            let bi = 0;
+            while bi < blen {
+                array_push(keep_flags, false);
+                bi = bi + 1;
+            }
+
+            // Pick top k_keep magnitudes inside this block deterministically
+            let picked = 0;
+            while picked < k_keep {
+                let best_j = -1;
+                let best_mag = -1.0;
+                let j = 0;
+                while j < blen {
+                    if not keep_flags[j] {
+                        let mag = num_abs(ws[base + c0 + j] * 1.0);
+                        if mag > best_mag {
+                            best_mag = mag;
+                            best_j = j;
+                        }
+                    }
+                    j = j + 1;
+                }
+                if best_j < 0 { break; }
+                keep_flags[best_j] = true;
+                picked = picked + 1;
+            }
+
+            bi = 0;
+            while bi < blen {
+                let idx = base + c0 + bi;
+                let w = ws[idx] * 1.0;
+                let e = w * w;
+                orig_energy = orig_energy + e;
+                if keep_flags[bi] {
+                    retained_energy = retained_energy + e;
+                    if num_abs(w) < 1e-6 {
+                        zero_after = zero_after + 1;
+                    }
+                } else {
+                    if num_abs(w) > 0.0 {
+                        pruned_count = pruned_count + 1;
+                    }
+                    ws[idx] = 0.0;
+                    zero_after = zero_after + 1;
+                }
+                bi = bi + 1;
+            }
+            c0 = c_end;
+        }
+        r = r + 1;
+    }
+
+    let new_sparsity_pct = if total > 0 { (zero_after * 100.0) / (total * 1.0) } else { 0.0 };
+    let retained_energy_pct = if orig_energy > 1e-18 {
+        (retained_energy * 100.0) / orig_energy
+    } else {
+        100.0
+    };
+    let nm_pattern = str(kn) + ":" + str(bm);
+
+    model.edit_version = model.edit_version + 1;
+    layer.edit_version = model.edit_version;
+    layer.weights = ws;
+    model.layers[layer_name] = layer;
+
+    array_push(model.audit_log, map{
+        version: model.edit_version,
+        op: "PRUNE_NM_STRUCTURED",
+        layer: layer_name,
+        nm_pattern: nm_pattern,
+        keep_n: kn,
+        block_m: bm,
+        pruned_count: pruned_count,
+        new_sparsity_pct: new_sparsity_pct,
+        retained_energy_pct: retained_energy_pct
+    });
+
+    return map{
+        ok: true,
+        layer: layer_name,
+        keep_n: kn,
+        block_m: bm,
+        nm_pattern: nm_pattern,
+        pruned_count: pruned_count,
+        new_sparsity_pct: new_sparsity_pct,
+        retained_energy_pct: retained_energy_pct,
+        edit_version: model.edit_version
+    };
+}
+
+fn wprog_score_wanda_saliency(model, layer_name, input_act_norms) {
+    if not is_map(model) or _wl_opt(model, "ok", false) != true {
+        return map{ ok: false, error: "INVALID_MODEL" };
+    }
+    if not is_string(layer_name) or not map_has(model.layers, layer_name) {
+        return map{ ok: false, error: "LAYER_NOT_FOUND", layer: layer_name };
+    }
+    let layer = model.layers[layer_name];
+    let rows = layer.rows;
+    let cols = layer.cols;
+    let ws = layer.weights;
+    let total = len(ws);
+
+    if not is_array(input_act_norms) or len(input_act_norms) != cols {
+        return map{
+            ok: false,
+            error: "ACT_NORM_SHAPE_MISMATCH",
+            expected_len: cols,
+            actual_len: (if is_array(input_act_norms) { len(input_act_norms) } else { -1 })
+        };
+    }
+
+    let c = 0;
+    while c < cols {
+        let xn = input_act_norms[c];
+        if _wl_is_nan_or_inf(xn) or xn < 0.0 {
+            return map{ ok: false, error: "INVALID_ACT_NORM", index: c };
+        }
+        c = c + 1;
+    }
+
+    let scores = [];
+    let mn = 0.0;
+    let mx = 0.0;
+    let sum_s = 0.0;
+
+    let r = 0;
+    while r < rows {
+        let base = r * cols;
+        c = 0;
+        while c < cols {
+            let idx = base + c;
+            if _wl_is_nan_or_inf(ws[idx]) {
+                return map{ ok: false, error: "NON_FINITE_WEIGHT", index: idx };
+            }
+            let s = num_abs(ws[idx] * 1.0) * (input_act_norms[c] * 1.0);
+            if idx == 0 {
+                mn = s;
+                mx = s;
+            } else {
+                if s < mn { mn = s; }
+                if s > mx { mx = s; }
+            }
+            sum_s = sum_s + s;
+            array_push(scores, s);
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+
+    return map{
+        ok: true,
+        layer: layer_name,
+        rows: rows,
+        cols: cols,
+        count: total,
+        scores: scores,
+        min_score: mn,
+        max_score: mx,
+        mean_score: (if total > 0 { sum_s / (total * 1.0) } else { 0.0 })
+    };
+}
+
+fn wprog_prune_by_saliency(model, layer_name, input_act_norms, keep_ratio = 0.5) {
+    let sc = wprog_score_wanda_saliency(model, layer_name, input_act_norms);
+    if not sc.ok { return sc; }
+    if _wl_is_nan_or_inf(keep_ratio) or keep_ratio < 0.0 or keep_ratio > 1.0 {
+        return map{ ok: false, error: "INVALID_KEEP_RATIO" };
+    }
+
+    let layer = model.layers[layer_name];
+    let ws = layer.weights;
+    let total = len(ws);
+    let kr = keep_ratio * 1.0;
+    let keep_count = num_floor(num_round((total * 1.0) * kr));
+    if keep_count < 0 { keep_count = 0; }
+    if keep_count > total { keep_count = total; }
+
+    let scores = sc.scores;
+    let keep_flags = [];
+    let i = 0;
+    while i < total {
+        array_push(keep_flags, false);
+        i = i + 1;
+    }
+
+    // Select top keep_count weights by Wanda saliency S_ij = |W_ij| * ||X_j||_2
+    let picked = 0;
+    while picked < keep_count {
+        let best_i = -1;
+        let best_s = -1.0;
+        let j = 0;
+        while j < total {
+            if not keep_flags[j] and scores[j] > best_s {
+                best_s = scores[j];
+                best_i = j;
+            }
+            j = j + 1;
+        }
+        if best_i < 0 { break; }
+        keep_flags[best_i] = true;
+        picked = picked + 1;
+    }
+
+    let orig_energy = 0.0;
+    let retained_energy = 0.0;
+    let pruned_count = 0;
+    let zero_after = 0;
+
+    i = 0;
+    while i < total {
+        let w = ws[i] * 1.0;
+        let e = w * w;
+        orig_energy = orig_energy + e;
+        if keep_flags[i] {
+            retained_energy = retained_energy + e;
+            if num_abs(w) < 1e-6 {
+                zero_after = zero_after + 1;
+            }
+        } else {
+            if num_abs(w) > 0.0 {
+                pruned_count = pruned_count + 1;
+            }
+            ws[i] = 0.0;
+            zero_after = zero_after + 1;
+        }
+        i = i + 1;
+    }
+
+    let new_sparsity_pct = if total > 0 { (zero_after * 100.0) / (total * 1.0) } else { 0.0 };
+    let retained_energy_pct = if orig_energy > 1e-18 {
+        (retained_energy * 100.0) / orig_energy
+    } else {
+        100.0
+    };
+
+    model.edit_version = model.edit_version + 1;
+    layer.edit_version = model.edit_version;
+    layer.weights = ws;
+    model.layers[layer_name] = layer;
+
+    array_push(model.audit_log, map{
+        version: model.edit_version,
+        op: "PRUNE_WANDA_SALIENCY",
+        layer: layer_name,
+        keep_ratio: kr,
+        kept_count: picked,
+        pruned_count: pruned_count,
+        new_sparsity_pct: new_sparsity_pct,
+        retained_energy_pct: retained_energy_pct
+    });
+
+    return map{
+        ok: true,
+        layer: layer_name,
+        keep_ratio: kr,
+        kept_count: picked,
+        pruned_count: pruned_count,
+        new_sparsity_pct: new_sparsity_pct,
+        retained_energy_pct: retained_energy_pct,
+        scores: scores,
+        edit_version: model.edit_version
+    };
+}
+
+fn wprog_svd_power_iter(model, layer_name, rank = 2, iters = 24) {
+    if not is_map(model) or _wl_opt(model, "ok", false) != true {
+        return map{ ok: false, error: "INVALID_MODEL" };
+    }
+    if not is_string(layer_name) or not map_has(model.layers, layer_name) {
+        return map{ ok: false, error: "LAYER_NOT_FOUND", layer: layer_name };
+    }
+    if not _wl_is_pos_int(rank) {
+        return map{ ok: false, error: "INVALID_SVD_RANK" };
+    }
+    if not _wl_is_pos_int(iters) {
+        return map{ ok: false, error: "INVALID_SVD_ITERS" };
+    }
+
+    let layer = model.layers[layer_name];
+    let rows = layer.rows;
+    let cols = layer.cols;
+    let ws = layer.weights;
+    let total = len(ws);
+
+    let res = [];
+    let total_frob_sq = 0.0;
+    let i = 0;
+    while i < total {
+        if _wl_is_nan_or_inf(ws[i]) {
+            return map{ ok: false, error: "NON_FINITE_WEIGHT", index: i };
+        }
+        let w = ws[i] * 1.0;
+        array_push(res, w);
+        total_frob_sq = total_frob_sq + (w * w);
+        i = i + 1;
+    }
+
+    let eff_rank = num_min(num_floor(rank), num_min(rows, cols));
+    let n_iters = num_floor(iters);
+
+    let singular_values = [];
+    let u_cols = [];
+    let v_rows = [];
+    let explained_sq = 0.0;
+
+    let comp = 0;
+    while comp < eff_rank {
+        // Pick row of residual R with maximum L2 norm as deterministic starting vector v
+        let best_r = 0;
+        let best_rnorm = -1.0;
+        let r = 0;
+        while r < rows {
+            let rn = 0.0;
+            let c = 0;
+            while c < cols {
+                let rv = res[r * cols + c];
+                rn = rn + (rv * rv);
+                c = c + 1;
+            }
+            if rn > best_rnorm {
+                best_rnorm = rn;
+                best_r = r;
+            }
+            r = r + 1;
+        }
+
+        let v = [];
+        let v_norm_sq = 0.0;
+        let c = 0;
+        while c < cols {
+            let val = if best_rnorm > 1e-18 {
+                res[best_r * cols + c]
+            } else {
+                1.0 / ((c + 1) * 1.0)
+            };
+            array_push(v, val);
+            v_norm_sq = v_norm_sq + (val * val);
+            c = c + 1;
+        }
+        let v_norm = num_sqrt(v_norm_sq);
+        if v_norm > 1e-12 {
+            c = 0;
+            while c < cols {
+                v[c] = v[c] / v_norm;
+                c = c + 1;
+            }
+        }
+
+        let u = [];
+        r = 0;
+        while r < rows {
+            array_push(u, 0.0);
+            r = r + 1;
+        }
+
+        let sigma = 0.0;
+        if best_rnorm > 1e-18 {
+            let it = 0;
+            while it < n_iters {
+                // u = R @ v
+                let u_sq = 0.0;
+                r = 0;
+                while r < rows {
+                    let dot = 0.0;
+                    let base = r * cols;
+                    c = 0;
+                    while c < cols {
+                        dot = dot + (res[base + c] * v[c]);
+                        c = c + 1;
+                    }
+                    u[r] = dot;
+                    u_sq = u_sq + (dot * dot);
+                    r = r + 1;
+                }
+                let u_n = num_sqrt(u_sq);
+                if u_n <= 1e-12 {
+                    sigma = 0.0;
+                    break;
+                }
+                r = 0;
+                while r < rows {
+                    u[r] = u[r] / u_n;
+                    r = r + 1;
+                }
+
+                // v = R^T @ u
+                let v_sq = 0.0;
+                c = 0;
+                while c < cols {
+                    let dot = 0.0;
+                    r = 0;
+                    while r < rows {
+                        dot = dot + (res[r * cols + c] * u[r]);
+                        r = r + 1;
+                    }
+                    v[c] = dot;
+                    v_sq = v_sq + (dot * dot);
+                    c = c + 1;
+                }
+                let v_n = num_sqrt(v_sq);
+                if v_n <= 1e-12 {
+                    sigma = 0.0;
+                    break;
+                }
+                c = 0;
+                while c < cols {
+                    v[c] = v[c] / v_n;
+                    c = c + 1;
+                }
+                it = it + 1;
+            }
+
+            // Final exact u = R @ v, sigma = ||u||_2
+            let fin_sq = 0.0;
+            r = 0;
+            while r < rows {
+                let dot = 0.0;
+                let base = r * cols;
+                c = 0;
+                while c < cols {
+                    dot = dot + (res[base + c] * v[c]);
+                    c = c + 1;
+                }
+                u[r] = dot;
+                fin_sq = fin_sq + (dot * dot);
+                r = r + 1;
+            }
+            sigma = num_sqrt(fin_sq);
+            if sigma > 1e-12 {
+                r = 0;
+                while r < rows {
+                    u[r] = u[r] / sigma;
+                    r = r + 1;
+                }
+            } else {
+                sigma = 0.0;
+                r = 0;
+                while r < rows {
+                    u[r] = 0.0;
+                    r = r + 1;
+                }
+            }
+        }
+
+        // Hotelling deflation: R <- R - sigma * u * v^T
+        if sigma > 1e-12 {
+            r = 0;
+            while r < rows {
+                let base = r * cols;
+                let su = sigma * u[r];
+                c = 0;
+                while c < cols {
+                    res[base + c] = res[base + c] - (su * v[c]);
+                    c = c + 1;
+                }
+                r = r + 1;
+            }
+            explained_sq = explained_sq + (sigma * sigma);
+        }
+
+        array_push(singular_values, sigma);
+        array_push(u_cols, u);
+        array_push(v_rows, v);
+        comp = comp + 1;
+    }
+
+    // Build LoRA-compatible factors mat_b (rows x eff_rank) and mat_a (eff_rank x cols)
+    // such that mat_b @ mat_a == U @ diag(singular_values) @ V^T
+    let mat_b = [];
+    let r = 0;
+    while r < rows {
+        let k = 0;
+        while k < eff_rank {
+            let s_sqrt = num_sqrt(singular_values[k]);
+            array_push(mat_b, u_cols[k][r] * s_sqrt);
+            k = k + 1;
+        }
+        r = r + 1;
+    }
+
+    let mat_a = [];
+    let k = 0;
+    while k < eff_rank {
+        let s_sqrt = num_sqrt(singular_values[k]);
+        let c = 0;
+        while c < cols {
+            array_push(mat_a, v_rows[k][c] * s_sqrt);
+            c = c + 1;
+        }
+        k = k + 1;
+    }
+
+    let rem_sq = 0.0;
+    i = 0;
+    while i < total {
+        rem_sq = rem_sq + (res[i] * res[i]);
+        i = i + 1;
+    }
+    let recon_mse = if total > 0 { rem_sq / (total * 1.0) } else { 0.0 };
+    let explained_pct = if total_frob_sq > 1e-18 {
+        _wl_clamp((explained_sq * 100.0) / total_frob_sq, 0.0, 100.0)
+    } else {
+        100.0
+    };
+
+    return map{
+        ok: true,
+        layer: layer_name,
+        rows: rows,
+        cols: cols,
+        rank: eff_rank,
+        iters: n_iters,
+        singular_values: singular_values,
+        u_cols: u_cols,
+        v_rows: v_rows,
+        mat_b: mat_b,
+        mat_a: mat_a,
+        explained_variance_pct: explained_pct,
+        recon_mse: recon_mse
+    };
+}
+
+fn wprog_compose_loras(model, layer_name, adapters) {
+    if not is_map(model) or _wl_opt(model, "ok", false) != true {
+        return map{ ok: false, error: "INVALID_MODEL" };
+    }
+    if not is_string(layer_name) or not map_has(model.layers, layer_name) {
+        return map{ ok: false, error: "LAYER_NOT_FOUND", layer: layer_name };
+    }
+    if not is_array(adapters) {
+        return map{ ok: false, error: "INVALID_ADAPTERS" };
+    }
+
+    let layer = model.layers[layer_name];
+    let rows = layer.rows;
+    let cols = layer.cols;
+
+    // Validate all adapters atomically before mutating weights
+    let ai = 0;
+    while ai < len(adapters) {
+        let ad = adapters[ai];
+        if not is_map(ad) {
+            return map{ ok: false, error: "INVALID_ADAPTER_ENTRY", index: ai };
+        }
+        let rnk = _wl_opt(ad, "rank", 0);
+        if not _wl_is_pos_int(rnk) {
+            return map{ ok: false, error: "INVALID_LORA_RANK", index: ai };
+        }
+        let r_i = num_floor(rnk);
+        let alpha = _wl_opt(ad, "alpha", r_i * 1.0);
+        let wt = _wl_opt(ad, "weight", 1.0);
+        if _wl_is_nan_or_inf(alpha) or _wl_is_nan_or_inf(wt) {
+            return map{ ok: false, error: "INVALID_LORA_SCALE", index: ai };
+        }
+        let mb = _wl_opt(ad, "mat_b", nil);
+        let ma = _wl_opt(ad, "mat_a", nil);
+        if not is_array(mb) or len(mb) != (rows * r_i) {
+            return map{ ok: false, error: "LORA_B_SHAPE_MISMATCH", index: ai };
+        }
+        if not is_array(ma) or len(ma) != (r_i * cols) {
+            return map{ ok: false, error: "LORA_A_SHAPE_MISMATCH", index: ai };
+        }
+        let bi = 0;
+        while bi < len(mb) {
+            if _wl_is_nan_or_inf(mb[bi]) {
+                return map{ ok: false, error: "NON_FINITE_LORA_B", index: ai };
+            }
+            bi = bi + 1;
+        }
+        let ki = 0;
+        while ki < len(ma) {
+            if _wl_is_nan_or_inf(ma[ki]) {
+                return map{ ok: false, error: "NON_FINITE_LORA_A", index: ai };
+            }
+            ki = ki + 1;
+        }
+        ai = ai + 1;
+    }
+
+    let ws = layer.weights;
+    let orig_ws = [];
+    let i = 0;
+    while i < len(ws) {
+        array_push(orig_ws, ws[i] * 1.0);
+        i = i + 1;
+    }
+
+    ai = 0;
+    while ai < len(adapters) {
+        let ad = adapters[ai];
+        let r_i = num_floor(ad["rank"]);
+        let alpha = _wl_opt(ad, "alpha", r_i * 1.0) * 1.0;
+        let wt = _wl_opt(ad, "weight", 1.0) * 1.0;
+        let eff_scale = wt * (alpha / (r_i * 1.0));
+        let mb = ad["mat_b"];
+        let ma = ad["mat_a"];
+
+        let r = 0;
+        while r < rows {
+            let c = 0;
+            while c < cols {
+                let dot = 0.0;
+                let k = 0;
+                while k < r_i {
+                    dot = dot + (mb[r * r_i + k] * 1.0) * (ma[k * cols + c] * 1.0);
+                    k = k + 1;
+                }
+                let idx = r * cols + c;
+                ws[idx] = (ws[idx] * 1.0) + (eff_scale * dot);
+                c = c + 1;
+            }
+            r = r + 1;
+        }
+        ai = ai + 1;
+    }
+
+    let diff_sq = 0.0;
+    i = 0;
+    while i < len(ws) {
+        let d = (ws[i] * 1.0) - orig_ws[i];
+        diff_sq = diff_sq + (d * d);
+        i = i + 1;
+    }
+    let total_delta_l2 = num_sqrt(diff_sq);
+
+    model.edit_version = model.edit_version + 1;
+    layer.edit_version = model.edit_version;
+    layer.weights = ws;
+    model.layers[layer_name] = layer;
+
+    array_push(model.audit_log, map{
+        version: model.edit_version,
+        op: "LORA_COMPOSE",
+        layer: layer_name,
+        adapter_count: len(adapters),
+        total_delta_l2_norm: total_delta_l2
+    });
+
+    return map{
+        ok: true,
+        layer: layer_name,
+        adapter_count: len(adapters),
+        total_delta_l2_norm: total_delta_l2,
+        edit_version: model.edit_version
+    };
+}
+
+// ============================================================================
+// 4. v5.6.0 Active Learning, Annotator Agreement (Kappa/IoU) & COCO/YOLO Export
+// ============================================================================
+
+fn org_select_active_learning_batch(ds, budget = 5) {
+    if not is_map(ds) or _wl_opt(ds, "ok", false) != true {
+        return map{ ok: false, error: "INVALID_DATASET" };
+    }
+    if not _wl_is_pos_int(budget) {
+        return map{ ok: false, error: "INVALID_BUDGET" };
+    }
+
+    let b_n = num_floor(budget);
+    let candidates = [];
+
+    let i = 0;
+    while i < len(ds.item_order) {
+        let iid = ds.item_order[i];
+        let item = ds.items[iid];
+        let anns = ds.annotations[iid];
+
+        let priority = 0.0;
+        let min_conf = 1.0;
+        let entropy_bonus = 0.0;
+        let reason = "verified";
+
+        if len(anns) == 0 {
+            priority = 1.0;
+            min_conf = 0.0;
+            reason = "unlabeled";
+        } else {
+            let has_ai = false;
+            let has_rule = false;
+            let min_ai_conf = 1.0;
+            let lbl_counts = map{};
+            let lbl_list = [];
+
+            let ai = 0;
+            while ai < len(anns) {
+                let a = anns[ai];
+                let c = a.confidence * 1.0;
+                if c < min_conf { min_conf = c; }
+                if a.source == "ai" {
+                    has_ai = true;
+                    if c < min_ai_conf { min_ai_conf = c; }
+                } else if a.source == "rule" {
+                    has_rule = true;
+                }
+                if not map_has(lbl_counts, a.label) {
+                    lbl_counts[a.label] = 0;
+                    array_push(lbl_list, a.label);
+                }
+                lbl_counts[a.label] = lbl_counts[a.label] + 1;
+                ai = ai + 1;
+            }
+
+            // Normalized Shannon entropy bonus when multiple distinct labels appear on an item
+            if len(lbl_list) > 1 {
+                let h = 0.0;
+                let n_ann = len(anns) * 1.0;
+                let li = 0;
+                while li < len(lbl_list) {
+                    let p = (lbl_counts[lbl_list[li]] * 1.0) / n_ann;
+                    if p > 1e-12 {
+                        h = h - (p * num_log2(p));
+                    }
+                    li = li + 1;
+                }
+                let max_h = num_log2(len(lbl_list) * 1.0);
+                if max_h > 1e-12 {
+                    entropy_bonus = 0.20 * (h / max_h);
+                }
+            }
+
+            let base_u = 0.0;
+            if has_ai {
+                base_u = 1.0 - min_ai_conf;
+                reason = if min_ai_conf < 0.7 { "low_confidence_ai" } else { "ai_review" };
+            } else if has_rule {
+                base_u = (1.0 - min_conf) * 0.8;
+                reason = "rule_review";
+            } else {
+                base_u = (1.0 - min_conf) * 0.5;
+                reason = "human_verified";
+            }
+            if entropy_bonus > 0.0 and base_u < 0.3 {
+                reason = "label_disagreement";
+            }
+            priority = _wl_clamp(base_u + entropy_bonus, 0.0, 0.9999);
+        }
+
+        array_push(candidates, map{
+            item_id: iid,
+            modality: item.modality,
+            priority: priority,
+            min_confidence: min_conf,
+            entropy_bonus: entropy_bonus,
+            annotation_count: len(anns),
+            reason: reason,
+            order: i
+        });
+        i = i + 1;
+    }
+
+    // Sort descending by priority, deterministic ascending order tie-break
+    let nc = len(candidates);
+    let a = 1;
+    while a < nc {
+        let key = candidates[a];
+        let b = a - 1;
+        while b >= 0 {
+            let cur = candidates[b];
+            let swap_needed = (key.priority > cur.priority) or (key.priority == cur.priority and key.order < cur.order);
+            if not swap_needed { break; }
+            candidates[b + 1] = cur;
+            b = b - 1;
+        }
+        candidates[b + 1] = key;
+        a = a + 1;
+    }
+
+    let take = num_min(b_n, nc);
+    let selected = [];
+    let selected_ids = [];
+    let si = 0;
+    while si < take {
+        let cand = candidates[si];
+        array_push(selected, map{
+            item_id: cand.item_id,
+            modality: cand.modality,
+            priority: cand.priority,
+            min_confidence: cand.min_confidence,
+            entropy_bonus: cand.entropy_bonus,
+            annotation_count: cand.annotation_count,
+            reason: cand.reason
+        });
+        array_push(selected_ids, cand.item_id);
+        si = si + 1;
+    }
+
+    return map{
+        ok: true,
+        dataset: ds.name,
+        budget: b_n,
+        total_candidates: nc,
+        selected_count: len(selected),
+        selected: selected,
+        selected_ids: selected_ids
+    };
+}
+
+fn _wl_bbox_iou(bb_a, bb_b) {
+    let ax1 = bb_a[0] * 1.0;
+    let ay1 = bb_a[1] * 1.0;
+    let aw = bb_a[2] * 1.0;
+    let ah = bb_a[3] * 1.0;
+    let bx1 = bb_b[0] * 1.0;
+    let by1 = bb_b[1] * 1.0;
+    let bw = bb_b[2] * 1.0;
+    let bh = bb_b[3] * 1.0;
+
+    let ix1 = num_max(ax1, bx1);
+    let iy1 = num_max(ay1, by1);
+    let ix2 = num_min(ax1 + aw, bx1 + bw);
+    let iy2 = num_min(ay1 + ah, by1 + bh);
+    let inter = if ix2 > ix1 and iy2 > iy1 { (ix2 - ix1) * (iy2 - iy1) } else { 0.0 };
+    let union_a = (aw * ah) + (bw * bh) - inter;
+    if union_a <= 1e-12 { return 0.0; }
+    return _wl_clamp(inter / union_a, 0.0, 1.0);
+}
+
+fn org_compute_annotator_agreement(ds, source_a = "human", source_b = "ai") {
+    if not is_map(ds) or _wl_opt(ds, "ok", false) != true {
+        return map{ ok: false, error: "INVALID_DATASET" };
+    }
+    let src_a = str_lower(str_trim(str(source_a)));
+    let src_b = str_lower(str_trim(str(source_b)));
+    if not _wl_array_contains(ORG_SOURCES, src_a) or not _wl_array_contains(ORG_SOURCES, src_b) {
+        return map{ ok: false, error: "INVALID_ANNOTATION_SOURCE", source_a: src_a, source_b: src_b };
+    }
+
+    let tag_pairs = [];
+    let bbox_pairs = 0;
+    let bbox_iou_sum = 0.0;
+
+    let i = 0;
+    while i < len(ds.item_order) {
+        let iid = ds.item_order[i];
+        let anns = ds.annotations[iid];
+
+        let tag_a = nil;
+        let tag_a_conf = -1.0;
+        let tag_b = nil;
+        let tag_b_conf = -1.0;
+
+        let boxes_a = [];
+        let boxes_b = [];
+
+        let ai = 0;
+        while ai < len(anns) {
+            let a = anns[ai];
+            if a.kind == "tag" {
+                if a.source == src_a and a.confidence > tag_a_conf {
+                    tag_a = a.label;
+                    tag_a_conf = a.confidence;
+                }
+                if a.source == src_b and a.confidence > tag_b_conf {
+                    tag_b = a.label;
+                    tag_b_conf = a.confidence;
+                }
+            } else if a.kind == "bbox" {
+                if a.source == src_a { array_push(boxes_a, a); }
+                if a.source == src_b { array_push(boxes_b, a); }
+            }
+            ai = ai + 1;
+        }
+
+        if tag_a != nil and tag_b != nil {
+            array_push(tag_pairs, map{ item_id: iid, a: tag_a, b: tag_b });
+        }
+
+        if len(boxes_a) > 0 and len(boxes_b) > 0 {
+            let used_b = [];
+            let bi = 0;
+            while bi < len(boxes_b) {
+                array_push(used_b, false);
+                bi = bi + 1;
+            }
+            let ba_i = 0;
+            while ba_i < len(boxes_a) {
+                let ba = boxes_a[ba_i];
+                let best_j = -1;
+                let best_iou = -1.0;
+                let bj = 0;
+                while bj < len(boxes_b) {
+                    if not used_b[bj] and boxes_b[bj].label == ba.label {
+                        let iou = _wl_bbox_iou(ba.bbox, boxes_b[bj].bbox);
+                        if iou > best_iou {
+                            best_iou = iou;
+                            best_j = bj;
+                        }
+                    }
+                    bj = bj + 1;
+                }
+                if best_j >= 0 {
+                    used_b[best_j] = true;
+                    bbox_pairs = bbox_pairs + 1;
+                    bbox_iou_sum = bbox_iou_sum + best_iou;
+                }
+                ba_i = ba_i + 1;
+            }
+        }
+        i = i + 1;
+    }
+
+    // Compute Cohen's Kappa on overlapping tag pairs
+    let tag_n = len(tag_pairs);
+    let observed_agree = 0.0;
+    let expected_agree = 0.0;
+    let kappa = 0.0;
+
+    if tag_n > 0 {
+        let agree_cnt = 0;
+        let cnt_a = map{};
+        let cnt_b = map{};
+        let labels_seen = [];
+
+        let pi = 0;
+        while pi < tag_n {
+            let pr = tag_pairs[pi];
+            if pr.a == pr.b { agree_cnt = agree_cnt + 1; }
+            if not map_has(cnt_a, pr.a) { cnt_a[pr.a] = 0; }
+            cnt_a[pr.a] = cnt_a[pr.a] + 1;
+            if not map_has(cnt_b, pr.b) { cnt_b[pr.b] = 0; }
+            cnt_b[pr.b] = cnt_b[pr.b] + 1;
+            if not _wl_array_contains(labels_seen, pr.a) { array_push(labels_seen, pr.a); }
+            if not _wl_array_contains(labels_seen, pr.b) { array_push(labels_seen, pr.b); }
+            pi = pi + 1;
+        }
+
+        let nf = tag_n * 1.0;
+        observed_agree = (agree_cnt * 1.0) / nf;
+        let li = 0;
+        while li < len(labels_seen) {
+            let lbl = labels_seen[li];
+            let ca = if map_has(cnt_a, lbl) { cnt_a[lbl] * 1.0 } else { 0.0 };
+            let cb = if map_has(cnt_b, lbl) { cnt_b[lbl] * 1.0 } else { 0.0 };
+            expected_agree = expected_agree + ((ca / nf) * (cb / nf));
+            li = li + 1;
+        }
+
+        let denom = 1.0 - expected_agree;
+        if num_abs(denom) > 1e-12 {
+            kappa = (observed_agree - expected_agree) / denom;
+        } else {
+            kappa = if observed_agree >= (1.0 - 1e-12) { 1.0 } else { 0.0 };
+        }
+    }
+
+    let mean_bbox_iou = if bbox_pairs > 0 { bbox_iou_sum / (bbox_pairs * 1.0) } else { 0.0 };
+
+    return map{
+        ok: true,
+        dataset: ds.name,
+        source_a: src_a,
+        source_b: src_b,
+        tag_pairs: tag_n,
+        observed_agree: observed_agree,
+        expected_agree: expected_agree,
+        kappa: kappa,
+        bbox_pairs: bbox_pairs,
+        mean_bbox_iou: mean_bbox_iou
+    };
+}
+
+fn org_export_coco_json(ds) {
+    if not is_map(ds) or _wl_opt(ds, "ok", false) != true {
+        return map{ ok: false, error: "INVALID_DATASET" };
+    }
+
+    let categories = [];
+    let cat_id_map = map{};
+    let next_cat = 1;
+
+    let ti = 0;
+    while ti < len(ds.taxonomy_order) {
+        let lid = ds.taxonomy_order[ti];
+        let tax = ds.taxonomy[lid];
+        cat_id_map[lid] = next_cat;
+        array_push(categories, map{
+            id: next_cat,
+            name: lid,
+            supercategory: _wl_opt(tax, "category", "general")
+        });
+        next_cat = next_cat + 1;
+        ti = ti + 1;
+    }
+
+    let images = [];
+    let coco_anns = [];
+    let next_ann = 1;
+
+    let ii = 0;
+    while ii < len(ds.item_order) {
+        let iid = ds.item_order[ii];
+        let item = ds.items[iid];
+        let img_id = ii + 1;
+        let iw = _wl_opt(item.meta, "width", 0);
+        let ih = _wl_opt(item.meta, "height", 0);
+
+        array_push(images, map{
+            id: img_id,
+            item_id: iid,
+            file_name: item.uri_or_ref,
+            width: iw,
+            height: ih,
+            modality: item.modality
+        });
+
+        let anns = ds.annotations[iid];
+        let ai = 0;
+        while ai < len(anns) {
+            let a = anns[ai];
+            if a.kind == "bbox" or a.kind == "polygon" {
+                if not map_has(cat_id_map, a.label) {
+                    cat_id_map[a.label] = next_cat;
+                    array_push(categories, map{
+                        id: next_cat,
+                        name: a.label,
+                        supercategory: "general"
+                    });
+                    next_cat = next_cat + 1;
+                }
+                let cid = cat_id_map[a.label];
+                let bb = [0.0, 0.0, 0.0, 0.0];
+                let area = 0.0;
+                let seg = [];
+
+                if a.kind == "bbox" {
+                    let b = a.bbox;
+                    bb = [b[0] * 1.0, b[1] * 1.0, b[2] * 1.0, b[3] * 1.0];
+                    area = bb[2] * bb[3];
+                } else if a.kind == "polygon" {
+                    let pts = a.points;
+                    let flat_p = [];
+                    let min_x = pts[0][0] * 1.0;
+                    let max_x = min_x;
+                    let min_y = pts[0][1] * 1.0;
+                    let max_y = min_y;
+                    let shoe = 0.0;
+                    let pi = 0;
+                    while pi < len(pts) {
+                        let px = pts[pi][0] * 1.0;
+                        let py = pts[pi][1] * 1.0;
+                        array_push(flat_p, px);
+                        array_push(flat_p, py);
+                        if px < min_x { min_x = px; }
+                        if px > max_x { max_x = px; }
+                        if py < min_y { min_y = py; }
+                        if py > max_y { max_y = py; }
+                        let nxt = (pi + 1) % len(pts);
+                        shoe = shoe + (px * (pts[nxt][1] * 1.0)) - ((pts[nxt][0] * 1.0) * py);
+                        pi = pi + 1;
+                    }
+                    bb = [min_x, min_y, max_x - min_x, max_y - min_y];
+                    area = num_abs(shoe) * 0.5;
+                    seg = [flat_p];
+                }
+
+                array_push(coco_anns, map{
+                    id: next_ann,
+                    image_id: img_id,
+                    category_id: cid,
+                    bbox: bb,
+                    area: area,
+                    iscrowd: 0,
+                    segmentation: seg,
+                    score: a.confidence,
+                    source: a.source
+                });
+                next_ann = next_ann + 1;
+            }
+            ai = ai + 1;
+        }
+        ii = ii + 1;
+    }
+
+    let coco = map{
+        info: map{
+            dataset: ds.name,
+            description: ds.description,
+            version: WEIGHTS_LABEL_VERSION
+        },
+        images: images,
+        annotations: coco_anns,
+        categories: categories
+    };
+
+    return map{
+        ok: true,
+        dataset: ds.name,
+        image_count: len(images),
+        annotation_count: len(coco_anns),
+        category_count: len(categories),
+        coco: coco,
+        json: json_stringify(coco)
+    };
+}
+
+fn org_export_yolo_lines(ds, img_w = 1280, img_h = 800) {
+    if not is_map(ds) or _wl_opt(ds, "ok", false) != true {
+        return map{ ok: false, error: "INVALID_DATASET" };
+    }
+    if _wl_is_nan_or_inf(img_w) or _wl_is_nan_or_inf(img_h) or img_w <= 0 or img_h <= 0 {
+        return map{ ok: false, error: "INVALID_IMAGE_DIMENSIONS" };
+    }
+
+    let def_w = img_w * 1.0;
+    let def_h = img_h * 1.0;
+    let class_names = [];
+    let class_to_idx = map{};
+
+    let ti = 0;
+    while ti < len(ds.taxonomy_order) {
+        let lid = ds.taxonomy_order[ti];
+        class_to_idx[lid] = len(class_names);
+        array_push(class_names, lid);
+        ti = ti + 1;
+    }
+
+    let lines = [];
+    let by_item = map{};
+
+    let ii = 0;
+    while ii < len(ds.item_order) {
+        let iid = ds.item_order[ii];
+        let item = ds.items[iid];
+        let mw = _wl_opt(item.meta, "width", 0);
+        let mh = _wl_opt(item.meta, "height", 0);
+        let iw = if is_number(mw) and mw > 0 { mw * 1.0 } else { def_w };
+        let ih = if is_number(mh) and mh > 0 { mh * 1.0 } else { def_h };
+
+        let item_lines = [];
+        let anns = ds.annotations[iid];
+        let ai = 0;
+        while ai < len(anns) {
+            let a = anns[ai];
+            if a.kind == "bbox" {
+                if not map_has(class_to_idx, a.label) {
+                    class_to_idx[a.label] = len(class_names);
+                    array_push(class_names, a.label);
+                }
+                let cls_idx = class_to_idx[a.label];
+                let b = a.bbox;
+                let bx = b[0] * 1.0;
+                let by = b[1] * 1.0;
+                let bw = b[2] * 1.0;
+                let bh = b[3] * 1.0;
+
+                let cx = _wl_round6(_wl_clamp((bx + (bw * 0.5)) / iw, 0.0, 1.0));
+                let cy = _wl_round6(_wl_clamp((by + (bh * 0.5)) / ih, 0.0, 1.0));
+                let nw = _wl_round6(_wl_clamp(bw / iw, 0.0, 1.0));
+                let nh = _wl_round6(_wl_clamp(bh / ih, 0.0, 1.0));
+
+                let line = str(cls_idx) + " " + str(cx) + " " + str(cy) + " " + str(nw) + " " + str(nh);
+                array_push(lines, line);
+                array_push(item_lines, line);
+            }
+            ai = ai + 1;
+        }
+        by_item[iid] = item_lines;
+        ii = ii + 1;
+    }
+
+    return map{
+        ok: true,
+        dataset: ds.name,
+        class_names: class_names,
+        class_to_idx: class_to_idx,
+        line_count: len(lines),
+        lines: lines,
+        by_item: by_item,
+        text: str_join(lines, "\n")
+    };
+}
+
+// ============================================================================
 // Exports
 // ============================================================================
 
@@ -1512,8 +2918,12 @@ export ORG_MODALITIES, ORG_ANNOTATION_KINDS, ORG_SOURCES;
 
 export wprog_model_new, wprog_add_layer, wprog_inspect_weights;
 export wprog_patch_neuron, wprog_prune_magnitude, wprog_quantize_int8;
-export wprog_apply_lora_merge, wprog_diff_checkpoints;
+export wprog_quantize_int4_group, wprog_quantize_fp8_e4m3;
+export wprog_prune_nm_structured, wprog_score_wanda_saliency, wprog_prune_by_saliency;
+export wprog_svd_power_iter, wprog_apply_lora_merge, wprog_compose_loras;
+export wprog_diff_checkpoints;
 
 export org_dataset_new, org_define_taxonomy, org_add_item, org_add_annotation;
 export org_auto_label_by_rules, org_auto_organize, org_audit_dataset_quality;
-export org_export_manifest_jsonl;
+export org_select_active_learning_batch, org_compute_annotator_agreement;
+export org_export_manifest_jsonl, org_export_coco_json, org_export_yolo_lines;

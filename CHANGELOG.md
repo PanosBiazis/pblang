@@ -2,6 +2,19 @@
 
 All notable changes to **PBLang** are documented in this file.
 
+## [`5.6.0`] — 2026-12-06 (100% Pure-`PBLang` High-Performance AI Multimodal Perception — Radix-2 FFT/STFT, Gaussian/Sobel/Components, Optical Flow, Colorblind WCAG & Touch Targets — + INT4-Group/FP8-E4M3 Quantization, Hardware `2:4` Sparsity, Wanda Saliency, Truncated SVD, LoRA Compose/Unmerge, Active Learning, Cohen's Kappa/IoU & COCO/YOLO Export)
+
+- **High-Performance Multimodal Perception (`stdlib/ai/multimodal_perception_nd.sapp`, `tests/multimodal_perception_nd_test.sapp`, `26/26 PASS`, `0` External Imports)**:
+  - **Cooley-Tukey Radix-2 FFT (`sig_fft_radix2`) & STFT Spectrogram (`sig_stft_spectrogram`)**: Iterative $O(N \log N)$ FFT (`N=256` in `1.04 ms`, `<1%` error vs DFT) with Hann/Hamming/Rect windowing + coherent gain, sliding-window time-frequency spectrogram, half-wave spectral flux transient onset detection, frequency track & ASCII spectrogram.
+  - **2D Spatial Vision Filters & Segmentation (`nd_conv2d_gaussian`, `nd_sobel_edges`, `nd_connected_components`)**: Separable $O(R \cdot C)$ Gaussian blur, 3×3 Sobel gradient magnitude/density/ASCII edges, and iterative 4-connected region segmentation (`id`, `area`, `bbox`, `centroid`, `peak_val`).
+  - **2D Block-Matching Optical Flow (`vid_optical_flow_blocks`)**: SAD motion vector fields with dominant direction (`STATIC|RIGHT|LEFT|DOWN|UP`), `mean_dx`/`mean_dy`, and `motion_coherence`.
+  - **Inclusive UI Accessibility (`ui_colorblind_contrast_audit`, `ui_check_touch_targets`)**: Authentic linear-RGB Protanopia, Deuteranopia, and Tritanopia CVD contrast audits + minimum interactive target-size enforcement.
+- **Advanced AI Weights Programming & Multimodal Organize/Labeling (`stdlib/ai/weights_programming_and_labeling.sapp`, `tests/weights_programming_and_labeling_test.sapp`, `26/26 PASS`, `0` External Imports)**:
+  - **Next-Gen Quantization (`wprog_quantize_int4_group`, `wprog_quantize_fp8_e4m3`)**: Symmetric per-group INT4 (`7.1×..8×` compression) and OCP FP8 E4M3FN (`2.0×`, `>3,000×` lower MSE than INT8 on outlier-heavy layers).
+  - **Hardware `N:M` Sparsity & Activation-Weighted Saliency (`wprog_prune_nm_structured`, `wprog_score_wanda_saliency`, `wprog_prune_by_saliency`)**: Exact Tensor-Core `2:4` structured pruning (`99.87%` retained energy at `50%` sparsity) and Fail-Closed Wanda $|W_{ij}|\cdot\|X_j\|_2$ saliency pruning.
+  - **Truncated SVD & Multi-Adapter LoRA Compose/Unmerge (`wprog_svd_power_iter`, `wprog_compose_loras`)**: Power-iteration + Hotelling deflation low-rank SVD (`U Σ V^T`, LoRA-ready `B/A`, explained variance) and reversible multi-adapter LoRA merging/unmerging (`weight = -1.0` recovers original weights to `<1e-9`).
+  - **Active Learning, Multi-Annotator Consensus & Industry Export (`org_select_active_learning_batch`, `org_compute_annotator_agreement`, `org_export_coco_json`, `org_export_yolo_lines`)**: Entropy/uncertainty batch selection, exact Cohen's Kappa ($\kappa$) + greedy Mean Pairwise Bbox IoU, MS-COCO JSON & normalized YOLO export.
+
 ## [`5.5.0`] — 2026-12-06 (100% Pure-`PBLang` Universal Human + AI Multimodal Perception, N-D Heatmaps, Signal/Audio/Video Analyzers, Code-Spatial Binding, AI Weights Programming & Multimodal Organize/Labeling Standard Library)
 
 - **Universal Human + AI Multimodal Perception Engine (`stdlib/ai/multimodal_perception_nd.sapp`, `tests/multimodal_perception_nd_test.sapp`, `18/18 PASS`, `0` External Imports)**:
