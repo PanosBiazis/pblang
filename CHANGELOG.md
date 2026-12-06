@@ -2,6 +2,18 @@
 
 All notable changes to **PBLang** are documented in this file.
 
+## [`5.5.0`] — 2026-12-06 (100% Pure-`PBLang` Universal Human + AI Multimodal Perception, N-D Heatmaps, Signal/Audio/Video Analyzers, Code-Spatial Binding, AI Weights Programming & Multimodal Organize/Labeling Standard Library)
+
+- **Universal Human + AI Multimodal Perception Engine (`stdlib/ai/multimodal_perception_nd.sapp`, `tests/multimodal_perception_nd_test.sapp`, `18/18 PASS`, `0` External Imports)**:
+  - **N-D & 2D Heatmap Engine (`nd_heatmap_from_nd`, `nd_heatmap_from_2d`, `nd_heatmap_diff`, `nd_heatmap_render_ascii`)**: Fail-Closed shape verification, normalization, N-D coordinate hotspot decoding, quadrant energies, center-of-mass, exact diff bounding boxes, and ASCII heatmaps for both human inspection and AI reasoning.
+  - **UI Layout Overlap & WCAG 2.1 Contrast Inspector (`ui_compute_contrast_wcag`, `ui_analyze_layout_boxes`)**: Authentic sRGB luminance contrast (`AA`/`AAA`), pairwise AABB overlap + IoU, viewport clipping detection, `8x6` density heatmap, and layout health score.
+  - **Pure-`PBLang` Audio / Signal / Sensor Analyzer (`sig_analyze_waveform`, `sig_dft_spectrum`)**: RMS/dB/peak/crest/DC-offset/ZCR, clipping & silence spans, real-input DFT dominant frequency peaks, spectral centroid, and 7-band acoustic energy breakdown.
+  - **Video / Framebuffer Temporal Motion & Freeze/Stutter Auditor (`vid_analyze_frame_sequence`)**: Frame-diff motion heatmap, frozen-frame windows, timestamp jitter/stutter spikes, and horizontal tearing hints.
+  - **Bidirectional Code-Spatial Binder (`code_spatial_bind_objects`, `code_spatial_lookup_point`, `code_spatial_scan_source_hints`)**: Maps UI bounding boxes `(x, y, w, h)` bidirectionally to exact `.sapp` `file:line:symbol` locations.
+- **Deterministic AI Weights Programming & Multimodal Organize/Labeling Engine (`stdlib/ai/weights_programming_and_labeling.sapp`, `tests/weights_programming_and_labeling_test.sapp`, `18/18 PASS`, `0` External Imports)**:
+  - **AI Weights Programming (`wprog_*`)**: Model/layer management with versioned audit log, weight inspection & 2D magnitude heatmaps, surgical neuron patching (`SET`/`SCALE`/`ADD`/`CLAMP`/`ZERO_NEURON`), magnitude pruning, symmetric INT8 quantization with MSE & 4× compression telemetry, exact LoRA `W + (alpha/rank)*(B@A)` merge, and checkpoint diff/cosine similarity.
+  - **Multimodal Organize & Labeling (`org_*`)**: Hierarchical taxonomy with strict Fail-Closed validation, 6 annotation kinds (`bbox`, `polygon`, `time_span`, `freq_band`, `code_span`, `tag`) with `human`/`ai`/`rule` provenance, rule-based auto-labeling, deterministic SHA-256 `train/val/test` auto-organization, dataset QA audit (duplicates, imbalance, unlabeled, low-confidence), and deterministic JSONL manifest export.
+
 ## [`5.4.5`] — 2026-12-05 (100% Pure-`PBLang` Universal Scale-Invariant RAM & Hardware Resource Governor (`8-bit MCU` → `QPU`))
 
 - **Universal Scale-Invariant Memory, Zero-Copy Pool & Hardware Resource Governor (`stdlib/os/universal_resource_and_memory_governor.sapp`, `tests/universal_resource_and_memory_governor_test.sapp`, `20/20 PASS`, `0` External Imports)**:

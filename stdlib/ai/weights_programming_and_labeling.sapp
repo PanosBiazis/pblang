@@ -1,0 +1,1519 @@
+// stdlib/ai/weights_programming_and_labeling.sapp
+// PBLang v5.5.0 — Deterministic AI Weights Programming & Universal Multimodal
+// Dataset Organize / Labeling Standard Library (For Humans, Teams & AI Agents).
+//   1. Deterministic AI Weights Programming Engine:
+//      - Versioned model/layer registry with Fail-Closed shape verification
+//      - Weight inspection + 2D magnitude heatmap + dead rows + NaN/Inf detection
+//      - Surgical neuron patching (SET / SCALE / ADD / CLAMP / ZERO_NEURON) + audit log
+//      - Deterministic magnitude pruning, symmetric INT8 quantization, exact LoRA B@A merge
+//      - Exact checkpoint diff & cosine similarity
+//   2. Universal Multimodal Organize & Labeling Engine:
+//      - Structured taxonomy registry with Fail-Closed strict validation
+//      - Multimodal item registration & SHA-256 content fingerprinting
+//      - Multi-kind annotations (bbox, polygon, time_span, freq_band, code_span, tag)
+//      - Deterministic rule-based auto-labeling, deterministic train/val/test organizer
+//      - Dataset quality auditor (unlabeled, duplicates, imbalance, low-conf AI, OOB)
+//      - Deterministic JSONL manifest exporter
+//
+// Zero external imports. 100% pure PBLang. Fail-closed validation.
+// Licensed under Apache-2.0.
+
+let WEIGHTS_LABEL_VERSION = "5.5.0";
+let WPROG_ASCII_RAMP = " .:-=+*#%@";
+let WPROG_PATCH_MODES = ["SET", "SCALE", "ADD", "CLAMP", "ZERO_NEURON"];
+let ORG_MODALITIES = [
+    "image",
+    "video",
+    "audio",
+    "signal",
+    "ui_frame",
+    "code",
+    "text",
+    "nd_tensor"
+];
+let ORG_ANNOTATION_KINDS = [
+    "bbox",
+    "polygon",
+    "time_span",
+    "freq_band",
+    "code_span",
+    "tag"
+];
+let ORG_SOURCES = ["human", "ai", "rule"];
+
+// ============================================================================
+// Internal Pure-PBLang Helpers
+// ============================================================================
+
+fn _wl_opt(cfg, key, fallback) {
+    if is_map(cfg) and map_has(cfg, key) {
+        let v = cfg[key];
+        if v != nil { return v; }
+    }
+    return fallback;
+}
+
+fn _wl_is_nan_or_inf(v) {
+    if not is_number(v) { return true; }
+    if v != v { return true; }
+    if v > 1.0e308 or v < -1.0e308 { return true; }
+    let s = str_lower(str(v));
+    if s == "nan" or s == "inf" or s == "-inf" or s == "infinity" or s == "-infinity" {
+        return true;
+    }
+    return false;
+}
+
+fn _wl_is_pos_int(v) {
+    if not is_number(v) or _wl_is_nan_or_inf(v) { return false; }
+    if v < 1 { return false; }
+    return num_floor(v) == v;
+}
+
+fn _wl_is_int(v) {
+    if not is_number(v) or _wl_is_nan_or_inf(v) { return false; }
+    return num_floor(v) == v;
+}
+
+fn _wl_clamp(v, lo, hi) {
+    if v < lo { return lo; }
+    if v > hi { return hi; }
+    return v;
+}
+
+fn _wl_upper(s) {
+    let bs = str_to_bytes(str(s));
+    let out = [];
+    let i = 0;
+    while i < len(bs) {
+        let b = bs[i];
+        if b >= 97 and b <= 122 {
+            array_push(out, b - 32);
+        } else {
+            array_push(out, b);
+        }
+        i = i + 1;
+    }
+    return bytes_to_str(out);
+}
+
+fn _wl_array_contains(arr, target) {
+    if not is_array(arr) { return false; }
+    let i = 0;
+    while i < len(arr) {
+        if arr[i] == target { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn _wl_render_ascii_2d(norm_vals, rows, cols) {
+    let max_idx = len(WPROG_ASCII_RAMP) - 1;
+    let lines = [];
+    let r = 0;
+    while r < rows {
+        let chars = [];
+        let c = 0;
+        while c < cols {
+            let v = _wl_clamp(norm_vals[r * cols + c], 0.0, 1.0);
+            let ri = num_floor(v * max_idx + 0.5);
+            if ri < 0 { ri = 0; }
+            if ri > max_idx { ri = max_idx; }
+            array_push(chars, str_slice(WPROG_ASCII_RAMP, ri, ri + 1));
+            c = c + 1;
+        }
+        array_push(lines, str_join(chars, ""));
+        r = r + 1;
+    }
+    return str_join(lines, "\n");
+}
+
+fn _wl_hex4_to_unit(hex_str) {
+    let prefix = str_slice(hex_str, 0, 4);
+    let bs = str_to_bytes(prefix);
+    let acc = 0;
+    let i = 0;
+    while i < len(bs) {
+        let b = bs[i];
+        let dig = 0;
+        if b >= 48 and b <= 57 {
+            dig = b - 48;
+        } else if b >= 97 and b <= 102 {
+            dig = (b - 97) + 10;
+        } else if b >= 65 and b <= 70 {
+            dig = (b - 65) + 10;
+        }
+        acc = (acc * 16) + dig;
+        i = i + 1;
+    }
+    return (acc * 1.0) / 65536.0;
+}
+
+// ============================================================================
+// 1. Deterministic AI Weights Programming Engine
+// ============================================================================
+
+fn wprog_model_new(name, meta = nil) {
+    if not is_string(name) or len(str_trim(name)) == 0 {
+        return map{ ok: false, error: "INVALID_MODEL_NAME" };
+    }
+    return map{
+        ok: true,
+        version: WEIGHTS_LABEL_VERSION,
+        name: str_trim(name),
+        meta: (if is_map(meta) { meta } else { map{} }),
+        layers: map{},
+        layer_order: [],
+        edit_version: 0,
+        audit_log: []
+    };
+}
+
+fn wprog_add_layer(model, layer_name, rows, cols, weights_flat, bias = nil) {
+    if not is_map(model) or _wl_opt(model, "ok", false) != true {
+        return map{ ok: false, error: "INVALID_MODEL" };
+    }
+    if not is_string(layer_name) or len(str_trim(layer_name)) == 0 {
+        return map{ ok: false, error: "INVALID_LAYER_NAME" };
+    }
+    if not _wl_is_pos_int(rows) or not _wl_is_pos_int(cols) {
+        return map{ ok: false, error: "INVALID_LAYER_SHAPE" };
+    }
+    let r_n = num_floor(rows);
+    let c_n = num_floor(cols);
+    let expected = r_n * c_n;
+    if not is_array(weights_flat) or len(weights_flat) != expected {
+        return map{
+            ok: false,
+            error: "WEIGHTS_SHAPE_MISMATCH",
+            expected_len: expected,
+            actual_len: (if is_array(weights_flat) { len(weights_flat) } else { -1 })
+        };
+    }
+
+    let cloned_w = [];
+    let i = 0;
+    while i < expected {
+        let w = weights_flat[i];
+        if not is_number(w) {
+            return map{ ok: false, error: "NON_NUMERIC_WEIGHT", index: i };
+        }
+        array_push(cloned_w, w);
+        i = i + 1;
+    }
+
+    let cloned_b = nil;
+    if bias != nil {
+        if not is_array(bias) or len(bias) != r_n {
+            return map{
+                ok: false,
+                error: "BIAS_SHAPE_MISMATCH",
+                expected_len: r_n,
+                actual_len: (if is_array(bias) { len(bias) } else { -1 })
+            };
+        }
+        cloned_b = [];
+        let bi = 0;
+        while bi < r_n {
+            if not is_number(bias[bi]) {
+                return map{ ok: false, error: "NON_NUMERIC_BIAS", index: bi };
+            }
+            array_push(cloned_b, bias[bi]);
+            bi = bi + 1;
+        }
+    }
+
+    let lname = str_trim(layer_name);
+    if not map_has(model.layers, lname) {
+        array_push(model.layer_order, lname);
+    }
+
+    model.edit_version = model.edit_version + 1;
+    let layer_obj = map{
+        name: lname,
+        rows: r_n,
+        cols: c_n,
+        weights: cloned_w,
+        bias: cloned_b,
+        edit_version: model.edit_version
+    };
+    model.layers[lname] = layer_obj;
+    array_push(model.audit_log, map{
+        version: model.edit_version,
+        op: "ADD_LAYER",
+        layer: lname,
+        rows: r_n,
+        cols: c_n,
+        has_bias: bias != nil
+    });
+
+    return map{
+        ok: true,
+        layer: lname,
+        rows: r_n,
+        cols: c_n,
+        count: expected,
+        has_bias: bias != nil,
+        edit_version: model.edit_version
+    };
+}
+
+fn wprog_inspect_weights(model, layer_name) {
+    if not is_map(model) or _wl_opt(model, "ok", false) != true {
+        return map{ ok: false, error: "INVALID_MODEL" };
+    }
+    if not is_string(layer_name) or not map_has(model.layers, layer_name) {
+        return map{ ok: false, error: "LAYER_NOT_FOUND", layer: layer_name };
+    }
+
+    let layer = model.layers[layer_name];
+    let rows = layer.rows;
+    let cols = layer.cols;
+    let ws = layer.weights;
+    let total = len(ws);
+
+    let finite_count = 0;
+    let nan_or_inf_count = 0;
+    let zero_count = 0;
+    let mn = 0.0;
+    let mx = 0.0;
+    let sum_w = 0.0;
+    let sum_sq = 0.0;
+    let max_mag = 0.0;
+    let mags = [];
+
+    let i = 0;
+    while i < total {
+        let v = ws[i];
+        if _wl_is_nan_or_inf(v) {
+            nan_or_inf_count = nan_or_inf_count + 1;
+            array_push(mags, 0.0);
+        } else {
+            let fv = v * 1.0;
+            let av = num_abs(fv);
+            if finite_count == 0 {
+                mn = fv;
+                mx = fv;
+            } else {
+                if fv < mn { mn = fv; }
+                if fv > mx { mx = fv; }
+            }
+            finite_count = finite_count + 1;
+            sum_w = sum_w + fv;
+            sum_sq = sum_sq + fv * fv;
+            if av < 1e-6 {
+                zero_count = zero_count + 1;
+            }
+            if av > max_mag { max_mag = av; }
+            array_push(mags, av);
+        }
+        i = i + 1;
+    }
+
+    let dead_rows = [];
+    let r = 0;
+    while r < rows {
+        let all_dead = true;
+        let c = 0;
+        while c < cols {
+            let v = ws[r * cols + c];
+            if _wl_is_nan_or_inf(v) or num_abs(v * 1.0) >= 1e-6 {
+                all_dead = false;
+                break;
+            }
+            c = c + 1;
+        }
+        if all_dead {
+            array_push(dead_rows, r);
+        }
+        r = r + 1;
+    }
+
+    let norm_mags = [];
+    i = 0;
+    while i < total {
+        let nm = if max_mag > 1e-12 { mags[i] / max_mag } else { 0.0 };
+        array_push(norm_mags, _wl_clamp(nm, 0.0, 1.0));
+        i = i + 1;
+    }
+
+    let mean_v = if finite_count > 0 { sum_w / (finite_count * 1.0) } else { 0.0 };
+    let l2_norm = num_sqrt(sum_sq);
+    let sparsity_pct = if total > 0 { (zero_count * 100.0) / (total * 1.0) } else { 0.0 };
+    let ascii_hm = _wl_render_ascii_2d(norm_mags, rows, cols);
+
+    return map{
+        ok: true,
+        layer: layer_name,
+        rows: rows,
+        cols: cols,
+        count: total,
+        min: mn,
+        max: mx,
+        mean: mean_v,
+        l2_norm: l2_norm,
+        sparsity_pct: sparsity_pct,
+        dead_rows: dead_rows,
+        dead_row_count: len(dead_rows),
+        nan_or_inf_count: nan_or_inf_count,
+        magnitude_heatmap: map{
+            rows: rows,
+            cols: cols,
+            max_magnitude: max_mag,
+            values: mags,
+            normalized: norm_mags,
+            ascii: ascii_hm
+        }
+    };
+}
+
+fn wprog_patch_neuron(model, layer_name, row_idx, mode, value, col_idx = -1) {
+    if not is_map(model) or _wl_opt(model, "ok", false) != true {
+        return map{ ok: false, error: "INVALID_MODEL" };
+    }
+    if not is_string(layer_name) or not map_has(model.layers, layer_name) {
+        return map{ ok: false, error: "LAYER_NOT_FOUND", layer: layer_name };
+    }
+    let layer = model.layers[layer_name];
+    let rows = layer.rows;
+    let cols = layer.cols;
+
+    if not _wl_is_int(row_idx) or row_idx < 0 or row_idx >= rows {
+        return map{ ok: false, error: "ROW_OUT_OF_RANGE", row_idx: row_idx, rows: rows };
+    }
+    if not _wl_is_int(col_idx) or col_idx < -1 or col_idx >= cols {
+        return map{ ok: false, error: "COL_OUT_OF_RANGE", col_idx: col_idx, cols: cols };
+    }
+
+    let mode_u = _wl_upper(mode);
+    if not _wl_array_contains(WPROG_PATCH_MODES, mode_u) {
+        return map{ ok: false, error: "UNKNOWN_PATCH_MODE", mode: mode };
+    }
+
+    let clamp_lo = -1.0;
+    let clamp_hi = 1.0;
+    if mode_u == "CLAMP" {
+        if is_array(value) and len(value) == 2 and not _wl_is_nan_or_inf(value[0]) and not _wl_is_nan_or_inf(value[1]) {
+            clamp_lo = value[0] * 1.0;
+            clamp_hi = value[1] * 1.0;
+            if clamp_lo > clamp_hi {
+                return map{ ok: false, error: "INVALID_CLAMP_RANGE" };
+            }
+        } else if is_number(value) and not _wl_is_nan_or_inf(value) and value >= 0.0 {
+            clamp_hi = value * 1.0;
+            clamp_lo = 0.0 - clamp_hi;
+        } else {
+            return map{ ok: false, error: "INVALID_CLAMP_VALUE" };
+        }
+    } else if mode_u != "ZERO_NEURON" {
+        if not is_number(value) or _wl_is_nan_or_inf(value) {
+            return map{ ok: false, error: "INVALID_PATCH_VALUE" };
+        }
+    }
+
+    let r = num_floor(row_idx);
+    let c_start = if col_idx == -1 { 0 } else { num_floor(col_idx) };
+    let c_end = if col_idx == -1 { cols - 1 } else { num_floor(col_idx) };
+
+    let ws = layer.weights;
+    let delta_sq = 0.0;
+    let modified = 0;
+    let c = c_start;
+    while c <= c_end {
+        let idx = r * cols + c;
+        let old_w = ws[idx] * 1.0;
+        let new_w = old_w;
+        if mode_u == "SET" {
+            new_w = value * 1.0;
+        } else if mode_u == "SCALE" {
+            new_w = old_w * (value * 1.0);
+        } else if mode_u == "ADD" {
+            new_w = old_w + (value * 1.0);
+        } else if mode_u == "CLAMP" {
+            new_w = _wl_clamp(old_w, clamp_lo, clamp_hi);
+        } else if mode_u == "ZERO_NEURON" {
+            new_w = 0.0;
+        }
+        let d = new_w - old_w;
+        delta_sq = delta_sq + d * d;
+        ws[idx] = new_w;
+        modified = modified + 1;
+        c = c + 1;
+    }
+
+    if mode_u == "ZERO_NEURON" and col_idx == -1 and layer.bias != nil {
+        layer.bias[r] = 0.0;
+    }
+
+    let delta_l2 = num_sqrt(delta_sq);
+    model.edit_version = model.edit_version + 1;
+    layer.edit_version = model.edit_version;
+    layer.weights = ws;
+    model.layers[layer_name] = layer;
+
+    let log_entry = map{
+        version: model.edit_version,
+        op: "PATCH_NEURON",
+        layer: layer_name,
+        row_idx: r,
+        col_idx: num_floor(col_idx),
+        mode: mode_u,
+        modified_count: modified,
+        delta_l2_norm: delta_l2
+    };
+    array_push(model.audit_log, log_entry);
+
+    return map{
+        ok: true,
+        layer: layer_name,
+        row_idx: r,
+        col_idx: num_floor(col_idx),
+        mode: mode_u,
+        modified_count: modified,
+        delta_l2_norm: delta_l2,
+        edit_version: model.edit_version
+    };
+}
+
+fn wprog_prune_magnitude(model, layer_name, threshold) {
+    if not is_map(model) or _wl_opt(model, "ok", false) != true {
+        return map{ ok: false, error: "INVALID_MODEL" };
+    }
+    if not is_string(layer_name) or not map_has(model.layers, layer_name) {
+        return map{ ok: false, error: "LAYER_NOT_FOUND", layer: layer_name };
+    }
+    if _wl_is_nan_or_inf(threshold) or threshold < 0.0 {
+        return map{ ok: false, error: "INVALID_THRESHOLD" };
+    }
+
+    let layer = model.layers[layer_name];
+    let ws = layer.weights;
+    let total = len(ws);
+    let thresh = threshold * 1.0;
+
+    let orig_energy = 0.0;
+    let retained_energy = 0.0;
+    let pruned_count = 0;
+    let zero_after = 0;
+
+    let i = 0;
+    while i < total {
+        let w = ws[i] * 1.0;
+        let e = w * w;
+        orig_energy = orig_energy + e;
+        let aw = num_abs(w);
+        if aw < thresh {
+            if aw > 0.0 {
+                pruned_count = pruned_count + 1;
+            }
+            ws[i] = 0.0;
+            zero_after = zero_after + 1;
+        } else {
+            retained_energy = retained_energy + e;
+            if aw < 1e-6 {
+                zero_after = zero_after + 1;
+            }
+        }
+        i = i + 1;
+    }
+
+    let new_sparsity_pct = if total > 0 { (zero_after * 100.0) / (total * 1.0) } else { 0.0 };
+    let retained_energy_pct = if orig_energy > 1e-18 {
+        (retained_energy * 100.0) / orig_energy
+    } else {
+        100.0
+    };
+
+    model.edit_version = model.edit_version + 1;
+    layer.edit_version = model.edit_version;
+    layer.weights = ws;
+    model.layers[layer_name] = layer;
+
+    array_push(model.audit_log, map{
+        version: model.edit_version,
+        op: "PRUNE_MAGNITUDE",
+        layer: layer_name,
+        threshold: thresh,
+        pruned_count: pruned_count,
+        new_sparsity_pct: new_sparsity_pct,
+        retained_energy_pct: retained_energy_pct
+    });
+
+    return map{
+        ok: true,
+        layer: layer_name,
+        threshold: thresh,
+        pruned_count: pruned_count,
+        new_sparsity_pct: new_sparsity_pct,
+        retained_energy_pct: retained_energy_pct,
+        edit_version: model.edit_version
+    };
+}
+
+fn wprog_quantize_int8(model, layer_name) {
+    if not is_map(model) or _wl_opt(model, "ok", false) != true {
+        return map{ ok: false, error: "INVALID_MODEL" };
+    }
+    if not is_string(layer_name) or not map_has(model.layers, layer_name) {
+        return map{ ok: false, error: "LAYER_NOT_FOUND", layer: layer_name };
+    }
+
+    let layer = model.layers[layer_name];
+    let ws = layer.weights;
+    let total = len(ws);
+
+    let max_abs = 0.0;
+    let i = 0;
+    while i < total {
+        if _wl_is_nan_or_inf(ws[i]) {
+            return map{ ok: false, error: "NON_FINITE_WEIGHT", index: i };
+        }
+        let aw = num_abs(ws[i] * 1.0);
+        if aw > max_abs { max_abs = aw; }
+        i = i + 1;
+    }
+
+    let scale = if max_abs > 1e-12 { max_abs / 127.0 } else { 1.0 };
+    let q_weights = [];
+    let sq_err = 0.0;
+
+    i = 0;
+    while i < total {
+        let w = ws[i] * 1.0;
+        let q = num_round(w / scale);
+        if q < -127 { q = -127; }
+        if q > 127 { q = 127; }
+        array_push(q_weights, num_floor(q));
+        let dq = q * scale;
+        let err = w - dq;
+        sq_err = sq_err + err * err;
+        i = i + 1;
+    }
+
+    let mse = if total > 0 { sq_err / (total * 1.0) } else { 0.0 };
+
+    return map{
+        ok: true,
+        layer: layer_name,
+        rows: layer.rows,
+        cols: layer.cols,
+        count: total,
+        scale: scale,
+        max_abs: max_abs,
+        q_weights: q_weights,
+        dequant_mse: mse,
+        compression_ratio: 4.0
+    };
+}
+
+fn wprog_apply_lora_merge(model, layer_name, mat_b, mat_a, rank, alpha) {
+    if not is_map(model) or _wl_opt(model, "ok", false) != true {
+        return map{ ok: false, error: "INVALID_MODEL" };
+    }
+    if not is_string(layer_name) or not map_has(model.layers, layer_name) {
+        return map{ ok: false, error: "LAYER_NOT_FOUND", layer: layer_name };
+    }
+    if not _wl_is_pos_int(rank) {
+        return map{ ok: false, error: "INVALID_LORA_RANK" };
+    }
+    if _wl_is_nan_or_inf(alpha) {
+        return map{ ok: false, error: "INVALID_LORA_ALPHA" };
+    }
+
+    let layer = model.layers[layer_name];
+    let rows = layer.rows;
+    let cols = layer.cols;
+    let rnk = num_floor(rank);
+
+    if not is_array(mat_b) or len(mat_b) != rows * rnk {
+        return map{
+            ok: false,
+            error: "LORA_B_SHAPE_MISMATCH",
+            expected_len: rows * rnk,
+            actual_len: (if is_array(mat_b) { len(mat_b) } else { -1 })
+        };
+    }
+    if not is_array(mat_a) or len(mat_a) != rnk * cols {
+        return map{
+            ok: false,
+            error: "LORA_A_SHAPE_MISMATCH",
+            expected_len: rnk * cols,
+            actual_len: (if is_array(mat_a) { len(mat_a) } else { -1 })
+        };
+    }
+
+    let bi = 0;
+    while bi < len(mat_b) {
+        if _wl_is_nan_or_inf(mat_b[bi]) {
+            return map{ ok: false, error: "NON_FINITE_LORA_B", index: bi };
+        }
+        bi = bi + 1;
+    }
+    let ai = 0;
+    while ai < len(mat_a) {
+        if _wl_is_nan_or_inf(mat_a[ai]) {
+            return map{ ok: false, error: "NON_FINITE_LORA_A", index: ai };
+        }
+        ai = ai + 1;
+    }
+
+    let scaling = (alpha * 1.0) / (rnk * 1.0);
+    let ws = layer.weights;
+    let delta_sq = 0.0;
+
+    let r = 0;
+    while r < rows {
+        let c = 0;
+        while c < cols {
+            let dot = 0.0;
+            let k = 0;
+            while k < rnk {
+                dot = dot + (mat_b[r * rnk + k] * 1.0) * (mat_a[k * cols + c] * 1.0);
+                k = k + 1;
+            }
+            let delta = scaling * dot;
+            let idx = r * cols + c;
+            ws[idx] = (ws[idx] * 1.0) + delta;
+            delta_sq = delta_sq + delta * delta;
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+
+    let delta_l2 = num_sqrt(delta_sq);
+    model.edit_version = model.edit_version + 1;
+    layer.edit_version = model.edit_version;
+    layer.weights = ws;
+    model.layers[layer_name] = layer;
+
+    array_push(model.audit_log, map{
+        version: model.edit_version,
+        op: "LORA_MERGE",
+        layer: layer_name,
+        rank: rnk,
+        alpha: alpha * 1.0,
+        scaling: scaling,
+        delta_l2_norm: delta_l2
+    });
+
+    return map{
+        ok: true,
+        layer: layer_name,
+        rank: rnk,
+        alpha: alpha * 1.0,
+        scaling: scaling,
+        delta_l2_norm: delta_l2,
+        edit_version: model.edit_version
+    };
+}
+
+fn wprog_diff_checkpoints(weights_a, weights_b) {
+    if not is_array(weights_a) or not is_array(weights_b) {
+        return map{ ok: false, error: "INVALID_WEIGHT_ARRAYS" };
+    }
+    let n = len(weights_a);
+    if n == 0 or n != len(weights_b) {
+        return map{
+            ok: false,
+            error: "CHECKPOINT_SHAPE_MISMATCH",
+            len_a: n,
+            len_b: len(weights_b)
+        };
+    }
+
+    let changed_count = 0;
+    let max_abs_diff = 0.0;
+    let diff_sq = 0.0;
+    let dot_ab = 0.0;
+    let norm_a_sq = 0.0;
+    let norm_b_sq = 0.0;
+
+    let i = 0;
+    while i < n {
+        let va = weights_a[i];
+        let vb = weights_b[i];
+        if _wl_is_nan_or_inf(va) or _wl_is_nan_or_inf(vb) {
+            return map{ ok: false, error: "NON_FINITE_CHECKPOINT_VALUE", index: i };
+        }
+        let fa = va * 1.0;
+        let fb = vb * 1.0;
+        let d = fb - fa;
+        let ad = num_abs(d);
+        if ad > 1e-12 {
+            changed_count = changed_count + 1;
+        }
+        if ad > max_abs_diff { max_abs_diff = ad; }
+        diff_sq = diff_sq + d * d;
+        dot_ab = dot_ab + fa * fb;
+        norm_a_sq = norm_a_sq + fa * fa;
+        norm_b_sq = norm_b_sq + fb * fb;
+        i = i + 1;
+    }
+
+    let norm_a = num_sqrt(norm_a_sq);
+    let norm_b = num_sqrt(norm_b_sq);
+    let cos_sim = 0.0;
+    if norm_a > 1e-12 and norm_b > 1e-12 {
+        cos_sim = _wl_clamp(dot_ab / (norm_a * norm_b), -1.0, 1.0);
+    } else if norm_a <= 1e-12 and norm_b <= 1e-12 {
+        cos_sim = 1.0;
+    }
+
+    return map{
+        ok: true,
+        count: n,
+        changed_count: changed_count,
+        changed_ratio: (changed_count * 1.0) / (n * 1.0),
+        max_abs_diff: max_abs_diff,
+        l2_diff: num_sqrt(diff_sq),
+        cosine_similarity: cos_sim
+    };
+}
+
+// ============================================================================
+// 2. Universal Multimodal Organize & Labeling Engine
+// ============================================================================
+
+fn org_dataset_new(name, opts = nil) {
+    if not is_string(name) or len(str_trim(name)) == 0 {
+        return map{ ok: false, error: "INVALID_DATASET_NAME" };
+    }
+    let strict = _wl_opt(opts, "strict_taxonomy", true);
+    let desc = str(_wl_opt(opts, "description", ""));
+    return map{
+        ok: true,
+        version: WEIGHTS_LABEL_VERSION,
+        name: str_trim(name),
+        strict_taxonomy: strict == true,
+        description: desc,
+        taxonomy: map{},
+        taxonomy_order: [],
+        items: map{},
+        item_order: [],
+        annotations: map{},
+        annotation_seq: 0
+    };
+}
+
+fn org_define_taxonomy(ds, labels) {
+    if not is_map(ds) or _wl_opt(ds, "ok", false) != true {
+        return map{ ok: false, error: "INVALID_DATASET" };
+    }
+    if not is_array(labels) or len(labels) == 0 {
+        return map{ ok: false, error: "EMPTY_TAXONOMY" };
+    }
+
+    let i = 0;
+    while i < len(labels) {
+        let entry = labels[i];
+        if not is_map(entry) {
+            return map{ ok: false, error: "INVALID_TAXONOMY_ENTRY", index: i };
+        }
+        let lid = str_trim(str(_wl_opt(entry, "id", "")));
+        if len(lid) == 0 {
+            return map{ ok: false, error: "MISSING_LABEL_ID", index: i };
+        }
+        let lobj = map{
+            id: lid,
+            name: str(_wl_opt(entry, "name", lid)),
+            category: str(_wl_opt(entry, "category", "general")),
+            color: str(_wl_opt(entry, "color", "#4A90E2")),
+            parent: str(_wl_opt(entry, "parent", "")),
+            description: str(_wl_opt(entry, "description", ""))
+        };
+        if not map_has(ds.taxonomy, lid) {
+            array_push(ds.taxonomy_order, lid);
+        }
+        ds.taxonomy[lid] = lobj;
+        i = i + 1;
+    }
+
+    return map{
+        ok: true,
+        label_count: len(ds.taxonomy_order),
+        labels: ds.taxonomy_order
+    };
+}
+
+fn org_add_item(ds, item_id, modality, uri_or_ref, meta = nil) {
+    if not is_map(ds) or _wl_opt(ds, "ok", false) != true {
+        return map{ ok: false, error: "INVALID_DATASET" };
+    }
+    if not is_string(item_id) or len(str_trim(item_id)) == 0 {
+        return map{ ok: false, error: "INVALID_ITEM_ID" };
+    }
+    let iid = str_trim(item_id);
+    if map_has(ds.items, iid) {
+        return map{ ok: false, error: "DUPLICATE_ITEM_ID", item_id: iid };
+    }
+    let mod_l = str_lower(str_trim(str(modality)));
+    if not _wl_array_contains(ORG_MODALITIES, mod_l) {
+        return map{ ok: false, error: "UNSUPPORTED_MODALITY", modality: modality };
+    }
+    if not is_string(uri_or_ref) or len(str_trim(uri_or_ref)) == 0 {
+        return map{ ok: false, error: "INVALID_URI_OR_REF" };
+    }
+
+    let m = if is_map(meta) { meta } else { map{} };
+    let fp_basis = mod_l + "|" + str_trim(uri_or_ref);
+    if map_has(m, "content_hash") and m["content_hash"] != nil {
+        fp_basis = mod_l + "|content:" + str(m["content_hash"]);
+    } else if map_has(m, "content") and m["content"] != nil {
+        fp_basis = mod_l + "|content:" + str(m["content"]);
+    }
+    let fp = sha256(fp_basis);
+
+    let item = map{
+        item_id: iid,
+        modality: mod_l,
+        uri_or_ref: str_trim(uri_or_ref),
+        fingerprint: fp,
+        meta: m
+    };
+    ds.items[iid] = item;
+    array_push(ds.item_order, iid);
+    ds.annotations[iid] = [];
+
+    return map{
+        ok: true,
+        item_id: iid,
+        modality: mod_l,
+        fingerprint: fp,
+        item_count: len(ds.item_order)
+    };
+}
+
+fn _wl_check_annotation_bounds(item, ann) {
+    let kind = str_lower(str(_wl_opt(ann, "kind", "")));
+    let meta = item.meta;
+
+    if kind == "bbox" {
+        let bb = _wl_opt(ann, "bbox", nil);
+        if not is_array(bb) or len(bb) != 4 {
+            return map{ valid: false, reason: "INVALID_BBOX_FORMAT" };
+        }
+        let k = 0;
+        while k < 4 {
+            if _wl_is_nan_or_inf(bb[k]) {
+                return map{ valid: false, reason: "NON_FINITE_BBOX" };
+            }
+            k = k + 1;
+        }
+        let x = bb[0] * 1.0;
+        let y = bb[1] * 1.0;
+        let w = bb[2] * 1.0;
+        let h = bb[3] * 1.0;
+        if w <= 0.0 or h <= 0.0 {
+            return map{ valid: false, reason: "DEGENERATE_BBOX" };
+        }
+        if x < 0.0 or y < 0.0 {
+            return map{ valid: false, reason: "BBOX_NEGATIVE_ORIGIN" };
+        }
+        if map_has(meta, "width") and is_number(meta["width"]) and (x + w) > (meta["width"] * 1.0) {
+            return map{ valid: false, reason: "BBOX_EXCEEDS_WIDTH" };
+        }
+        if map_has(meta, "height") and is_number(meta["height"]) and (y + h) > (meta["height"] * 1.0) {
+            return map{ valid: false, reason: "BBOX_EXCEEDS_HEIGHT" };
+        }
+        return map{ valid: true, reason: "" };
+    }
+
+    if kind == "polygon" {
+        let pts = _wl_opt(ann, "points", nil);
+        if not is_array(pts) or len(pts) < 3 {
+            return map{ valid: false, reason: "POLYGON_NEEDS_3_POINTS" };
+        }
+        let p = 0;
+        while p < len(pts) {
+            let pt = pts[p];
+            if not is_array(pt) or len(pt) != 2 or _wl_is_nan_or_inf(pt[0]) or _wl_is_nan_or_inf(pt[1]) {
+                return map{ valid: false, reason: "INVALID_POLYGON_POINT" };
+            }
+            p = p + 1;
+        }
+        return map{ valid: true, reason: "" };
+    }
+
+    if kind == "time_span" {
+        let ts = _wl_opt(ann, "time_span", nil);
+        if not is_array(ts) or len(ts) != 2 or _wl_is_nan_or_inf(ts[0]) or _wl_is_nan_or_inf(ts[1]) {
+            return map{ valid: false, reason: "INVALID_TIME_SPAN" };
+        }
+        let s_ms = ts[0] * 1.0;
+        let e_ms = ts[1] * 1.0;
+        if s_ms < 0.0 or e_ms <= s_ms {
+            return map{ valid: false, reason: "TIME_SPAN_ORDER_ERROR" };
+        }
+        if map_has(meta, "duration_ms") and is_number(meta["duration_ms"]) and e_ms > (meta["duration_ms"] * 1.0) {
+            return map{ valid: false, reason: "TIME_SPAN_EXCEEDS_DURATION" };
+        }
+        return map{ valid: true, reason: "" };
+    }
+
+    if kind == "freq_band" {
+        let fb = _wl_opt(ann, "freq_band", nil);
+        if not is_array(fb) or len(fb) != 2 or _wl_is_nan_or_inf(fb[0]) or _wl_is_nan_or_inf(fb[1]) {
+            return map{ valid: false, reason: "INVALID_FREQ_BAND" };
+        }
+        let lo = fb[0] * 1.0;
+        let hi = fb[1] * 1.0;
+        if lo < 0.0 or hi <= lo {
+            return map{ valid: false, reason: "FREQ_BAND_ORDER_ERROR" };
+        }
+        return map{ valid: true, reason: "" };
+    }
+
+    if kind == "code_span" {
+        let cfile = str_trim(str(_wl_opt(ann, "file", "")));
+        let l1 = _wl_opt(ann, "line_start", 0);
+        let l2 = _wl_opt(ann, "line_end", 0);
+        if len(cfile) == 0 or not _wl_is_pos_int(l1) or not _wl_is_pos_int(l2) or l2 < l1 {
+            return map{ valid: false, reason: "INVALID_CODE_SPAN" };
+        }
+        if map_has(meta, "line_count") and is_number(meta["line_count"]) and l2 > meta["line_count"] {
+            return map{ valid: false, reason: "CODE_SPAN_EXCEEDS_LINES" };
+        }
+        return map{ valid: true, reason: "" };
+    }
+
+    if kind == "tag" {
+        return map{ valid: true, reason: "" };
+    }
+
+    return map{ valid: false, reason: "UNKNOWN_ANNOTATION_KIND" };
+}
+
+fn org_add_annotation(ds, item_id, ann) {
+    if not is_map(ds) or _wl_opt(ds, "ok", false) != true {
+        return map{ ok: false, error: "INVALID_DATASET" };
+    }
+    if not is_string(item_id) or not map_has(ds.items, item_id) {
+        return map{ ok: false, error: "ITEM_NOT_FOUND", item_id: item_id };
+    }
+    if not is_map(ann) {
+        return map{ ok: false, error: "INVALID_ANNOTATION" };
+    }
+
+    let label = str_trim(str(_wl_opt(ann, "label", "")));
+    if len(label) == 0 {
+        return map{ ok: false, error: "MISSING_ANNOTATION_LABEL" };
+    }
+    if ds.strict_taxonomy and not map_has(ds.taxonomy, label) {
+        return map{ ok: false, error: "UNKNOWN_TAXONOMY_LABEL", label: label };
+    }
+
+    let kind = str_lower(str_trim(str(_wl_opt(ann, "kind", "tag"))));
+    if not _wl_array_contains(ORG_ANNOTATION_KINDS, kind) {
+        return map{ ok: false, error: "UNSUPPORTED_ANNOTATION_KIND", kind: kind };
+    }
+
+    let source = str_lower(str_trim(str(_wl_opt(ann, "source", "human"))));
+    if not _wl_array_contains(ORG_SOURCES, source) {
+        return map{ ok: false, error: "INVALID_ANNOTATION_SOURCE", source: source };
+    }
+
+    let conf = _wl_opt(ann, "confidence", 1.0);
+    if _wl_is_nan_or_inf(conf) or conf < 0.0 or conf > 1.0 {
+        return map{ ok: false, error: "INVALID_CONFIDENCE", confidence: conf };
+    }
+
+    let item = ds.items[item_id];
+    let allow_oob = _wl_opt(ann, "allow_oob", false) == true;
+    let bchk = _wl_check_annotation_bounds(item, ann);
+    if not bchk.valid and not allow_oob {
+        return map{ ok: false, error: bchk.reason, kind: kind, item_id: item_id };
+    }
+
+    ds.annotation_seq = ds.annotation_seq + 1;
+    let ann_id = "ann_" + str(ds.annotation_seq);
+
+    let stored = map{
+        ann_id: ann_id,
+        item_id: item_id,
+        label: label,
+        kind: kind,
+        source: source,
+        confidence: conf * 1.0,
+        note: str(_wl_opt(ann, "note", ""))
+    };
+    if kind == "bbox" { stored["bbox"] = ann["bbox"]; }
+    if kind == "polygon" { stored["points"] = ann["points"]; }
+    if kind == "time_span" { stored["time_span"] = ann["time_span"]; }
+    if kind == "freq_band" { stored["freq_band"] = ann["freq_band"]; }
+    if kind == "code_span" {
+        stored["file"] = ann["file"];
+        stored["line_start"] = ann["line_start"];
+        stored["line_end"] = ann["line_end"];
+    }
+
+    let list = ds.annotations[item_id];
+    array_push(list, stored);
+    ds.annotations[item_id] = list;
+
+    return map{
+        ok: true,
+        ann_id: ann_id,
+        item_id: item_id,
+        label: label,
+        kind: kind,
+        source: source,
+        confidence: conf * 1.0
+    };
+}
+
+fn _wl_item_has_rule_label(ds, item_id, label, kind) {
+    let anns = ds.annotations[item_id];
+    let i = 0;
+    while i < len(anns) {
+        let a = anns[i];
+        if a.label == label and a.kind == kind and a.source == "rule" {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn org_auto_label_by_rules(ds, rules) {
+    if not is_map(ds) or _wl_opt(ds, "ok", false) != true {
+        return map{ ok: false, error: "INVALID_DATASET" };
+    }
+    if not is_array(rules) {
+        return map{ ok: false, error: "INVALID_RULES" };
+    }
+
+    let applied = 0;
+    let skipped = 0;
+    let details = [];
+
+    let ri = 0;
+    while ri < len(rules) {
+        let rule = rules[ri];
+        if is_map(rule) {
+            let label = str_trim(str(_wl_opt(rule, "label", "")));
+            let kind = str_lower(str_trim(str(_wl_opt(rule, "kind", "tag"))));
+            let conf = _wl_opt(rule, "confidence", 0.9) * 1.0;
+
+            let ii = 0;
+            while ii < len(ds.item_order) {
+                let iid = ds.item_order[ii];
+                let item = ds.items[iid];
+                let matched = true;
+
+                if map_has(rule, "modality") and rule["modality"] != nil {
+                    if item.modality != str_lower(str(rule["modality"])) {
+                        matched = false;
+                    }
+                }
+                if matched and map_has(rule, "uri_contains") and rule["uri_contains"] != nil {
+                    if not str_contains(str_lower(item.uri_or_ref), str_lower(str(rule["uri_contains"]))) {
+                        matched = false;
+                    }
+                }
+                if matched and map_has(rule, "tag_contains") and rule["tag_contains"] != nil {
+                    let want_tag = str_lower(str(rule["tag_contains"]));
+                    let tags = _wl_opt(item.meta, "tags", []);
+                    let found_tag = false;
+                    if is_array(tags) {
+                        let ti = 0;
+                        while ti < len(tags) {
+                            if str_lower(str(tags[ti])) == want_tag {
+                                found_tag = true;
+                                break;
+                            }
+                            ti = ti + 1;
+                        }
+                    }
+                    if not found_tag { matched = false; }
+                }
+                if matched and map_has(rule, "meta_key") and rule["meta_key"] != nil {
+                    let mk = str(rule["meta_key"]);
+                    if not map_has(item.meta, mk) {
+                        matched = false;
+                    } else {
+                        let mv = item.meta[mk];
+                        if map_has(rule, "meta_eq") and mv != rule["meta_eq"] {
+                            matched = false;
+                        }
+                        if matched and map_has(rule, "meta_gte") {
+                            if not is_number(mv) or mv < rule["meta_gte"] { matched = false; }
+                        }
+                        if matched and map_has(rule, "meta_lte") {
+                            if not is_number(mv) or mv > rule["meta_lte"] { matched = false; }
+                        }
+                        if matched and map_has(rule, "meta_gt") {
+                            if not is_number(mv) or mv <= rule["meta_gt"] { matched = false; }
+                        }
+                        if matched and map_has(rule, "meta_lt") {
+                            if not is_number(mv) or mv >= rule["meta_lt"] { matched = false; }
+                        }
+                    }
+                }
+
+                if matched {
+                    if _wl_item_has_rule_label(ds, iid, label, kind) {
+                        skipped = skipped + 1;
+                    } else {
+                        let res = org_add_annotation(ds, iid, map{
+                            label: label,
+                            kind: kind,
+                            source: "rule",
+                            confidence: conf,
+                            note: str(_wl_opt(rule, "name", "rule_" + str(ri)))
+                        });
+                        if res.ok {
+                            applied = applied + 1;
+                            array_push(details, map{
+                                item_id: iid,
+                                label: label,
+                                ann_id: res.ann_id,
+                                source: "rule"
+                            });
+                        } else {
+                            skipped = skipped + 1;
+                        }
+                    }
+                }
+                ii = ii + 1;
+            }
+        }
+        ri = ri + 1;
+    }
+
+    return map{
+        ok: true,
+        applied_count: applied,
+        skipped_count: skipped,
+        details: details
+    };
+}
+
+fn org_auto_organize(ds, opts = nil) {
+    if not is_map(ds) or _wl_opt(ds, "ok", false) != true {
+        return map{ ok: false, error: "INVALID_DATASET" };
+    }
+
+    let train_r = _wl_opt(opts, "train_ratio", 0.70) * 1.0;
+    let val_r = _wl_opt(opts, "val_ratio", 0.15) * 1.0;
+    let test_r = _wl_opt(opts, "test_ratio", 0.15) * 1.0;
+    let seed = str(_wl_opt(opts, "seed", "pblang_v550"));
+
+    let sum_r = train_r + val_r + test_r;
+    if sum_r <= 0.0 or train_r < 0.0 or val_r < 0.0 or test_r < 0.0 {
+        return map{ ok: false, error: "INVALID_SPLIT_RATIOS" };
+    }
+    let t_cut = train_r / sum_r;
+    let v_cut = (train_r + val_r) / sum_r;
+
+    let by_modality = map{};
+    let by_label = map{};
+    let split_train = [];
+    let split_val = [];
+    let split_test = [];
+    let item_split = map{};
+
+    let i = 0;
+    while i < len(ds.item_order) {
+        let iid = ds.item_order[i];
+        let item = ds.items[iid];
+        let mod_name = item.modality;
+
+        if not map_has(by_modality, mod_name) {
+            by_modality[mod_name] = [];
+        }
+        let mlist = by_modality[mod_name];
+        array_push(mlist, iid);
+        by_modality[mod_name] = mlist;
+
+        let anns = ds.annotations[iid];
+        if len(anns) == 0 {
+            if not map_has(by_label, "_unlabeled") {
+                by_label["_unlabeled"] = [];
+            }
+            let ulist = by_label["_unlabeled"];
+            array_push(ulist, iid);
+            by_label["_unlabeled"] = ulist;
+        } else {
+            let seen_labels = [];
+            let ai = 0;
+            while ai < len(anns) {
+                let lbl = anns[ai].label;
+                if not _wl_array_contains(seen_labels, lbl) {
+                    array_push(seen_labels, lbl);
+                    if not map_has(by_label, lbl) {
+                        by_label[lbl] = [];
+                    }
+                    let llist = by_label[lbl];
+                    array_push(llist, iid);
+                    by_label[lbl] = llist;
+                }
+                ai = ai + 1;
+            }
+        }
+
+        let u = _wl_hex4_to_unit(sha256(seed + "|" + iid));
+        if u < t_cut {
+            array_push(split_train, iid);
+            item_split[iid] = "train";
+        } else if u < v_cut {
+            array_push(split_val, iid);
+            item_split[iid] = "val";
+        } else {
+            array_push(split_test, iid);
+            item_split[iid] = "test";
+        }
+
+        i = i + 1;
+    }
+
+    let modality_counts = map{};
+    let mkeys = map_keys(by_modality);
+    let mi = 0;
+    while mi < len(mkeys) {
+        let mk = mkeys[mi];
+        modality_counts[mk] = len(by_modality[mk]);
+        mi = mi + 1;
+    }
+
+    let label_counts = map{};
+    let lkeys = map_keys(by_label);
+    let li = 0;
+    while li < len(lkeys) {
+        let lk = lkeys[li];
+        label_counts[lk] = len(by_label[lk]);
+        li = li + 1;
+    }
+
+    return map{
+        ok: true,
+        dataset: ds.name,
+        total_items: len(ds.item_order),
+        by_modality: by_modality,
+        by_label: by_label,
+        modality_counts: modality_counts,
+        label_counts: label_counts,
+        splits: map{
+            train: split_train,
+            val: split_val,
+            test: split_test
+        },
+        split_counts: map{
+            train: len(split_train),
+            val: len(split_val),
+            test: len(split_test)
+        },
+        item_split: item_split
+    };
+}
+
+fn org_audit_dataset_quality(ds) {
+    if not is_map(ds) or _wl_opt(ds, "ok", false) != true {
+        return map{ ok: false, error: "INVALID_DATASET" };
+    }
+
+    let item_count = len(ds.item_order);
+    let unlabeled_items = [];
+    let fp_groups = map{};
+    let fp_order = [];
+    let class_counts = map{};
+    let class_order = [];
+    let low_conf_review = [];
+    let invalid_annotations = [];
+    let total_anns = 0;
+
+    let i = 0;
+    while i < item_count {
+        let iid = ds.item_order[i];
+        let item = ds.items[iid];
+
+        let fp = item.fingerprint;
+        if not map_has(fp_groups, fp) {
+            fp_groups[fp] = [];
+            array_push(fp_order, fp);
+        }
+        let fpg = fp_groups[fp];
+        array_push(fpg, iid);
+        fp_groups[fp] = fpg;
+
+        let anns = ds.annotations[iid];
+        if len(anns) == 0 {
+            array_push(unlabeled_items, iid);
+        } else {
+            let ai = 0;
+            while ai < len(anns) {
+                let a = anns[ai];
+                total_anns = total_anns + 1;
+
+                if not map_has(class_counts, a.label) {
+                    class_counts[a.label] = 0;
+                    array_push(class_order, a.label);
+                }
+                class_counts[a.label] = class_counts[a.label] + 1;
+
+                if a.source == "ai" and a.confidence < 0.7 {
+                    array_push(low_conf_review, map{
+                        ann_id: a.ann_id,
+                        item_id: iid,
+                        label: a.label,
+                        source: a.source,
+                        confidence: a.confidence
+                    });
+                }
+
+                let inv_reason = "";
+                if ds.strict_taxonomy and not map_has(ds.taxonomy, a.label) {
+                    inv_reason = "UNKNOWN_TAXONOMY_LABEL";
+                } else if _wl_is_nan_or_inf(a.confidence) or a.confidence < 0.0 or a.confidence > 1.0 {
+                    inv_reason = "INVALID_CONFIDENCE";
+                } else {
+                    let bchk = _wl_check_annotation_bounds(item, a);
+                    if not bchk.valid {
+                        inv_reason = bchk.reason;
+                    }
+                }
+                if len(inv_reason) > 0 {
+                    array_push(invalid_annotations, map{
+                        ann_id: a.ann_id,
+                        item_id: iid,
+                        label: a.label,
+                        kind: a.kind,
+                        reason: inv_reason
+                    });
+                }
+                ai = ai + 1;
+            }
+        }
+        i = i + 1;
+    }
+
+    let duplicate_groups = [];
+    let dup_extra_items = 0;
+    let fi = 0;
+    while fi < len(fp_order) {
+        let fp = fp_order[fi];
+        let grp = fp_groups[fp];
+        if len(grp) >= 2 {
+            array_push(duplicate_groups, map{
+                fingerprint: fp,
+                items: grp,
+                count: len(grp)
+            });
+            dup_extra_items = dup_extra_items + (len(grp) - 1);
+        }
+        fi = fi + 1;
+    }
+
+    let imbalance_ratio = 1.0;
+    if len(class_order) >= 2 {
+        let max_c = 0;
+        let min_c = -1;
+        let ci = 0;
+        while ci < len(class_order) {
+            let cnt = class_counts[class_order[ci]];
+            if cnt > max_c { max_c = cnt; }
+            if min_c < 0 or cnt < min_c { min_c = cnt; }
+            ci = ci + 1;
+        }
+        if min_c > 0 {
+            imbalance_ratio = (max_c * 1.0) / (min_c * 1.0);
+        }
+    } else if len(class_order) == 0 {
+        imbalance_ratio = 0.0;
+    }
+
+    let findings = [];
+    let penalty = 0.0;
+
+    if len(unlabeled_items) > 0 {
+        let ur = if item_count > 0 { (len(unlabeled_items) * 1.0) / (item_count * 1.0) } else { 0.0 };
+        penalty = penalty + num_min(25.0, ur * 40.0 + 5.0);
+        array_push(findings, "UNLABELED_ITEMS: " + str(len(unlabeled_items)) + " item(s) have no annotations");
+    }
+    if len(duplicate_groups) > 0 {
+        penalty = penalty + num_min(20.0, dup_extra_items * 8.0);
+        array_push(findings, "DUPLICATE_ITEMS: " + str(len(duplicate_groups)) + " duplicate fingerprint group(s)");
+    }
+    if imbalance_ratio > 3.0 {
+        penalty = penalty + num_min(20.0, (imbalance_ratio - 3.0) * 4.0 + 5.0);
+        array_push(findings, "CLASS_IMBALANCE: max/min ratio=" + str(imbalance_ratio) + " (> 3.0)");
+    }
+    if len(low_conf_review) > 0 {
+        penalty = penalty + num_min(15.0, len(low_conf_review) * 4.0);
+        array_push(findings, "LOW_CONFIDENCE_AI: " + str(len(low_conf_review)) + " AI annotation(s) below 0.70 need human review");
+    }
+    if len(invalid_annotations) > 0 {
+        penalty = penalty + num_min(30.0, len(invalid_annotations) * 12.0);
+        array_push(findings, "INVALID_ANNOTATIONS: " + str(len(invalid_annotations)) + " out-of-bounds or invalid annotation(s)");
+    }
+
+    let quality_score = _wl_clamp(100.0 - penalty, 0.0, 100.0);
+
+    return map{
+        ok: true,
+        dataset: ds.name,
+        item_count: item_count,
+        annotation_count: total_anns,
+        unlabeled_items: unlabeled_items,
+        unlabeled_count: len(unlabeled_items),
+        duplicate_groups: duplicate_groups,
+        duplicate_count: len(duplicate_groups),
+        class_counts: class_counts,
+        class_imbalance_ratio: imbalance_ratio,
+        low_confidence_review: low_conf_review,
+        low_confidence_count: len(low_conf_review),
+        invalid_annotations: invalid_annotations,
+        invalid_count: len(invalid_annotations),
+        findings: findings,
+        quality_score: quality_score
+    };
+}
+
+fn org_export_manifest_jsonl(ds) {
+    if not is_map(ds) or _wl_opt(ds, "ok", false) != true {
+        return map{ ok: false, error: "INVALID_DATASET" };
+    }
+    let org = org_auto_organize(ds);
+    let lines = [];
+    let i = 0;
+    while i < len(ds.item_order) {
+        let iid = ds.item_order[i];
+        let item = ds.items[iid];
+        let rec = map{
+            dataset: ds.name,
+            version: WEIGHTS_LABEL_VERSION,
+            item_id: iid,
+            modality: item.modality,
+            uri_or_ref: item.uri_or_ref,
+            fingerprint: item.fingerprint,
+            split: org.item_split[iid],
+            meta: item.meta,
+            annotations: ds.annotations[iid]
+        };
+        array_push(lines, json_stringify(rec));
+        i = i + 1;
+    }
+
+    return map{
+        ok: true,
+        dataset: ds.name,
+        line_count: len(lines),
+        lines: lines,
+        jsonl: str_join(lines, "\n")
+    };
+}
+
+// ============================================================================
+// Exports
+// ============================================================================
+
+export WEIGHTS_LABEL_VERSION;
+export WPROG_ASCII_RAMP, WPROG_PATCH_MODES;
+export ORG_MODALITIES, ORG_ANNOTATION_KINDS, ORG_SOURCES;
+
+export wprog_model_new, wprog_add_layer, wprog_inspect_weights;
+export wprog_patch_neuron, wprog_prune_magnitude, wprog_quantize_int8;
+export wprog_apply_lora_merge, wprog_diff_checkpoints;
+
+export org_dataset_new, org_define_taxonomy, org_add_item, org_add_annotation;
+export org_auto_label_by_rules, org_auto_organize, org_audit_dataset_quality;
+export org_export_manifest_jsonl;

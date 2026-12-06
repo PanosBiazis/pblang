@@ -1,23 +1,24 @@
-# Security & Privacy Policy (`PBLang 5.4.5`)
+# Security & Privacy Policy (`PBLang 5.5.0`)
 
 ## Supported Versions
 
 | Version | Channel | Supported | Security Updates |
 | :--- | :--- | :--- | :--- |
-| **`5.4.x`** | **`stable`** | ✅ **Yes** | Active support — **Universal Scale-Invariant RAM & Hardware Resource Governor (`stdlib/os/universal_resource_and_memory_governor.sapp`, hard OOM-preventing ceilings, zero-alloc slab pools, flash-wear protection, `8-bit MCU` → `QPU`)**, `MorphBoot` UEFI `PE32+` & bounded `.vault` parser, `TPM 2.0` binary marshaler + anti-rollback, Zero-JIT `Ring-0` AOT verifier (`stdlib/os/morphboot_uefi_tpm2_ring0_aot.sapp`), `Virtualized Ring-0 Micro-VM Prism` (`/dev/kvm`/`WHP`) + `Foreign ABI Prism` & `Non-Breaking Egress Containment` (`stdlib/os/microvm_prism_foreign_abi.sapp`), `240Hz` `Sovereign Morphic Glass` + `Trusted Path` + `Virtual Privacy Shutter`, `--strict-taint` + PII redaction + backoff quotas, **`Morphic Sovereign Elastic Fabric`**, **Android 14–16 Live-Verified Dual-Signed (`JAR v1` + AOSP `APK Signature Scheme v2` `0x7109871A`, `FLAG_SECURE`) APK Emitter**, **IEEE-754 `-0.0` Lattice `_mod_q` Fix**, and **Universal `GLIBC_2.17` Linux `x86_64` Runtime** |
-| `5.3.x` | `maintenance` | ✅ Yes | Previous `5.3` Quantum-Native `Q-MORPH` & Physics-Bound Crypto release; upgrade to `5.4.5` recommended |
-| `5.2.x` | `maintenance` | ✅ Yes | Previous `5.2` Post-Transformer release; upgrade to `5.4.5` recommended |
-| `5.1.x` | `maintenance` | ✅ Yes | Previous `5.1` pure-microkernel release; upgrade to `5.4.5` recommended |
-| `5.0.x` | `maintenance` | ✅ Yes | Sovereign `5.0` series; upgrade to `5.4.5` recommended |
-| `4.0.x – 4.2.x` | `maintenance` | ⚠️ Security fixes only | `4.x` Dual-Lock / Closed-Shield series; upgrade to `5.4.5` recommended |
-| `2.0.x – 3.0.x` | `legacy` | ❌ No | Superseded by `5.4.5` |
+| **`5.5.x`** | **`stable`** | ✅ **Yes** | Active support — **Universal Human + AI Multimodal Perception (`stdlib/ai/multimodal_perception_nd.sapp`: Fail-Closed N-D Heatmaps, UI Layout Overlap/WCAG Contrast, Pure-PBLang Audio DFT & Video Motion/Freeze/Stutter, Code-Spatial Binding)**, **Deterministic AI Weights Programming & Multimodal Dataset Organize/Labeling (`stdlib/ai/weights_programming_and_labeling.sapp`: Surgical Neuron Patching, Magnitude Pruning, INT8 Quantization, LoRA Merge, Strict Taxonomy & Dataset QA)**, **Universal Scale-Invariant RAM & Hardware Resource Governor (`8-bit MCU` → `QPU`)**, `MorphBoot` UEFI `PE32+` & `TPM 2.0`, `Micro-VM Prisms`, `240Hz` `Morphic Glass`, `--strict-taint`, Dual-Signed Android 14–16 APK, and Universal `GLIBC_2.17` Linux `x86_64` Runtime |
+| `5.4.x` | `maintenance` | ✅ Yes | Previous `5.4` Universal RAM Governor & Stage-4 Pure Runtime series; upgrade to `5.5.0` recommended |
+| `5.3.x` | `maintenance` | ✅ Yes | Previous `5.3` Quantum-Native `Q-MORPH` & Physics-Bound Crypto release; upgrade to `5.5.0` recommended |
+| `5.2.x` | `maintenance` | ✅ Yes | Previous `5.2` Post-Transformer release; upgrade to `5.5.0` recommended |
+| `5.1.x` | `maintenance` | ✅ Yes | Previous `5.1` pure-microkernel release; upgrade to `5.5.0` recommended |
+| `5.0.x` | `maintenance` | ✅ Yes | Sovereign `5.0` series; upgrade to `5.5.0` recommended |
+| `4.0.x – 4.2.x` | `maintenance` | ⚠️ Security fixes only | `4.x` Dual-Lock / Closed-Shield series; upgrade to `5.5.0` recommended |
+| `2.0.x – 3.0.x` | `legacy` | ❌ No | Superseded by `5.5.0` |
 | `< 2.0.0` | `legacy` | ❌ No | Unsupported historical series |
 
 ---
 
-## Built-In Security Architecture (`PBLang 5.4.5`)
+## Built-In Security Architecture (`PBLang 5.5.0`)
 
-PBLang `5.4.5` is engineered around **100% Pure-PBLang Sovereign Auditable Subsystems**, **Zero-Trust Capability Isolation**, **Unprivileged OS Kernel Sandboxing**, **Constant-Time & Post-Quantum Cryptography**, and **By-Default Supply-Chain & Public Privacy Hardening**:
+PBLang `5.5.0` is engineered around **100% Pure-PBLang Sovereign Auditable Subsystems**, **Zero-Trust Capability Isolation**, **Unprivileged OS Kernel Sandboxing**, **Constant-Time & Post-Quantum Cryptography**, and **By-Default Supply-Chain & Public Privacy Hardening**:
 
 1. **Capability-Gated Execution & Unprivileged OS Kernel Sandbox (`--sandbox`, `stdlib/vm/sovereign_pure_microkernel.sapp`, `stdlib/concurrency/green_fibers_doh_sandbox.sapp`)**:
    - `pblang run script.sapp --sandbox` permits canonicalized, symlink-free `stdlib:...` imports while denying ambient file system (`--deny-fs`), network (`--deny-net`), HTTP (`--deny-http`), SQLite, subprocess (`--deny-exec`), environment, and native FFI (`--deny-ffi`) capabilities unless explicitly granted.
