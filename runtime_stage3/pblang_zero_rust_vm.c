@@ -39,7 +39,7 @@
 #include <sys/resource.h>
 #endif
 
-#define PBLANG_ZR_VERSION_STR "pblang 5.6.0 (sovereign zero-rust runtime; compat 1.5.0)"
+#define PBLANG_ZR_VERSION_STR "pblang 5.7.0 (sovereign zero-rust runtime; compat 1.5.0)"
 
 static bool zr_stdin_is_tty(void) {
 #if defined(__wasi__)

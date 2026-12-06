@@ -2,6 +2,18 @@
 
 All notable changes to **PBLang** are documented in this file.
 
+## [`5.7.0`] — 2026-12-06 (100% Pure-`PBLang` Quantum & Heterogeneous Computing Human+AI Perception + Sovereign Privacy-First Universal Synthetic Data Generator for ALL Modalities — `40/40 PASS`)
+
+- **Quantum & Heterogeneous Computing Human+AI Perception (`stdlib/ai/quantum_heterogeneous_perception.sapp`, `tests/quantum_heterogeneous_perception_test.sapp`, `20/20 PASS`, `0` External Imports)**:
+  - **Quantum Statevector & Partial-Trace Entanglement Engine (`qhp_analyze_statevector`, `qhp_bloch_coords`, `qhp_state_fidelity`)**: Supports `1..8` qubits with Fail-Closed norm/length validation, exact Bloch sphere `(bx, by, bz)` & angles, exact $|\langle\psi_a|\psi_b\rangle|^2$ fidelity, ASCII probability histogram, AND exact per-qubit Reduced Density Matrix $\rho_q$ partial trace computing purity $\text{Tr}(\rho_q^2)$ and Von Neumann entanglement entropy $S(\rho_q)$ (`1.0 bit` for Bell/GHZ, `0.0 bit` for product states).
+  - **Quantum Circuit Complexity & Noise-Budget Auditor (`qhp_audit_circuit`)**: ASAP per-qubit depth & T-depth scheduler, 1Q/2Q/multi-qubit & `T-count` / `CCX` magic-state accounting, hardware depolarizing + readout fidelity estimation, `NISQ_FEASIBLE` vs `NEEDS_QEC` verdict, and optimization hints.
+  - **Neuromorphic SNN & Heterogeneous Compute Substrates (`qhp_analyze_spike_trains`, `qhp_analyze_heterogeneous_substrate`)**: Spike firing rates (`Hz`), synchrony index, ISI CV, synaptic energy (`pJ`), ASCII spike raster; plus `PHOTONIC`, `ANALOG_IMC`, `TERNARY_TRIT`, `NEUROMORPHIC`, `QUANTUM_QPU`, `CLASSICAL_SIMD` dynamic range (`dB`), SNR, ENOB & ternary zero-skip metrics.
+  - **Universal Human + AI Explainability Card (`qhp_explain_any_data`)**: Standardized bilingual (`"en"` & `"el"`) explanation cards translating quantum states, circuits, SNN spikes, photonic/ternary substrates, and tensors into human-clear & AI-actionable reports.
+- **Sovereign Privacy-First Universal Synthetic Data Generator (`stdlib/ai/sovereign_synthetic_data_generator.sapp`, `tests/sovereign_synthetic_data_generator_test.sapp`, `20/20 PASS`, `0` External Imports)**:
+  - **Deterministic CSPRNG & Differential Privacy (`sgen_rng_new`, `sgen_dp_laplace_noise`, `sgen_apply_dp_vector`)**: Reproducible SHA-256-seeded PRNG + Box-Muller Gaussian + Fail-Closed $(\varepsilon)$-Differential Privacy Laplace noise (`epsilon > 0`).
+  - **6-Modality Universal Generators**: `sgen_tabular_dataset`, `sgen_signal_timeseries` (multi-harmonic/chirp/ECG/RF + SNR + labeled anomaly spans), `sgen_audio_dataset`, `sgen_vision_2d_and_motion` (moving 2D sprites with exact ground-truth COCO/YOLO bboxes + optical flow), `sgen_quantum_measurement_dataset` (Bell/GHZ/W/Uniform ideal + noisy shots), and `sgen_structured_text_code` (`.sapp` snippets & RFC 5737 TEST-NET security logs).
+  - **Fail-Closed Zero-PII Privacy Audit & Data Quality Certificate (`sgen_audit_privacy_pii`, `sgen_certify_dataset_quality`)**: Scans for email, path, RFC1918 IP, IBAN, SSN, credit-card, phone & k-anonymity leaks, certifying completeness, class balance, deduplication, variance health (`0..100` score), and deterministic `SHA-256` provenance.
+
 ## [`5.6.0`] — 2026-12-06 (100% Pure-`PBLang` High-Performance AI Multimodal Perception — Radix-2 FFT/STFT, Gaussian/Sobel/Components, Optical Flow, Colorblind WCAG & Touch Targets — + INT4-Group/FP8-E4M3 Quantization, Hardware `2:4` Sparsity, Wanda Saliency, Truncated SVD, LoRA Compose/Unmerge, Active Learning, Cohen's Kappa/IoU & COCO/YOLO Export)
 
 - **High-Performance Multimodal Perception (`stdlib/ai/multimodal_perception_nd.sapp`, `tests/multimodal_perception_nd_test.sapp`, `26/26 PASS`, `0` External Imports)**:
