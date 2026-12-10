@@ -39,7 +39,7 @@
 #include <sys/resource.h>
 #endif
 
-#define PBLANG_ZR_VERSION_STR "pblang 5.7.0 (sovereign zero-rust runtime; compat 1.5.0)"
+#define PBLANG_ZR_VERSION_STR "pblang 5.8.0 (sovereign zero-rust runtime; compat 1.5.0)"
 
 static bool zr_stdin_is_tty(void) {
 #if defined(__wasi__)
@@ -63,23 +63,27 @@ static void zr_print_help(const char *prog) {
     printf("  %s run [flags] <file.sapp|file.pbck> [args...]      Execute with explicit flags\n", p);
     printf("  %s -e <code_string> [args...]                       Evaluate inline pblang code\n", p);
     printf("  %s repl                                             Interactive native PBLang REPL\n", p);
+    printf("  %s check [--strict] [--syntax-only] [--json] <files...>  Static check & verify `.sapp` (`@nogc`)\n", p);
+    printf("  %s lint [--json] <files...>                         Strict static linter (alias for `check --strict`)\n", p);
     printf("  %s test [--coverage] [--coverage-json <f>] [--coverage-html <f>] [files_or_dirs...]\n", p);
-    printf("  %s fuzz <file.sapp> [--iterations N] [--seed S] [--json]   Property & crash fuzzer\n", p);
-    printf("  %s check [--strict] [--syntax-only] <file.sapp>     Compile-check & verify `.sapp` (`@nogc`)\n", p);
     printf("  %s fmt [--write] [--check] <files...>               Format `.sapp` source files\n", p);
     printf("  %s doc [-o <out.md>] <file.sapp>                    Generate Markdown API documentation\n", p);
+    printf("  %s build <file.sapp> [-o <out>] [--aot-native | --freestanding | --target <t> | --bundle-exe] [--shield | --open-symbols | --anti-debug] [--free | --license <SPDX> | --stealth]\n", p);
+    printf("      Targets: pbck | web | aot-native | aot-pe64 | baremetal-x64 | baremetal-x86 | android-apk | android-dex | ios-macho | ios-app | x64 | x64-dyn | pe64 | arm64 | wasm | x86 | pe32 | rv32 | dos16 | cpm80 | c64 | avr8\n");
+    printf("  %s init [project_name]                              Scaffold a new PBLang project (`pblang.toml`)\n", p);
+    printf("  %s pkg <add|remove|list|lock|verify> [args...]      Sovereign package & lockfile manager\n", p);
+    printf("  %s bench <file.sapp> [args...]                      Run micro-benchmarks with latency percentiles\n", p);
+    printf("  %s doctor [--json] | hardware [--json]              Inspect runtime, JIT, SIMD, stdlib & host caps\n", p);
     printf("  %s lsp                                              Start stdio JSON-RPC 2.0 Language Server\n", p);
     printf("  %s debug <file.sapp> [args...]                      Interactive bytecode/source debugger\n", p);
     printf("  %s prof [--json] [--svg <out.svg>] <file.sapp>      Run hotspot profiler & flame-bar report\n", p);
     printf("  %s replay <trace.pbrec> <file.sapp> [args...]       Deterministic time-travel replay\n", p);
-    printf("  %s build <file.sapp> [-o <out>] [--aot-native | --freestanding | --target <t> | --bundle-exe] [--shield | --open-symbols | --anti-debug] [--free | --license <SPDX> | --stealth]\n", p);
-    printf("      Targets: pbck | web | aot-native | aot-pe64 | baremetal-x64 | baremetal-x86 | android-apk | android-dex | ios-macho | ios-app | x64 | x64-dyn | pe64 | arm64 | wasm | x86 | pe32 | rv32 | dos16 | cpm80 | c64 | avr8\n");
+    printf("  %s fuzz <file.sapp> [--iterations N] [--seed S] [--json]   Property & crash fuzzer\n", p);
+    printf("  %s update [--check]                                 Polymorphic atomic smart updater & version info\n", p);
     printf("  %s shield-inspect <file>                            Inspect PBSH-v1 shield, entropy & integrity\n", p);
     printf("  %s ip-seal <file> [-o <out>] [--free | --license <SPDX> | --copyright-holder <name> | --stealth]\n", p);
     printf("  %s ip-inspect <file> | ip-verify <file> [--sign-env <ENV_VAR>]\n", p);
     printf("  %s license | credits                                Show Apache-2.0 license, NOTICE & creator attribution\n", p);
-    printf("  %s doctor | hardware                                Inspect runtime, JIT, stdlib & host caps\n", p);
-    printf("  %s update [--check]                                 Show sovereign runtime version & update info\n", p);
     printf("  %s --version | -V                                   Print version\n", p);
     printf("  %s --help | -h                                      Print this help\n\n", p);
     printf("Capability, Security & Flight-Recorder Flags:\n");
@@ -2559,11 +2563,18 @@ static int zr_cmd_fuzz(const char *self_exe, int argc, char **argv) {
     return 0;
 }
 
-static int zr_cmd_doctor(const char *self_exe) {
+static int zr_cmd_doctor(const char *self_exe, int argc, char **argv) {
+    bool json_mode = false;
+    const char *stdlib_ov = NULL;
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--json") == 0) json_mode = true;
+        else if (strcmp(argv[i], "--stdlib") == 0 && i + 1 < argc) stdlib_ov = argv[++i];
+    }
+
     PbVM vm;
     vm_init(&vm);
     zr_caps_allow_all(&vm.caps);
-    zr_configure_vm_paths(&vm, self_exe, NULL, NULL);
+    zr_configure_vm_paths(&vm, self_exe, NULL, stdlib_ov);
 
     PbValue hw = val_nil();
     bi_hardware_probe(&vm, 0, NULL, &hw);
@@ -2583,17 +2594,59 @@ static int zr_cmd_doctor(const char *self_exe) {
     char ssl_err[256] = {0}, sql_err[256] = {0};
     bool ssl_ok = zr_ensure_openssl(ssl_err);
     bool sql_ok = zr_ensure_sqlite(sql_err);
+#if ZR_JIT_ARCH_AVAILABLE
+    const char *jit_desc = "x86_64 SSE2 W^X native JIT + computed-goto VM";
+    bool jit_avail = true;
+#else
+    const char *jit_desc = "portable C99 interpreter + peephole superinstructions";
+    bool jit_avail = false;
+#endif
+
+    if (json_mode) {
+        PbMap *doc = pb_map_new_raw(&vm, 16);
+        vm_push_root(&vm, val_obj(doc));
+        pb_map_set_cstr(&vm, doc, "version", val_obj(pb_str_c(&vm, PBLANG_ZR_VERSION)));
+        pb_map_set_cstr(&vm, doc, "banner", val_obj(pb_str_c(&vm, PBLANG_ZR_VERSION_STR)));
+        pb_map_set_cstr(&vm, doc, "executable", self_exe ? val_obj(pb_str_c(&vm, self_exe)) : val_nil());
+        pb_map_set_cstr(&vm, doc, "stdlib_root", vm.stdlib_root ? val_obj(pb_str_c(&vm, vm.stdlib_root)) : val_nil());
+        pb_map_set_cstr(&vm, doc, "pbck_disk_cache", cache_dir[0] ? val_obj(pb_str_c(&vm, cache_dir)) : val_nil());
+        pb_map_set_cstr(&vm, doc, "builtins_count", val_num((double)vm.builtin_count));
+        pb_map_set_cstr(&vm, doc, "jit_available", val_bool(jit_avail));
+        pb_map_set_cstr(&vm, doc, "jit_engine", val_obj(pb_str_c(&vm, jit_desc)));
+        pb_map_set_cstr(&vm, doc, "tls_https_available", val_bool(ssl_ok));
+        pb_map_set_cstr(&vm, doc, "sqlite3_available", val_bool(sql_ok));
+        pb_map_set_cstr(&vm, doc, "hardware", hw);
+        pb_map_set_cstr(&vm, doc, "gfx", gfxp);
+
+        PbMap *caps = pb_map_new_raw(&vm, 12);
+        vm_push_root(&vm, val_obj(caps));
+        pb_map_set_cstr(&vm, caps, "fs", val_bool(vm.caps.allow_fs));
+        pb_map_set_cstr(&vm, caps, "net", val_bool(vm.caps.allow_net));
+        pb_map_set_cstr(&vm, caps, "http", val_bool(vm.caps.allow_http));
+        pb_map_set_cstr(&vm, caps, "sqlite", val_bool(vm.caps.allow_sqlite));
+        pb_map_set_cstr(&vm, caps, "ffi", val_bool(vm.caps.allow_ffi));
+        pb_map_set_cstr(&vm, caps, "exec", val_bool(vm.caps.allow_exec));
+        pb_map_set_cstr(&vm, caps, "gfx", val_bool(vm.caps.allow_gfx));
+        pb_map_set_cstr(&vm, caps, "spawn", val_bool(vm.caps.allow_spawn));
+        pb_map_set_cstr(&vm, caps, "env", val_bool(vm.caps.allow_env));
+        pb_map_set_cstr(&vm, doc, "capabilities", val_obj(caps));
+
+        PbValue doc_v = val_obj(doc);
+        PbValue jstr = val_nil();
+        if (bi_json_stringify(&vm, 1, &doc_v, &jstr) && is_obj_type(jstr, OBJ_STR)) {
+            printf("%s\n", AS_STR(jstr)->chars);
+        }
+        vm_pop_roots(&vm, 4);
+        vm_free(&vm);
+        return 0;
+    }
 
     printf("%s\n", PBLANG_ZR_VERSION_STR);
     printf("  executable      : %s\n", self_exe ? self_exe : "(unknown)");
     printf("  stdlib_root     : %s\n", vm.stdlib_root ? vm.stdlib_root : "(not found)");
     printf("  pbck_disk_cache : %s\n", cache_dir[0] ? cache_dir : "(disabled)");
     printf("  builtins_count  : %u\n", (unsigned)vm.builtin_count);
-#if ZR_JIT_ARCH_AVAILABLE
-    printf("  jit_engine      : x86_64 SSE2 W^X native JIT + computed-goto VM\n");
-#else
-    printf("  jit_engine      : portable C99 interpreter + peephole superinstructions\n");
-#endif
+    printf("  jit_engine      : %s\n", jit_desc);
 #ifdef _WIN32
     printf("  tls_https_stack : WinHTTP HTTPS + OpenSSL dynamic (%s)\n", ssl_ok ? "loaded" : "winhttp-primary");
 #else
@@ -2602,15 +2655,20 @@ static int zr_cmd_doctor(const char *self_exe) {
     printf("  sqlite3_engine  : %s\n", sql_ok ? "available (dynamic)" : "not found");
     if (is_obj_type(hw, OBJ_MAP)) {
         PbValue os_v = val_nil(), arch_v = val_nil(), cores_v = val_nil(), ram_v = val_nil();
+        PbValue simd_v = val_nil(), cls_v = val_nil();
         pb_map_get_cstr(AS_MAP(hw), "os", &os_v);
         pb_map_get_cstr(AS_MAP(hw), "arch", &arch_v);
         pb_map_get_cstr(AS_MAP(hw), "cpu_cores", &cores_v);
         pb_map_get_cstr(AS_MAP(hw), "ram_total_mb", &ram_v);
-        printf("  host_platform   : %s/%s (%d cores, %.0f MiB RAM)\n",
+        pb_map_get_cstr(AS_MAP(hw), "simd_isa", &simd_v);
+        pb_map_get_cstr(AS_MAP(hw), "device_class", &cls_v);
+        printf("  host_platform   : %s/%s (%d cores, %.0f MiB RAM, simd=%s, class=%s)\n",
                is_obj_type(os_v, OBJ_STR) ? AS_STR(os_v)->chars : "unknown",
                is_obj_type(arch_v, OBJ_STR) ? AS_STR(arch_v)->chars : "unknown",
                cores_v.tag == VAL_NUM ? (int)cores_v.as.num : 1,
-               ram_v.tag == VAL_NUM ? ram_v.as.num : 0.0);
+               ram_v.tag == VAL_NUM ? ram_v.as.num : 0.0,
+               is_obj_type(simd_v, OBJ_STR) ? AS_STR(simd_v)->chars : "scalar",
+               is_obj_type(cls_v, OBJ_STR) ? AS_STR(cls_v)->chars : "DESKTOP_STANDARD");
     }
     if (is_obj_type(gfxp, OBJ_MAP)) {
         PbValue b_v = val_nil();
@@ -2889,7 +2947,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (strcmp(sub, "doctor") == 0 || strcmp(sub, "hardware") == 0) {
-        int rc = zr_cmd_doctor(self_exe);
+        int rc = zr_cmd_doctor(self_exe, argc - 2, argv + 2);
         free(self_exe);
         return rc;
     }
@@ -3054,6 +3112,19 @@ int main(int argc, char **argv) {
     }
     if (strcmp(sub, "check") == 0 || strcmp(sub, "--check") == 0) {
         int rc = zr_cmd_check_passthrough(self_exe, argc - 2, argv + 2);
+        free(self_exe);
+        return rc;
+    }
+    if (strcmp(sub, "lint") == 0) {
+        int n_extra = argc - 2;
+        char **largs = (char **)zr_xmalloc((size_t)(n_extra + 2) * sizeof(char *));
+        int ln = 0;
+        largs[ln++] = (char *)"--strict";
+        for (int i = 0; i < n_extra; i++) {
+            if (strcmp(argv[2 + i], "--strict") != 0) largs[ln++] = argv[2 + i];
+        }
+        int rc = zr_cmd_check_passthrough(self_exe, ln, largs);
+        free(largs);
         free(self_exe);
         return rc;
     }

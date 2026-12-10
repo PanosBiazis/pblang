@@ -2720,6 +2720,60 @@ static bool zr_try_osr_numeric_loop(PbVM *vm, CallFrame *frame, PbFunc *fn,
     return true;
 }
 
+/* ---- Bounded Levenshtein Identifier Suggestion (`did you mean '...'?`) ---- */
+
+static int zr_levenshtein_bounded(const char *a, size_t la, const char *b, size_t lb, int max_d) {
+    if (la > lb + (size_t)max_d || lb > la + (size_t)max_d) return max_d + 1;
+    if (la > 64 || lb > 64) return max_d + 1;
+    if (la == 0) return (int)lb;
+    if (lb == 0) return (int)la;
+    uint8_t prev[65], curr[65];
+    for (size_t j = 0; j <= lb; j++) prev[j] = (uint8_t)j;
+    for (size_t i = 1; i <= la; i++) {
+        curr[0] = (uint8_t)i;
+        uint8_t row_min = curr[0];
+        for (size_t j = 1; j <= lb; j++) {
+            uint8_t cost = (a[i - 1] == b[j - 1]) ? 0u : 1u;
+            uint8_t del = (uint8_t)(prev[j] + 1u);
+            uint8_t ins = (uint8_t)(curr[j - 1] + 1u);
+            uint8_t sub = (uint8_t)(prev[j - 1] + cost);
+            uint8_t m = del < ins ? del : ins;
+            if (sub < m) m = sub;
+            curr[j] = m;
+            if (m < row_min) row_min = m;
+        }
+        if ((int)row_min > max_d) return max_d + 1;
+        memcpy(prev, curr, lb + 1);
+    }
+    return (int)prev[lb];
+}
+
+static void zr_scan_map_for_hint(const PbMap *m, const char *name, size_t len, int limit,
+                                 const char **best_name, int *best_dist) {
+    if (!m || !m->entries) return;
+    for (size_t i = 0; i < m->used; i++) {
+        const PbMapEntry *e = &m->entries[i];
+        if (!e->active || !e->key || e->key->len == 0) continue;
+        if (e->key->len >= 2 && e->key->chars[0] == '_' && e->key->chars[1] == '_') continue;
+        int d = zr_levenshtein_bounded(name, len, e->key->chars, e->key->len, limit);
+        if (d > 0 && d <= limit && (d < *best_dist || (d == *best_dist && *best_name && strcmp(e->key->chars, *best_name) < 0))) {
+            *best_dist = d;
+            *best_name = e->key->chars;
+        }
+    }
+}
+
+static const char *zr_find_closest_ident(const PbVM *vm, const PbMap *gmap, const char *name, size_t len) {
+    if (!vm || !name || len == 0 || len > 64) return NULL;
+    int limit = (len <= 2) ? 1 : (len <= 4 ? 2 : 3);
+    const char *best = NULL;
+    int best_d = limit + 1;
+    zr_scan_map_for_hint(vm->builtins, name, len, limit, &best, &best_d);
+    if (vm->globals) zr_scan_map_for_hint(vm->globals, name, len, limit, &best, &best_d);
+    if (gmap && gmap != vm->globals) zr_scan_map_for_hint(gmap, name, len, limit, &best, &best_d);
+    return (best && best_d <= limit) ? best : NULL;
+}
+
 /* ---- Bytecode Dispatch Loop (Computed-Goto Threaded + Superinstructions + Monomorphic ICs) ---- */
 
 static bool vm_execute_until(PbVM *vm, size_t stop_frame_depth, PbValue *out_ret) {
@@ -3091,7 +3145,12 @@ next_iter:;
                 if (pb_map_get(vm->builtins, name, &val)) {
                     vm_push(vm, val);
                 } else {
-                    RUNTIME_ERR("undefined variable '%s'", name->chars);
+                    const char *hint = zr_find_closest_ident(vm, gmap, name->chars, name->len);
+                    if (hint) {
+                        RUNTIME_ERR("undefined variable '%s' (did you mean '%s'?)", name->chars, hint);
+                    } else {
+                        RUNTIME_ERR("undefined variable '%s'", name->chars);
+                    }
                 }
             }
             ZR_DISPATCH();
@@ -3114,7 +3173,12 @@ next_iter:;
             }
             int32_t eidx = pb_map_find_entry_idx(gmap, name->chars, name->len, name->hash);
             if (eidx < 0) {
-                RUNTIME_ERR("undefined variable '%s'", name->chars);
+                const char *hint = zr_find_closest_ident(vm, gmap, name->chars, name->len);
+                if (hint) {
+                    RUNTIME_ERR("undefined variable '%s' (did you mean '%s'?)", name->chars, hint);
+                } else {
+                    RUNTIME_ERR("undefined variable '%s'", name->chars);
+                }
             }
             gmap->entries[eidx].val = val;
             vm_write_barrier(vm, (PbObj *)gmap, val);

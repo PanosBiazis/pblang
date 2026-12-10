@@ -1102,6 +1102,202 @@ static void zr_collect_hw_info(int *out_cores, uint64_t *out_total_mb, uint64_t 
 #endif
 }
 
+static int64_t zr_get_pid(void) {
+#if defined(_WIN32)
+    return (int64_t)_getpid();
+#elif defined(__wasi__)
+    return 1;
+#else
+    return (int64_t)getpid();
+#endif
+}
+
+static void zr_get_temp_dir(char out[1024]) {
+    out[0] = '\0';
+#if defined(_WIN32)
+    DWORD n = GetTempPathA(1020, out);
+    if (n == 0 || n >= 1020) {
+        const char *e = getenv("TEMP");
+        if (!e || !e[0]) e = getenv("TMP");
+        if (!e || !e[0]) e = "C:\\Temp";
+        snprintf(out, 1024, "%s", e);
+    }
+    size_t l = strlen(out);
+    while (l > 1 && (out[l - 1] == '\\' || out[l - 1] == '/')) {
+        if (l == 3 && out[1] == ':') break;
+        out[--l] = '\0';
+    }
+#else
+    const char *e = getenv("TMPDIR");
+    if (!e || !e[0]) e = getenv("TEMP");
+    if (!e || !e[0]) e = getenv("TMP");
+    if (!e || !e[0]) e = "/tmp";
+    snprintf(out, 1024, "%s", e);
+    size_t l = strlen(out);
+    while (l > 1 && (out[l - 1] == '/' || out[l - 1] == '\\')) out[--l] = '\0';
+#endif
+}
+
+static uint64_t zr_get_page_size(void) {
+#if defined(_WIN32)
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return si.dwPageSize > 0 ? (uint64_t)si.dwPageSize : 4096ULL;
+#elif defined(__wasi__)
+    return 65536ULL;
+#elif defined(_SC_PAGESIZE)
+    long ps = sysconf(_SC_PAGESIZE);
+    return ps > 0 ? (uint64_t)ps : 4096ULL;
+#else
+    return 4096ULL;
+#endif
+}
+
+static bool zr_stdout_is_tty(void) {
+#if defined(__wasi__)
+    return false;
+#elif defined(_WIN32)
+    return _isatty(_fileno(stdout)) != 0;
+#else
+    return isatty(STDOUT_FILENO) != 0;
+#endif
+}
+
+static const char *zr_detect_simd_isa(void) {
+#if defined(__AVX2__)
+    return "avx2";
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+    __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0), "c"(0));
+    if (eax >= 7u) {
+        uint32_t a1 = 0, b1 = 0, c1 = 0, d1 = 0;
+        __asm__ __volatile__("cpuid" : "=a"(a1), "=b"(b1), "=c"(c1), "=d"(d1) : "a"(1), "c"(0));
+        bool has_osxsave = (c1 & (1u << 27)) != 0u;
+        bool has_avx = (c1 & (1u << 28)) != 0u;
+        if (has_osxsave && has_avx) {
+            uint32_t xcr0_lo = 0, xcr0_hi = 0;
+            __asm__ __volatile__("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+            if ((xcr0_lo & 0x6u) == 0x6u) {
+                uint32_t a7 = 0, b7 = 0, c7 = 0, d7 = 0;
+                __asm__ __volatile__("cpuid" : "=a"(a7), "=b"(b7), "=c"(c7), "=d"(d7) : "a"(7), "c"(0));
+                if ((b7 & (1u << 5)) != 0u) return "avx2";
+            }
+        }
+    }
+    return "sse2";
+#elif defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+    return "sse2";
+#elif defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(__aarch64__) || defined(_M_ARM64)
+    return "neon";
+#elif defined(__riscv_vector) || defined(__riscv_v)
+    return "rvv";
+#elif defined(__wasm_simd128__)
+    return "wasm_simd";
+#else
+    return "scalar";
+#endif
+}
+
+static bool bi_fs_stat(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (!vm_check_cap(vm, vm_effective_cap(vm, CAP_FS), "fs_stat", "fs")) return false;
+    if (argc != 1 || !val_is_obj(argv[0], OBJ_STR)) { vm_raise(vm, "fs_stat() expects 1 path string"); return false; }
+    const char *path = ((PbStr *)val_as_obj(argv[0]))->chars;
+    bool exists = false, is_file = false, is_dir = false;
+    double size_val = 0.0, mtime_ms = 0.0;
+#if defined(_WIN32)
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (GetFileAttributesExA(path, GetFileExInfoStandard, &fad)) {
+        exists = true;
+        is_dir = (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        is_file = !is_dir;
+        uint64_t fsz = ((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow;
+        size_val = (double)fsz;
+        uint64_t ft = ((uint64_t)fad.ftLastWriteTime.dwHighDateTime << 32) | (uint64_t)fad.ftLastWriteTime.dwLowDateTime;
+        uint64_t ms1601 = ft / 10000ULL;
+        mtime_ms = (ms1601 > 11644473600000ULL) ? (double)(ms1601 - 11644473600000ULL) : 0.0;
+    }
+#else
+    struct stat st;
+    if (stat(path, &st) == 0) {
+        exists = true;
+        is_file = S_ISREG(st.st_mode);
+        is_dir = S_ISDIR(st.st_mode);
+        size_val = (double)st.st_size;
+#if defined(__APPLE__)
+        mtime_ms = (double)st.st_mtimespec.tv_sec * 1000.0 + (double)(st.st_mtimespec.tv_nsec / 1000000L);
+#elif defined(__linux__) && !defined(__ANDROID__)
+        mtime_ms = (double)st.st_mtim.tv_sec * 1000.0 + (double)(st.st_mtim.tv_nsec / 1000000L);
+#else
+        mtime_ms = (double)st.st_mtime * 1000.0;
+#endif
+    }
+#endif
+    PbMap *m = vm_new_map(vm, 8);
+    vm_temp_push(vm, val_obj(m));
+    map_set(m, vm_const_str(vm, "exists"), val_bool(exists));
+    map_set(m, vm_const_str(vm, "is_file"), val_bool(is_file));
+    map_set(m, vm_const_str(vm, "is_dir"), val_bool(is_dir));
+    map_set(m, vm_const_str(vm, "size"), val_num(size_val));
+    map_set(m, vm_const_str(vm, "mtime_ms"), val_num(mtime_ms));
+    vm_temp_pop(vm, 1);
+    *out = val_obj(m);
+    return true;
+}
+
+static bool bi_fs_is_file(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (!vm_check_cap(vm, vm_effective_cap(vm, CAP_FS), "fs_is_file", "fs")) return false;
+    if (argc != 1 || !val_is_obj(argv[0], OBJ_STR)) { vm_raise(vm, "fs_is_file() expects 1 path string"); return false; }
+    *out = val_bool(zr_file_exists_reg(((PbStr *)val_as_obj(argv[0]))->chars));
+    return true;
+}
+
+static bool bi_fs_is_dir(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (!vm_check_cap(vm, vm_effective_cap(vm, CAP_FS), "fs_is_dir", "fs")) return false;
+    if (argc != 1 || !val_is_obj(argv[0], OBJ_STR)) { vm_raise(vm, "fs_is_dir() expects 1 path string"); return false; }
+    *out = val_bool(zr_dir_exists(((PbStr *)val_as_obj(argv[0]))->chars));
+    return true;
+}
+
+static bool bi_fs_size(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (!vm_check_cap(vm, vm_effective_cap(vm, CAP_FS), "fs_size", "fs")) return false;
+    if (argc != 1 || !val_is_obj(argv[0], OBJ_STR)) { vm_raise(vm, "fs_size() expects 1 path string"); return false; }
+    const char *path = ((PbStr *)val_as_obj(argv[0]))->chars;
+#if defined(_WIN32)
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fad) ||
+        (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        *out = val_num(-1.0);
+        return true;
+    }
+    uint64_t fsz = ((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow;
+    *out = val_num((double)fsz);
+#else
+    struct stat st;
+    if (stat(path, &st) != 0 || S_ISDIR(st.st_mode)) {
+        *out = val_num(-1.0);
+        return true;
+    }
+    *out = val_num((double)st.st_size);
+#endif
+    return true;
+}
+
+static bool bi_fs_temp_dir(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    (void)argv;
+    if (argc != 0) { vm_raise(vm, "fs_temp_dir() takes no arguments"); return false; }
+    char tdir[1024];
+    zr_get_temp_dir(tdir);
+    *out = val_obj(vm_new_cstr(vm, tdir));
+    return true;
+}
+
+static bool bi_os_pid(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    (void)argv;
+    if (argc != 0) { vm_raise(vm, "os_pid() takes no arguments"); return false; }
+    *out = val_num((double)zr_get_pid());
+    return true;
+}
+
 static bool bi_hardware_probe(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     (void)argv;
     if (argc != 0) { vm_raise(vm, "hardware_probe() takes no arguments"); return false; }
@@ -1113,11 +1309,28 @@ static bool bi_hardware_probe(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     int word_bits = (int)(sizeof(void *) * 8u);
 
     const char *tier = (word_bits <= 32) ? "legacy_32bit" : "minimal";
-    if (cores >= 8 && total_mb >= 16384) tier = "workstation";
-    else if (cores >= 4 && total_mb >= 4096) tier = "standard";
-    else if (cores >= 2 && total_mb >= 1024) tier = "compact";
+    const char *device_class = (word_bits <= 32) ? "LEGACY_32BIT" : "NANO_SBC";
+    if (word_bits > 32) {
+        if (cores >= 8 && total_mb >= 16384) { tier = "workstation"; device_class = "WORKSTATION_PRO"; }
+        else if (cores >= 4 && total_mb >= 4096) { tier = "standard"; device_class = "DESKTOP_STANDARD"; }
+        else if (cores >= 2 && total_mb >= 1024) { tier = "compact"; device_class = "EDGE_COMPACT"; }
+    } else {
+        if (cores >= 8 && total_mb >= 16384) tier = "workstation";
+        else if (cores >= 4 && total_mb >= 4096) tier = "standard";
+        else if (cores >= 2 && total_mb >= 1024) tier = "compact";
+    }
 
-    PbMap *m = vm_new_map(vm, 16);
+    union { uint32_t u; uint8_t b[4]; } end_chk;
+    end_chk.u = 0x01020304u;
+    const char *endianness = (end_chk.b[0] == 4u) ? "little" : "big";
+    uint64_t page_size = zr_get_page_size();
+    const char *simd_isa = zr_detect_simd_isa();
+    int64_t pid = zr_get_pid();
+    bool is_tty = zr_stdout_is_tty();
+    char temp_dir[1024];
+    zr_get_temp_dir(temp_dir);
+
+    PbMap *m = vm_new_map(vm, 24);
     vm_temp_push(vm, val_obj(m));
     PbValue plat_v, arch_v;
     bi_platform(vm, 0, NULL, &plat_v);
@@ -1132,7 +1345,14 @@ static bool bi_hardware_probe(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     map_set(m, vm_const_str(vm, "display_server"), val_obj(vm_new_cstr(vm, disp)));
     map_set(m, vm_const_str(vm, "has_gpu"), val_bool(has_gpu));
     map_set(m, vm_const_str(vm, "tier"), val_obj(vm_new_cstr(vm, tier)));
-    map_set(m, vm_const_str(vm, "runtime"), val_obj(vm_const_str(vm, "zero-rust-c99-v2.1")));
+    map_set(m, vm_const_str(vm, "device_class"), val_obj(vm_new_cstr(vm, device_class)));
+    map_set(m, vm_const_str(vm, "endianness"), val_obj(vm_const_str(vm, endianness)));
+    map_set(m, vm_const_str(vm, "page_size"), val_num((double)page_size));
+    map_set(m, vm_const_str(vm, "simd_isa"), val_obj(vm_const_str(vm, simd_isa)));
+    map_set(m, vm_const_str(vm, "pid"), val_num((double)pid));
+    map_set(m, vm_const_str(vm, "is_tty"), val_bool(is_tty));
+    map_set(m, vm_const_str(vm, "temp_dir"), val_obj(vm_new_cstr(vm, temp_dir)));
+    map_set(m, vm_const_str(vm, "runtime"), val_obj(vm_const_str(vm, "zero-rust-c99-v5.8.0")));
     vm_temp_pop(vm, 1);
     *out = val_obj(m);
     return true;

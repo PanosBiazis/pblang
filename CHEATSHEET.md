@@ -1,6 +1,6 @@
 # PBLang Cheat Sheet (for Humans & LLMs)
 
-> **Version:** `PBLang 5.7.0` · **File extension:** `.sapp` · **Zero external runtime dependencies**  
+> **Version:** `PBLang 5.8.0` · **File extension:** `.sapp` · **Zero external runtime dependencies**  
 > Designed as a single-page, high-signal reference so both **human developers** and **LLMs / AI coding agents** can write idiomatic, compile-clean `.sapp` code on the first try.
 
 ---
@@ -13,12 +13,13 @@ pblang run app.sapp --sandbox            # Execute in capability sandbox (stdlib
 pblang -e 'println(6 * 7);'              # Evaluate inline PBLang code
 pblang repl                              # Launch interactive REPL
 pblang check app.sapp                    # Static type, safety & @nogc check (0 errors = ready)
+pblang lint app.sapp                     # Strict static lint (alias for check --strict)
 pblang test tests/                       # Run test suite (--coverage for HTML/JSON coverage)
 pblang fmt --write app.sapp              # Format .sapp source files
 pblang build app.sapp -o app --aot-native # Build standalone native executable
 pblang build app.sapp --target wasm      # Cross-compile (x64, pe64, arm64, wasm, android-apk, rv32, ...)
 pblang lsp                               # Start JSON-RPC 2.0 Language Server
-pblang doctor                            # Inspect runtime, JIT, stdlib & hardware capabilities
+pblang doctor --json                     # Inspect runtime, SIMD, stdlib & hardware capabilities (JSON)
 ```
 
 ---
@@ -44,6 +45,7 @@ let cfg = map{                           // IMPORTANT: Maps ALWAYS use map{ ... 
 };
 cfg["port"] = 8443;                      // Index read/write
 let has_tls = map_has(cfg, "tls");       // Key membership check
+let port = map_get(cfg, "port", 443);    // Safe default lookup (never throws!)
 let ks = map_keys(cfg);                  // Array of keys
 ```
 
@@ -110,6 +112,7 @@ export VERSION, square;
 ```pblang
 // main.sapp
 let MU = import("math_utils.sapp");           // Relative or workspace path
+let Pre = import("stdlib:prelude.sapp");      // Unified ergonomic prelude
 let M  = import("stdlib:math.sapp");          // Standard library import
 println(MU.square(7));                        // 49
 ```
@@ -121,21 +124,21 @@ println(MU.square(7));                        // 49
 | Category | Built-ins |
 | :--- | :--- |
 | **I/O & Debug** | `println(v)`, `print v;`, `assert(cond, msg)` |
-| **Types & Strings** | `str(v)`, `len(v)`, `is_map(v)`, `is_array(v)`, `str_trim(s)`, `str_lower(s)`, `str_upper(s)`, `str_split(s, sep)`, `str_slice(s, start, end)`, `str_contains(s, sub)`, `str_starts_with(s, pre)`, `str_ends_with(s, suf)`, `str_index_of(s, sub)` |
-| **Bytes & UTF-8** | `str_to_bytes(s)`, `bytes_to_str(arr)` |
-| **Arrays & Maps** | `push(arr, v)`, `pop(arr)`, `map_has(m, k)`, `map_keys(m)` |
-| **Math & Time** | `num_floor(x)`, `num_ceil(x)`, `num_abs(x)`, `num_sqrt(x)`, `sin(x)`, `cos(x)`, `time_ms()` |
-| **JSON & Crypto** | `json_parse(s)`, `json_stringify(v)`, `sha256(v)`, `sha512(v)` |
-| **Filesystem** | `fs_exists(p)`, `fs_read(p)`, `fs_write(p, s)`, `fs_read_bytes(p)`, `fs_write_bytes(p, arr)`, `fs_remove(p)`, `fs_list(dir)` |
+| **Types & Strings** | `str(v)`, `to_int(v)`, `to_float(v)`, `len(v)`, `is_map(v)`, `is_array(v)`, `is_string(v)`, `str_trim(s)`, `str_trim_start(s)`, `str_trim_end(s)`, `str_lower(s)`, `str_upper(s)`, `str_split(s, sep)`, `str_lines(s)`, `str_slice(s, start, end)`, `str_replace(s, old, new)`, `str_contains(s, sub)`, `str_starts_with(s, pre)`, `str_ends_with(s, suf)`, `str_index_of(s, sub)`, `str_last_index_of(s, sub)`, `str_count(s, sub)`, `str_reverse(s)`, `chr(cp)`, `ord(s)` |
+| **Bytes & UTF-8** | `str_to_bytes(s)`, `bytes_to_str(arr)`, `bytes_new(n)`, `bytes_concat(a, b)`, `bytes_xor(a, b)`, `bytes_fill(n, b)`, `bytes_index_of(hay, nd)`, `bytes_to_array(b)` |
+| **Arrays & Maps** | `push(arr, v)`, `pop(arr)`, `array_contains(a, v)`, `array_index_of(a, v)`, `array_reverse(a)`, `array_slice(a, s, e)`, `array_concat(a, b)`, `array_fill(n, v)`, `array_clone(a)`, `map_has(m, k)`, `map_get(m, k, def)`, `map_keys(m)`, `map_values(m)`, `map_entries(m)`, `map_merge(a, b)`, `map_clone(m)` |
+| **Math, Vector & BitNet** | `num_floor`, `num_ceil`, `num_abs`, `num_sqrt`, `num_clamp`, `num_lerp`, `num_round_dec`, `num_sign`, `num_isfinite`, `num_isnan`, `num_hypot`, `sin`, `cos`, `time_ms()`, `f64buf_from_array/to_array/add/sub/mul/scale/axpy/norm/cosine/softmax/rms_norm/argmax/matvec`, `bitnet_pack_ternary`, `bitnet_matvec` (`mul=0`) |
+| **JSON & Crypto** | `json_parse(s)`, `json_stringify(v)`, `sha256(v)`, `sha512(v)`, `hmac_sha256(k, m)`, `csprng_hex(n)` |
+| **Filesystem & OS** | `fs_exists(p)`, `fs_stat(p)`, `fs_is_file(p)`, `fs_is_dir(p)`, `fs_size(p)`, `fs_read(p)`, `fs_write(p, s)`, `fs_read_bytes(p)`, `fs_write_bytes(p, arr)`, `fs_remove(p)`, `fs_listdir(dir)` (alias `fs_list`), `fs_temp_dir()`, `os_pid()`, `hardware_probe()` |
 | **Process & Env** | `env_get(k)`, `proc_spawn_wait(bin, argv)`, `os_exit(code)` |
-| **Native FFI** | `ffi_open(lib)`, `ffi_call_typed(handle, sym, sig, args)` |
+| **Native FFI** | `ffi_load(lib)`, `ffi_call_typed(handle, sym, sig, args)` |
 
 ---
 
 ## 4. Native FFI & `@nogc` Systems Programming
 
 ```pblang
-let libc = ffi_open("libc.so.6");
+let libc = ffi_load("libc.so.6");
 let pid = ffi_call_typed(libc, "getpid", "()->i32", []);
 println("PID: " + str(pid));
 ```
@@ -159,8 +162,9 @@ fn fast_dot(a, b, n) {
 
 | Domain | Import Path |
 | :--- | :--- |
+| **Unified Prelude & Universal Cross-OS Adapter** | `stdlib:prelude.sapp` · `stdlib:os/universal_device_adapter.sapp` |
 | **Math & Symbolic CAS (`MSC2020`)** | `stdlib:mathematics.sapp` · `stdlib:math.sapp` |
-| **AI Perception, Weights & Labeling** | `stdlib:ai/multimodal_perception_nd.sapp` · `stdlib:ai/weights_programming_and_labeling.sapp` |
+| **AI Perception, Weights, Quantum & SynthData** | `stdlib:ai/multimodal_perception_nd.sapp` · `stdlib:ai/weights_programming_and_labeling.sapp` · `stdlib:ai/quantum_heterogeneous_perception.sapp` · `stdlib:ai/sovereign_synthetic_data_generator.sapp` |
 | **Quantum Computing & Q-MORPH** | `stdlib:quantum_computing.sapp` · `stdlib:quantum/reversible_qmorph_compiler.sapp` |
 | **Cryptography & PQC (`ML-KEM-768`)** | `stdlib:pqc_mlkem768.sapp` · `stdlib:crypto/physics_bound_3family_its.sapp` |
 | **Networking (`TLS 1.3`, `HTTP/2/3`, `QUIC`)** | `stdlib:tls.sapp` · `stdlib:net/http2_http3_adaptive.sapp` |
@@ -177,8 +181,8 @@ fn fast_dot(a, b, n) {
 | `{ a: 1, b: 2 }` | `map{ a: 1, b: 2 }` | `{ ... }` is a code block; maps **always** require `map{ ... }`. |
 | `&&`, `\|\|`, `!` | `and`, `or`, `not` | Boolean logic uses readable word operators. |
 | `let pub = ...;` | `let is_pub = ...;` | `pub` is a reserved keyword; do not use it as an identifier. |
-| `str_replace(s, a, b)` | Build with `str_split` / `str_slice` | `str_slice(s, start, end)` is the built-in substring primitive. |
-| `chr(65)` | `bytes_to_str([65])` | Use `bytes_to_str([...])` / `str_to_bytes(s)` for byte conversions. |
+| `ffi_open("libc.so.6")` | `ffi_load("libc.so.6")` | Native FFI library loader builtin is `ffi_load`. |
+| `is_str(v)` | `is_string(v)` | String type predicate builtin is `is_string(v)`. |
 | `try { ... } catch { ... }` | `try { ... } catch e { ... }` or `try expr catch nil` | Block `catch` binds an error variable `e`; expression `try` takes a fallback value. |
 | Calling `pblang` without checking | Run `pblang check file.sapp` first | Verifies syntax, contracts, and `@nogc` cleanly (`0 error(s), 0 warning(s)`). |
 

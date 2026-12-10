@@ -1,0 +1,756 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/os/universal_device_adapter.sapp — PBLang v5.8.0 Universal Cross-OS & Cross-Device Adapter
+//
+// Adapts any PBLang app, AAP Super-Suite, CLI tool, GUI app, or OS daemon across:
+//   - ALL 7 OS Families:    linux, entelechon, windows, macos, android, ios, wasi
+//   - ALL 7 Device Classes: MCU_8BIT_16BIT, NANO_SBC, EDGE_COMPACT, MOBILE_ARM,
+//                           DESKTOP_STANDARD, WORKSTATION_PRO, GPU_TPU_CLUSTER
+//
+// Zero external `stdlib:` imports. 100% pure PBLang (.sapp). Fail-closed path safety & Zero-OOM guarantees.
+
+let UDA_VERSION = "5.8.0";
+
+let UDA_OS_FAMILIES = [
+    "linux",
+    "entelechon",
+    "windows",
+    "macos",
+    "android",
+    "ios",
+    "wasi"
+];
+
+let UDA_DEVICE_CLASSES = [
+    "MCU_8BIT_16BIT",
+    "NANO_SBC",
+    "EDGE_COMPACT",
+    "MOBILE_ARM",
+    "DESKTOP_STANDARD",
+    "WORKSTATION_PRO",
+    "GPU_TPU_CLUSTER"
+];
+
+// ============================================================================
+// Internal Zero-Dependency Helpers
+// ============================================================================
+
+fn _uda_mget(m, key, fallback) {
+    if is_map(m) and map_has(m, key) {
+        let val = m[key];
+        if val != nil {
+            return val;
+        }
+    }
+    return fallback;
+}
+
+fn _uda_str(m, key, fallback) {
+    let val = _uda_mget(m, key, fallback);
+    if is_string(val) {
+        return val;
+    }
+    return fallback;
+}
+
+fn _uda_num(m, key, fallback) {
+    let val = _uda_mget(m, key, fallback);
+    if is_number(val) {
+        return val;
+    }
+    return fallback;
+}
+
+fn _uda_bool(m, key, fallback) {
+    let val = _uda_mget(m, key, fallback);
+    if is_bool(val) {
+        return val;
+    }
+    return fallback;
+}
+
+fn _uda_clamp(x, lo, hi) {
+    if x < lo { return lo; }
+    if x > hi { return hi; }
+    return x;
+}
+
+fn _uda_has_nul(s) {
+    let bs = str_to_bytes(str(s));
+    let i = 0;
+    while i < len(bs) {
+        if bs[i] == 0 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn _uda_has_ctrl_or_bad_app_char(s) {
+    let bs = str_to_bytes(str(s));
+    let i = 0;
+    while i < len(bs) {
+        let b = bs[i];
+        // Reject NUL, control chars (<32), '/', '\', ':', '~', '*', '?', '"', '<', '>', '|'
+        if b < 32 or b == 47 or b == 92 or b == 58 or b == 126 or b == 42 or b == 63 or b == 34 or b == 60 or b == 62 or b == 124 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn _uda_strip_trailing_sep(path_s, sep) {
+    let out = str(path_s);
+    while len(out) > 1 and str_slice(out, len(out) - 1, len(out)) == sep {
+        out = str_slice(out, 0, len(out) - 1);
+    }
+    return out;
+}
+
+fn _uda_normalize_os(raw_os) {
+    let norm = str_lower(str_trim(str(raw_os)));
+    if norm == "entelechon" or norm == "entelechon-os" or norm == "entelechon_os" {
+        return "entelechon";
+    }
+    if norm == "windows" or norm == "win" or norm == "win32" or norm == "win64" or norm == "mingw" or norm == "msvc" {
+        return "windows";
+    }
+    if norm == "macos" or norm == "darwin" or norm == "osx" or norm == "mac" {
+        return "macos";
+    }
+    if norm == "android" {
+        return "android";
+    }
+    if norm == "ios" or norm == "iphoneos" or norm == "ipados" {
+        return "ios";
+    }
+    if norm == "wasi" or norm == "wasm" or norm == "wasm32" or norm == "wasm32-wasi" {
+        return "wasi";
+    }
+    return "linux";
+}
+
+fn _uda_detect_live_os_family() {
+    let has_ent_file = try fs_exists("/etc/entelechon-release") catch false;
+    if has_ent_file == true {
+        return "entelechon";
+    }
+    let ent_env = try env_get("ENTELECHON_OS") catch nil;
+    if is_string(ent_env) and len(str_trim(ent_env)) > 0 {
+        return "entelechon";
+    }
+    let raw_plat = try platform() catch "linux";
+    let fam = _uda_normalize_os(raw_plat);
+    if fam == "linux" {
+        let droid_env = try env_get("ANDROID_ROOT") catch nil;
+        if is_string(droid_env) and len(str_trim(droid_env)) > 0 {
+            return "android";
+        }
+    }
+    return fam;
+}
+
+// ============================================================================
+// 1. Cross-OS Detection (`uda_detect_os`)
+// ============================================================================
+
+fn uda_detect_os(override_os = nil) {
+    let os_family = "";
+    let is_override = false;
+    if is_string(override_os) and len(str_trim(override_os)) > 0 {
+        os_family = _uda_normalize_os(override_os);
+        is_override = true;
+    } else {
+        os_family = _uda_detect_live_os_family();
+    }
+
+    let path_sep = "/";
+    let exe_ext = "";
+    let line_ending = "\n";
+    let is_posix = true;
+    let is_sandboxed = false;
+    let is_sovereign_os = false;
+    let case_sensitive_fs = true;
+
+    if os_family == "windows" {
+        path_sep = "\\";
+        exe_ext = ".exe";
+        line_ending = "\r\n";
+        is_posix = false;
+        case_sensitive_fs = false;
+    } else if os_family == "wasi" {
+        path_sep = "/";
+        exe_ext = ".wasm";
+        line_ending = "\n";
+        is_posix = false;
+        is_sandboxed = true;
+        case_sensitive_fs = true;
+    } else if os_family == "macos" {
+        case_sensitive_fs = false;
+    } else if os_family == "android" {
+        is_sandboxed = true;
+    } else if os_family == "ios" {
+        is_sandboxed = true;
+        case_sensitive_fs = false;
+    } else if os_family == "entelechon" {
+        is_sovereign_os = true;
+    }
+
+    return map{
+        ok: true,
+        version: UDA_VERSION,
+        os_family: os_family,
+        path_sep: path_sep,
+        exe_ext: exe_ext,
+        line_ending: line_ending,
+        is_posix: is_posix,
+        is_sandboxed: is_sandboxed,
+        is_sovereign_os: is_sovereign_os,
+        case_sensitive_fs: case_sensitive_fs,
+        overridden: is_override
+    };
+}
+
+// ============================================================================
+// 2. Authentic OS-Native Standard Directories (`uda_standard_dirs`)
+// ============================================================================
+
+fn _uda_env_lookup(env_override, key_name, allow_live_env) {
+    if is_map(env_override) and map_has(env_override, key_name) {
+        let v = env_override[key_name];
+        if is_string(v) and len(str_trim(v)) > 0 {
+            return str_trim(v);
+        }
+    }
+    if allow_live_env {
+        let live_v = try env_get(key_name) catch nil;
+        if is_string(live_v) and len(str_trim(live_v)) > 0 {
+            return str_trim(live_v);
+        }
+    }
+    return "";
+}
+
+fn _uda_validate_base_path(p) {
+    if len(p) == 0 { return true; }
+    if _uda_has_nul(p) { return false; }
+    if str_contains(p, "..") { return false; }
+    return true;
+}
+
+fn uda_standard_dirs(app_name, opts = nil) {
+    // Fail-Closed validation against empty, NUL, path traversal, and invalid characters
+    if not is_string(app_name) {
+        return map{ ok: false, error: "app_name must be a non-empty string", code: "E_INVALID_APP_NAME" };
+    }
+    if _uda_has_nul(app_name) {
+        return map{ ok: false, error: "NUL byte rejected in app_name", code: "E_NUL_BYTE" };
+    }
+    let clean_app = str_trim(app_name);
+    if len(clean_app) == 0 {
+        return map{ ok: false, error: "empty app_name rejected", code: "E_EMPTY_APP_NAME" };
+    }
+    if clean_app == "." or clean_app == ".." or str_contains(clean_app, "..") {
+        return map{ ok: false, error: "path traversal rejected in app_name", code: "E_PATH_TRAVERSAL" };
+    }
+    if _uda_has_ctrl_or_bad_app_char(clean_app) {
+        return map{ ok: false, error: "invalid path character rejected in app_name", code: "E_INVALID_APP_NAME" };
+    }
+
+    let opt_map = if is_map(opts) { opts } else { map{} };
+    let req_os = _uda_mget(opt_map, "os_family", _uda_mget(opt_map, "override_os", nil));
+    let os_info = uda_detect_os(req_os);
+    let fam = os_info["os_family"];
+    let sep = os_info["path_sep"];
+
+    let live_fam = _uda_detect_live_os_family();
+    let env_override = _uda_mget(opt_map, "env", nil);
+    // Only read host process environment when targeting the live host OS and no explicit env map overrides it
+    let allow_live_env = (not os_info["overridden"]) or (fam == live_fam and not is_map(env_override));
+
+    let config_dir = "";
+    let data_dir = "";
+    let cache_dir = "";
+    let temp_dir = "";
+
+    if fam == "entelechon" {
+        let app_root = "/mnt/entelechon_esp/EFI/ENTELECHON/apps/" + clean_app;
+        config_dir = app_root + "/config";
+        data_dir = app_root + "/data";
+        cache_dir = app_root + "/cache";
+        let tmp_base = _uda_env_lookup(env_override, "TMPDIR", allow_live_env);
+        if len(tmp_base) == 0 { tmp_base = "/tmp"; }
+        if not _uda_validate_base_path(tmp_base) {
+            return map{ ok: false, error: "unsafe TMPDIR path rejected", code: "E_PATH_TRAVERSAL" };
+        }
+        temp_dir = _uda_strip_trailing_sep(tmp_base, "/") + "/" + clean_app;
+    } else if fam == "linux" {
+        let base_home = _uda_env_lookup(env_override, "HOME", allow_live_env);
+        if len(base_home) == 0 { base_home = "/var/lib"; }
+        let xdg_cfg = _uda_env_lookup(env_override, "XDG_CONFIG_HOME", allow_live_env);
+        let xdg_dat = _uda_env_lookup(env_override, "XDG_DATA_HOME", allow_live_env);
+        let xdg_cac = _uda_env_lookup(env_override, "XDG_CACHE_HOME", allow_live_env);
+        let tmp_base = _uda_env_lookup(env_override, "TMPDIR", allow_live_env);
+        if len(xdg_cfg) == 0 { xdg_cfg = _uda_strip_trailing_sep(base_home, "/") + "/.config"; }
+        if len(xdg_dat) == 0 { xdg_dat = _uda_strip_trailing_sep(base_home, "/") + "/.local/share"; }
+        if len(xdg_cac) == 0 { xdg_cac = _uda_strip_trailing_sep(base_home, "/") + "/.cache"; }
+        if len(tmp_base) == 0 { tmp_base = "/tmp"; }
+        if not (_uda_validate_base_path(xdg_cfg) and _uda_validate_base_path(xdg_dat) and _uda_validate_base_path(xdg_cac) and _uda_validate_base_path(tmp_base)) {
+            return map{ ok: false, error: "unsafe XDG base directory rejected", code: "E_PATH_TRAVERSAL" };
+        }
+        config_dir = _uda_strip_trailing_sep(xdg_cfg, "/") + "/" + clean_app;
+        data_dir = _uda_strip_trailing_sep(xdg_dat, "/") + "/" + clean_app;
+        cache_dir = _uda_strip_trailing_sep(xdg_cac, "/") + "/" + clean_app;
+        temp_dir = _uda_strip_trailing_sep(tmp_base, "/") + "/" + clean_app;
+    } else if fam == "windows" {
+        let appdata = _uda_env_lookup(env_override, "APPDATA", allow_live_env);
+        let localappdata = _uda_env_lookup(env_override, "LOCALAPPDATA", allow_live_env);
+        let win_temp = _uda_env_lookup(env_override, "TEMP", allow_live_env);
+        if len(appdata) == 0 { appdata = "C:\\Users\\Default\\AppData\\Roaming"; }
+        if len(localappdata) == 0 { localappdata = "C:\\Users\\Default\\AppData\\Local"; }
+        if len(win_temp) == 0 { win_temp = "C:\\Windows\\Temp"; }
+        if not (_uda_validate_base_path(appdata) and _uda_validate_base_path(localappdata) and _uda_validate_base_path(win_temp)) {
+            return map{ ok: false, error: "unsafe Windows base directory rejected", code: "E_PATH_TRAVERSAL" };
+        }
+        config_dir = _uda_strip_trailing_sep(appdata, "\\") + "\\" + clean_app;
+        data_dir = _uda_strip_trailing_sep(localappdata, "\\") + "\\" + clean_app + "\\Data";
+        cache_dir = _uda_strip_trailing_sep(localappdata, "\\") + "\\" + clean_app + "\\Cache";
+        temp_dir = _uda_strip_trailing_sep(win_temp, "\\") + "\\" + clean_app;
+    } else if fam == "macos" {
+        let base_home = _uda_env_lookup(env_override, "HOME", allow_live_env);
+        if len(base_home) == 0 { base_home = "/Users/Shared"; }
+        let tmp_base = _uda_env_lookup(env_override, "TMPDIR", allow_live_env);
+        if len(tmp_base) == 0 { tmp_base = "/tmp"; }
+        if not (_uda_validate_base_path(base_home) and _uda_validate_base_path(tmp_base)) {
+            return map{ ok: false, error: "unsafe macOS base directory rejected", code: "E_PATH_TRAVERSAL" };
+        }
+        let h = _uda_strip_trailing_sep(base_home, "/");
+        config_dir = h + "/Library/Application Support/" + clean_app + "/Config";
+        data_dir = h + "/Library/Application Support/" + clean_app;
+        cache_dir = h + "/Library/Caches/" + clean_app;
+        temp_dir = _uda_strip_trailing_sep(tmp_base, "/") + "/" + clean_app;
+    } else if fam == "android" {
+        let pkg_root = "/data/user/0/org.pblang." + str_lower(clean_app);
+        config_dir = pkg_root + "/files/config";
+        data_dir = pkg_root + "/files";
+        cache_dir = pkg_root + "/cache";
+        temp_dir = pkg_root + "/cache/tmp";
+    } else if fam == "ios" {
+        let box_root = "/var/mobile/Containers/Data/Application/" + clean_app;
+        config_dir = box_root + "/Library/Application Support/Config";
+        data_dir = box_root + "/Documents";
+        cache_dir = box_root + "/Library/Caches";
+        temp_dir = box_root + "/tmp";
+    } else {
+        // wasi sandboxed virtual FS
+        config_dir = "/sandbox/" + clean_app + "/config";
+        data_dir = "/sandbox/" + clean_app + "/data";
+        cache_dir = "/sandbox/" + clean_app + "/cache";
+        temp_dir = "/tmp/" + clean_app;
+    }
+
+    return map{
+        ok: true,
+        version: UDA_VERSION,
+        os_family: fam,
+        app_name: clean_app,
+        path_sep: sep,
+        config_dir: config_dir,
+        data_dir: data_dir,
+        cache_dir: cache_dir,
+        temp_dir: temp_dir
+    };
+}
+
+// ============================================================================
+// 3. Universal Execution Profile (`uda_probe_profile`)
+// ============================================================================
+
+fn _uda_device_defaults(dev_class) {
+    if dev_class == "MCU_8BIT_16BIT" {
+        return map{ arch: "avr8", word_bits: 8, cpu_cores: 1, ram_total_mb: 0.25, ram_available_mb: 0.125, has_gpu: false, has_tpu: false, has_display: false };
+    }
+    if dev_class == "NANO_SBC" {
+        return map{ arch: "armv7", word_bits: 32, cpu_cores: 1, ram_total_mb: 512, ram_available_mb: 256, has_gpu: false, has_tpu: false, has_display: false };
+    }
+    if dev_class == "EDGE_COMPACT" {
+        return map{ arch: "aarch64", word_bits: 64, cpu_cores: 4, ram_total_mb: 4096, ram_available_mb: 2048, has_gpu: false, has_tpu: false, has_display: true };
+    }
+    if dev_class == "MOBILE_ARM" {
+        return map{ arch: "aarch64", word_bits: 64, cpu_cores: 8, ram_total_mb: 8192, ram_available_mb: 4096, has_gpu: true, has_tpu: false, has_display: true };
+    }
+    if dev_class == "DESKTOP_STANDARD" {
+        return map{ arch: "x86_64", word_bits: 64, cpu_cores: 8, ram_total_mb: 16384, ram_available_mb: 8192, has_gpu: true, has_tpu: false, has_display: true };
+    }
+    if dev_class == "WORKSTATION_PRO" {
+        return map{ arch: "x86_64", word_bits: 64, cpu_cores: 16, ram_total_mb: 65536, ram_available_mb: 49152, has_gpu: true, has_tpu: false, has_display: true };
+    }
+    if dev_class == "GPU_TPU_CLUSTER" {
+        return map{ arch: "x86_64", word_bits: 64, cpu_cores: 32, ram_total_mb: 262144, ram_available_mb: 196608, has_gpu: true, has_tpu: true, has_display: false };
+    }
+    return nil;
+}
+
+fn _uda_classify_device(os_family, arch, word_bits, cpu_cores, ram_total_mb, has_gpu, has_tpu, gpu_vram_gb, is_mobile) {
+    if has_tpu or gpu_vram_gb >= 16 or ram_total_mb >= 131072 {
+        return "GPU_TPU_CLUSTER";
+    }
+    if word_bits <= 16 or ram_total_mb <= 1 {
+        return "MCU_8BIT_16BIT";
+    }
+    if ram_total_mb <= 1024 and cpu_cores <= 2 {
+        return "NANO_SBC";
+    }
+    if is_mobile or os_family == "android" or os_family == "ios" {
+        return "MOBILE_ARM";
+    }
+    if ram_total_mb <= 4096 and cpu_cores <= 4 {
+        return "EDGE_COMPACT";
+    }
+    if ram_total_mb > 24576 or cpu_cores > 12 {
+        return "WORKSTATION_PRO";
+    }
+    return "DESKTOP_STANDARD";
+}
+
+fn uda_probe_profile(opts = nil) {
+    let opt_map = if is_map(opts) { opts } else { map{} };
+    let live_hw = try hardware_probe() catch map{
+        os: "linux",
+        arch: "x86_64",
+        word_bits: 64,
+        cpu_cores: 4,
+        ram_total_mb: 8192,
+        ram_available_mb: 4096,
+        has_gpu: false,
+        display_server: ""
+    };
+
+    let req_os = _uda_mget(opt_map, "os_family", _uda_mget(opt_map, "override_os", nil));
+    let os_info = uda_detect_os(req_os);
+    let os_family = os_info["os_family"];
+
+    let explicit_class = _uda_str(opt_map, "device_class", "");
+    let class_defaults = if len(explicit_class) > 0 { _uda_device_defaults(explicit_class) } else { nil };
+    let base_hw = if is_map(class_defaults) { class_defaults } else { live_hw };
+
+    let default_arch = _uda_str(base_hw, "arch", "x86_64");
+    if os_family == "wasi" and not map_has(opt_map, "arch") and not is_map(class_defaults) {
+        default_arch = "wasm32";
+    } else if (os_family == "android" or os_family == "ios") and not map_has(opt_map, "arch") and not is_map(class_defaults) {
+        default_arch = "aarch64";
+    }
+
+    let arch = _uda_str(opt_map, "arch", default_arch);
+    let default_bits = _uda_num(base_hw, "word_bits", if os_family == "wasi" { 32 } else { 64 });
+    let word_bits = num_floor(_uda_num(opt_map, "word_bits", default_bits));
+    if word_bits < 8 { word_bits = 8; }
+
+    let cpu_cores = num_floor(_uda_num(opt_map, "cpu_cores", _uda_num(base_hw, "cpu_cores", 1)));
+    if cpu_cores < 1 { cpu_cores = 1; }
+
+    let ram_total_mb = _uda_num(opt_map, "ram_total_mb", _uda_num(base_hw, "ram_total_mb", 4096));
+    if ram_total_mb < 0.0625 { ram_total_mb = 0.0625; }
+
+    let default_avail = _uda_num(base_hw, "ram_available_mb", ram_total_mb * 0.5);
+    let ram_available_mb = _uda_num(opt_map, "ram_available_mb", default_avail);
+    if ram_available_mb > ram_total_mb { ram_available_mb = ram_total_mb; }
+    if ram_available_mb < 0 { ram_available_mb = 0; }
+
+    let has_gpu = _uda_bool(opt_map, "has_gpu", _uda_bool(base_hw, "has_gpu", false));
+    let has_tpu = _uda_bool(opt_map, "has_tpu", _uda_bool(base_hw, "has_tpu", false));
+    let gpu_vram_gb = _uda_num(opt_map, "gpu_vram_gb", 0);
+    let is_mobile = _uda_bool(opt_map, "is_mobile", os_family == "android" or os_family == "ios");
+
+    let live_disp = _uda_str(live_hw, "display_server", "");
+    let default_disp = if is_map(class_defaults) {
+        _uda_bool(class_defaults, "has_display", false)
+    } else if os_family == "wasi" {
+        false
+    } else if os_family == "android" or os_family == "ios" or os_family == "windows" or os_family == "macos" or os_family == "entelechon" {
+        true
+    } else {
+        len(str_trim(live_disp)) > 0
+    };
+    let has_display = _uda_bool(opt_map, "has_display", default_disp);
+
+    let device_class = if is_map(class_defaults) {
+        explicit_class
+    } else {
+        _uda_classify_device(os_family, arch, word_bits, cpu_cores, ram_total_mb, has_gpu, has_tpu, gpu_vram_gb, is_mobile)
+    };
+
+    // Derive compute tier, thread budget, Zero-OOM cache cap, I/O chunk, UI profile & AI effort
+    let compute_tier = "BALANCED";
+    let worker_threads = 2;
+    let max_cache_mb = 256;
+    let max_io_chunk_bytes = 262144;
+    let ui_profile = "DESKTOP_GLASS";
+    let ai_effort = "MEDIUM";
+    let supports_ffi = true;
+    let supports_threads = true;
+    let supports_gpu_compute = has_gpu;
+    let supports_gui = has_display;
+
+    if device_class == "MCU_8BIT_16BIT" {
+        compute_tier = "NANO";
+        worker_threads = 1;
+        max_cache_mb = 0;
+        max_io_chunk_bytes = 4096;
+        ui_profile = "HEADLESS_CLI";
+        ai_effort = "LOW";
+        supports_ffi = false;
+        supports_threads = false;
+        supports_gpu_compute = false;
+        supports_gui = false;
+    } else if device_class == "NANO_SBC" {
+        compute_tier = "NANO";
+        worker_threads = 1;
+        max_cache_mb = 16;
+        max_io_chunk_bytes = 4096;
+        ui_profile = if has_display { "COMPACT_TOUCH" } else { "HEADLESS_CLI" };
+        ai_effort = "LOW";
+        supports_ffi = true;
+        supports_threads = cpu_cores >= 2;
+        supports_gpu_compute = false;
+        supports_gui = has_display;
+    } else if device_class == "EDGE_COMPACT" {
+        compute_tier = "ECO";
+        worker_threads = if cpu_cores <= 2 { 1 } else { _uda_clamp(cpu_cores, 2, 4) };
+        max_cache_mb = 64;
+        max_io_chunk_bytes = 65536;
+        ui_profile = if has_display { "COMPACT_TOUCH" } else { "HEADLESS_CLI" };
+        ai_effort = "LOW";
+        supports_ffi = true;
+        supports_threads = cpu_cores >= 2;
+        supports_gpu_compute = has_gpu;
+        supports_gui = has_display;
+    } else if device_class == "MOBILE_ARM" {
+        compute_tier = if ram_total_mb >= 8192 and cpu_cores >= 6 { "BALANCED" } else { "ECO" };
+        worker_threads = if cpu_cores <= 2 { 1 } else { _uda_clamp(num_floor(cpu_cores / 2), 2, 4) };
+        max_cache_mb = 128;
+        max_io_chunk_bytes = 65536;
+        ui_profile = "COMPACT_TOUCH";
+        ai_effort = "MEDIUM";
+        supports_ffi = true;
+        supports_threads = true;
+        supports_gpu_compute = has_gpu;
+        supports_gui = true;
+    } else if device_class == "DESKTOP_STANDARD" {
+        compute_tier = "BALANCED";
+        worker_threads = if cpu_cores <= 2 { 1 } else { _uda_clamp(num_floor(cpu_cores / 2), 2, 4) };
+        max_cache_mb = 256;
+        max_io_chunk_bytes = 262144;
+        ui_profile = if has_display { "DESKTOP_GLASS" } else { "HEADLESS_CLI" };
+        ai_effort = if ram_total_mb >= 16384 { "HIGH" } else { "MEDIUM" };
+        supports_ffi = true;
+        supports_threads = true;
+        supports_gpu_compute = has_gpu;
+        supports_gui = has_display;
+    } else if device_class == "WORKSTATION_PRO" {
+        compute_tier = "PRO";
+        worker_threads = _uda_clamp(cpu_cores, 1, 16);
+        max_cache_mb = 1024;
+        max_io_chunk_bytes = 1048576;
+        ui_profile = if has_display { "PRO_4K" } else { "HEADLESS_CLI" };
+        ai_effort = "HIGH";
+        supports_ffi = true;
+        supports_threads = true;
+        supports_gpu_compute = has_gpu;
+        supports_gui = has_display;
+    } else {
+        // GPU_TPU_CLUSTER
+        compute_tier = "ACCEL";
+        worker_threads = _uda_clamp(cpu_cores, 1, 16);
+        max_cache_mb = 4096;
+        max_io_chunk_bytes = 1048576;
+        ui_profile = if has_display { "PRO_4K" } else { "HEADLESS_CLI" };
+        ai_effort = "MAX";
+        supports_ffi = true;
+        supports_threads = true;
+        supports_gpu_compute = true;
+        supports_gui = has_display;
+    }
+
+    // Strict WASI sandbox & single-thread capability enforcement
+    if os_family == "wasi" {
+        worker_threads = 1;
+        supports_ffi = false;
+        supports_threads = false;
+        supports_gpu_compute = false;
+        supports_gui = false;
+        ui_profile = "HEADLESS_CLI";
+        if max_io_chunk_bytes > 65536 {
+            max_io_chunk_bytes = 65536;
+        }
+    }
+
+    // Zero-OOM cache ceiling: never exceed 25% of total RAM
+    let oom_cap = num_floor(ram_total_mb * 0.25);
+    if oom_cap < 0 { oom_cap = 0; }
+    if max_cache_mb > oom_cap {
+        max_cache_mb = oom_cap;
+    }
+
+    return map{
+        ok: true,
+        version: UDA_VERSION,
+        os_family: os_family,
+        path_sep: os_info["path_sep"],
+        exe_ext: os_info["exe_ext"],
+        line_ending: os_info["line_ending"],
+        arch: arch,
+        word_bits: word_bits,
+        cpu_cores: cpu_cores,
+        ram_total_mb: ram_total_mb,
+        ram_available_mb: ram_available_mb,
+        device_class: device_class,
+        compute_tier: compute_tier,
+        worker_threads: worker_threads,
+        max_cache_mb: max_cache_mb,
+        max_io_chunk_bytes: max_io_chunk_bytes,
+        ui_profile: ui_profile,
+        ai_effort: ai_effort,
+        prefer_bitnet_csr: true,
+        supports_ffi: supports_ffi,
+        supports_threads: supports_threads,
+        supports_gpu_compute: supports_gpu_compute,
+        supports_gui: supports_gui
+    };
+}
+
+// ============================================================================
+// 4. Full 7-OS x 7-Device Universal Verification Matrix (`uda_all_platform_matrix`)
+// ============================================================================
+
+fn _uda_check_profile_invariants(p, dirs) {
+    if not is_map(p) or p["ok"] != true { return false; }
+    if not is_map(dirs) or dirs["ok"] != true { return false; }
+    if p["worker_threads"] < 1 or p["worker_threads"] > 16 { return false; }
+    if p["max_cache_mb"] < 0 or p["max_cache_mb"] > p["ram_total_mb"] { return false; }
+    if p["max_io_chunk_bytes"] < 4096 { return false; }
+    if p["prefer_bitnet_csr"] != true { return false; }
+    if len(dirs["config_dir"]) == 0 or len(dirs["data_dir"]) == 0 or len(dirs["cache_dir"]) == 0 or len(dirs["temp_dir"]) == 0 {
+        return false;
+    }
+    return true;
+}
+
+fn uda_all_platform_matrix() {
+    let os_profiles = [];
+    let device_profiles = [];
+    let all_valid = true;
+    let zero_oom = true;
+
+    let oi = 0;
+    while oi < len(UDA_OS_FAMILIES) {
+        let os_fam = UDA_OS_FAMILIES[oi];
+        let p = uda_probe_profile(map{ os_family: os_fam });
+        let d = uda_standard_dirs("pblang_suite", map{ os_family: os_fam });
+        let ok_row = _uda_check_profile_invariants(p, d);
+        if not ok_row { all_valid = false; }
+        if p["max_cache_mb"] > p["ram_total_mb"] { zero_oom = false; }
+        push(os_profiles, map{
+            os_family: os_fam,
+            profile: p,
+            dirs: d,
+            valid: ok_row
+        });
+        oi = oi + 1;
+    }
+
+    let di = 0;
+    while di < len(UDA_DEVICE_CLASSES) {
+        let dev_cls = UDA_DEVICE_CLASSES[di];
+        let target_os = if dev_cls == "MOBILE_ARM" { "android" } else { "linux" };
+        let p = uda_probe_profile(map{ os_family: target_os, device_class: dev_cls });
+        let d = uda_standard_dirs("pblang_suite", map{ os_family: target_os });
+        let ok_row = _uda_check_profile_invariants(p, d);
+        if not ok_row { all_valid = false; }
+        if p["max_cache_mb"] > p["ram_total_mb"] { zero_oom = false; }
+        push(device_profiles, map{
+            device_class: dev_cls,
+            profile: p,
+            dirs: d,
+            valid: ok_row
+        });
+        di = di + 1;
+    }
+
+    // Full 7 OS x 7 Device = 49 cross-product matrix verification
+    let cross_total = 0;
+    let cross_passed = 0;
+    let xi = 0;
+    while xi < len(UDA_OS_FAMILIES) {
+        let x_os = UDA_OS_FAMILIES[xi];
+        let xd = uda_standard_dirs("pblang_suite", map{ os_family: x_os });
+        let xj = 0;
+        while xj < len(UDA_DEVICE_CLASSES) {
+            let x_dev = UDA_DEVICE_CLASSES[xj];
+            let xp = uda_probe_profile(map{ os_family: x_os, device_class: x_dev });
+            cross_total = cross_total + 1;
+            if _uda_check_profile_invariants(xp, xd) {
+                cross_passed = cross_passed + 1;
+            } else {
+                all_valid = false;
+            }
+            if xp["max_cache_mb"] > xp["ram_total_mb"] {
+                zero_oom = false;
+            }
+            xj = xj + 1;
+        }
+        xi = xi + 1;
+    }
+
+    return map{
+        ok: all_valid and zero_oom and cross_passed == cross_total,
+        version: UDA_VERSION,
+        os_count: len(os_profiles),
+        device_count: len(device_profiles),
+        os_profiles: os_profiles,
+        device_profiles: device_profiles,
+        cross_matrix_count: cross_total,
+        cross_matrix_passed: cross_passed,
+        zero_oom_verified: zero_oom
+    };
+}
+
+// ============================================================================
+// 5. Crisp Human-Readable & JSON-Ready Summary (`uda_format_summary`)
+// ============================================================================
+
+fn uda_format_summary(profile) {
+    if not is_map(profile) {
+        return "UDA v" + UDA_VERSION + " | invalid profile";
+    }
+    let caps = [];
+    if _uda_bool(profile, "supports_ffi", false) { push(caps, "ffi"); }
+    if _uda_bool(profile, "supports_threads", false) { push(caps, "threads"); }
+    if _uda_bool(profile, "supports_gpu_compute", false) { push(caps, "gpu"); }
+    if _uda_bool(profile, "supports_gui", false) { push(caps, "gui"); }
+    let caps_str = if len(caps) > 0 { str_join(caps, ",") } else { "minimal" };
+
+    return "UDA v" + _uda_str(profile, "version", UDA_VERSION)
+        + " | os=" + _uda_str(profile, "os_family", "unknown")
+        + " arch=" + _uda_str(profile, "arch", "unknown")
+        + "/" + str(_uda_num(profile, "word_bits", 64)) + "b"
+        + " | class=" + _uda_str(profile, "device_class", "UNKNOWN")
+        + " tier=" + _uda_str(profile, "compute_tier", "UNKNOWN")
+        + " | threads=" + str(_uda_num(profile, "worker_threads", 1))
+        + " cache=" + str(_uda_num(profile, "max_cache_mb", 0)) + "MiB"
+        + " chunk=" + str(_uda_num(profile, "max_io_chunk_bytes", 4096)) + "B"
+        + " | ui=" + _uda_str(profile, "ui_profile", "HEADLESS_CLI")
+        + " ai=" + _uda_str(profile, "ai_effort", "LOW")
+        + " bitnet_csr=" + str(_uda_bool(profile, "prefer_bitnet_csr", true))
+        + " | caps=[" + caps_str + "]";
+}
+
+// ============================================================================
+// Exports
+// ============================================================================
+
+export UDA_VERSION, UDA_OS_FAMILIES, UDA_DEVICE_CLASSES;
+export uda_detect_os, uda_standard_dirs, uda_probe_profile;
+export uda_all_platform_matrix, uda_format_summary;

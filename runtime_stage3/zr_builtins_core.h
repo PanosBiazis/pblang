@@ -270,6 +270,165 @@ static bool bi_clamp(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     return true;
 }
 
+static bool bi_num_asin(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    double x = 0.0;
+    if (argc != 1 || !zr_req_num(vm, "num_asin", argv[0], &x)) return argc != 1 ? vm_error(vm, "num_asin() expects 1 argument") : false;
+    *out = val_num(asin(x));
+    return true;
+}
+
+static bool bi_num_acos(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    double x = 0.0;
+    if (argc != 1 || !zr_req_num(vm, "num_acos", argv[0], &x)) return argc != 1 ? vm_error(vm, "num_acos() expects 1 argument") : false;
+    *out = val_num(acos(x));
+    return true;
+}
+
+static bool bi_num_atan(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    double x = 0.0;
+    if (argc != 1 || !zr_req_num(vm, "num_atan", argv[0], &x)) return argc != 1 ? vm_error(vm, "num_atan() expects 1 argument") : false;
+    *out = val_num(atan(x));
+    return true;
+}
+
+static bool bi_num_hypot(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    double a = 0.0, b = 0.0;
+    if (argc != 2) return vm_error(vm, "num_hypot(a, b) expects 2 arguments");
+    if (!zr_req_num(vm, "num_hypot", argv[0], &a) || !zr_req_num(vm, "num_hypot", argv[1], &b)) return false;
+    *out = val_num(hypot(a, b));
+    return true;
+}
+
+static bool bi_num_lerp(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    double a = 0.0, b = 0.0, t = 0.0;
+    if (argc != 3) return vm_error(vm, "num_lerp(a, b, t) expects 3 arguments");
+    if (!zr_req_num(vm, "num_lerp", argv[0], &a) ||
+        !zr_req_num(vm, "num_lerp", argv[1], &b) ||
+        !zr_req_num(vm, "num_lerp", argv[2], &t)) return false;
+    *out = val_num(a + (b - a) * t);
+    return true;
+}
+
+static bool bi_num_round_dec(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    double x = 0.0, d = 0.0;
+    if (argc != 2) return vm_error(vm, "num_round_dec(x, decimals) expects 2 arguments");
+    if (!zr_req_num(vm, "num_round_dec", argv[0], &x) || !zr_req_num(vm, "num_round_dec", argv[1], &d)) return false;
+    int dec = (int)d;
+    if (dec < 0) dec = 0;
+    if (dec > 15) dec = 15;
+    double scale = pow(10.0, (double)dec);
+    double r = round(x * scale) / scale;
+    if (r == 0.0) r = 0.0; /* normalize -0.0 */
+    *out = val_num(r);
+    return true;
+}
+
+static bool bi_num_sign(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    double x = 0.0;
+    if (argc != 1 || !zr_req_num(vm, "num_sign", argv[0], &x)) return argc != 1 ? vm_error(vm, "num_sign() expects 1 argument") : false;
+    if (isnan(x)) *out = val_num(x);
+    else if (x > 0.0) *out = val_num(1.0);
+    else if (x < 0.0) *out = val_num(-1.0);
+    else *out = val_num(0.0);
+    return true;
+}
+
+static bool bi_num_isfinite(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    double x = 0.0;
+    if (argc != 1 || !zr_req_num(vm, "num_isfinite", argv[0], &x)) return argc != 1 ? vm_error(vm, "num_isfinite() expects 1 argument") : false;
+    *out = val_bool(isfinite(x) != 0);
+    return true;
+}
+
+static bool bi_num_isnan(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    double x = 0.0;
+    if (argc != 1 || !zr_req_num(vm, "num_isnan", argv[0], &x)) return argc != 1 ? vm_error(vm, "num_isnan() expects 1 argument") : false;
+    *out = val_bool(isnan(x) != 0);
+    return true;
+}
+
+static bool bi_to_int(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 1) return vm_error(vm, "to_int(v) expects 1 argument");
+    PbValue v = argv[0];
+    if (v.tag == VAL_NUM) {
+        if (!isfinite(v.as.num)) return vm_error(vm, "to_int(): non-finite number");
+        *out = val_with_taint(val_num((double)(int64_t)trunc(v.as.num)), v.taint);
+        return true;
+    }
+    if (v.tag == VAL_BOOL) {
+        *out = val_with_taint(val_num(v.as.b ? 1.0 : 0.0), v.taint);
+        return true;
+    }
+    if (is_obj_type(v, OBJ_BIGINT)) {
+        *out = val_with_taint(val_num(trunc(zr_bi_to_double(&AS_BIGINT(v)->v))), v.taint);
+        return true;
+    }
+    if (is_obj_type(v, OBJ_RATIONAL)) {
+        *out = val_with_taint(val_num(trunc(zr_rat_to_double(&AS_RATIONAL(v)->v))), v.taint);
+        return true;
+    }
+    if (is_obj_type(v, OBJ_DECIMAL)) {
+        *out = val_with_taint(val_num(trunc(zr_dec_to_double(&AS_DECIMAL(v)->v))), v.taint);
+        return true;
+    }
+    if (is_obj_type(v, OBJ_STR)) {
+        const char *s = AS_STR(v)->chars;
+        while (*s && isspace((unsigned char)*s)) s++;
+        if (!*s) return vm_error(vm, "to_int(): empty numeric string");
+        char *endp = NULL;
+        if ((s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) ||
+            ((s[0] == '+' || s[0] == '-') && s[1] == '0' && (s[2] == 'x' || s[2] == 'X'))) {
+            long long hx = strtoll(s, &endp, 16);
+            while (endp && *endp && isspace((unsigned char)*endp)) endp++;
+            if (endp && *endp == '\0') {
+                *out = val_with_taint(val_num((double)hx), v.taint);
+                return true;
+            }
+        }
+        double d = strtod(s, &endp);
+        while (endp && *endp && isspace((unsigned char)*endp)) endp++;
+        if (!endp || *endp != '\0' || endp == s || !isfinite(d)) {
+            return vm_error(vm, "to_int(): invalid integer string '%s'", AS_STR(v)->chars);
+        }
+        *out = val_with_taint(val_num((double)(int64_t)trunc(d)), v.taint);
+        return true;
+    }
+    return vm_error(vm, "to_int(): cannot convert %s to int", zr_val_type_name(v));
+}
+
+static bool bi_to_float(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 1) return vm_error(vm, "to_float(v) expects 1 argument");
+    PbValue v = argv[0];
+    if (v.tag == VAL_NUM) { *out = v; return true; }
+    if (v.tag == VAL_BOOL) { *out = val_with_taint(val_num(v.as.b ? 1.0 : 0.0), v.taint); return true; }
+    if (is_obj_type(v, OBJ_BIGINT)) { *out = val_with_taint(val_num(zr_bi_to_double(&AS_BIGINT(v)->v)), v.taint); return true; }
+    if (is_obj_type(v, OBJ_RATIONAL)) { *out = val_with_taint(val_num(zr_rat_to_double(&AS_RATIONAL(v)->v)), v.taint); return true; }
+    if (is_obj_type(v, OBJ_DECIMAL)) { *out = val_with_taint(val_num(zr_dec_to_double(&AS_DECIMAL(v)->v)), v.taint); return true; }
+    if (is_obj_type(v, OBJ_STR)) {
+        const char *s = AS_STR(v)->chars;
+        while (*s && isspace((unsigned char)*s)) s++;
+        if (!*s) return vm_error(vm, "to_float(): empty numeric string");
+        char *endp = NULL;
+        if ((s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) ||
+            ((s[0] == '+' || s[0] == '-') && s[1] == '0' && (s[2] == 'x' || s[2] == 'X'))) {
+            long long hx = strtoll(s, &endp, 16);
+            while (endp && *endp && isspace((unsigned char)*endp)) endp++;
+            if (endp && *endp == '\0') {
+                *out = val_with_taint(val_num((double)hx), v.taint);
+                return true;
+            }
+        }
+        double d = strtod(s, &endp);
+        while (endp && *endp && isspace((unsigned char)*endp)) endp++;
+        if (!endp || *endp != '\0' || endp == s) {
+            return vm_error(vm, "to_float(): invalid float string '%s'", AS_STR(v)->chars);
+        }
+        *out = val_with_taint(val_num(d), v.taint);
+        return true;
+    }
+    return vm_error(vm, "to_float(): cannot convert %s to float", zr_val_type_name(v));
+}
+
 static bool zr_collect_nums(PbVM *vm, const char *fn, int argc, PbValue *argv, const PbValue **items, size_t *len) {
     if (argc == 1 && is_obj_type(argv[0], OBJ_ARRAY)) {
         PbArray *a = AS_ARRAY(argv[0]);
@@ -965,6 +1124,140 @@ static bool bi_strcharcodeat(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     return true;
 }
 
+static bool bi_ord(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 1 || !is_obj_type(argv[0], OBJ_STR)) {
+        return vm_error(vm, "ord(s) expects 1 string");
+    }
+    PbStr *s = AS_STR(argv[0]);
+    if (s->len == 0) {
+        *out = val_num(-1.0);
+        return true;
+    }
+    size_t adv = 1;
+    uint32_t cp = zr_utf8_decode(s->chars, s->len, &adv);
+    *out = val_with_taint(val_num((double)cp), argv[0].taint);
+    return true;
+}
+
+static bool bi_str_trim_start(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 1 || !is_obj_type(argv[0], OBJ_STR)) return vm_error(vm, "str_trim_start(s) expects 1 string");
+    PbStr *s = AS_STR(argv[0]);
+    size_t st = 0, en = s->len;
+    while (st < en) {
+        size_t adv = 1;
+        uint32_t cp = zr_utf8_decode(s->chars + st, en - st, &adv);
+        if (!zr_is_unicode_space(cp)) break;
+        st += adv ? adv : 1;
+    }
+    vm_push_root(vm, argv[0]);
+    PbStr *res = pb_str_new(vm, s->chars + st, en - st);
+    vm_pop_roots(vm, 1);
+    *out = val_with_taint(val_obj(res), argv[0].taint);
+    return true;
+}
+
+static bool bi_str_trim_end(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 1 || !is_obj_type(argv[0], OBJ_STR)) return vm_error(vm, "str_trim_end(s) expects 1 string");
+    PbStr *s = AS_STR(argv[0]);
+    size_t en = s->len;
+    while (en > 0) {
+        size_t prev = en - 1;
+        while (prev > 0 && ((uint8_t)s->chars[prev] & 0xC0u) == 0x80u) prev--;
+        size_t adv = 1;
+        uint32_t cp = zr_utf8_decode(s->chars + prev, en - prev, &adv);
+        if (!zr_is_unicode_space(cp)) break;
+        en = prev;
+    }
+    vm_push_root(vm, argv[0]);
+    PbStr *res = pb_str_new(vm, s->chars, en);
+    vm_pop_roots(vm, 1);
+    *out = val_with_taint(val_obj(res), argv[0].taint);
+    return true;
+}
+
+static bool bi_str_last_index_of(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 2 || !is_obj_type(argv[0], OBJ_STR) || !is_obj_type(argv[1], OBJ_STR)) {
+        return vm_error(vm, "str_last_index_of(s, needle) expects 2 strings");
+    }
+    PbStr *s = AS_STR(argv[0]), *nd = AS_STR(argv[1]);
+    if (nd->len == 0) { *out = val_num((double)s->len); return true; }
+    if (nd->len <= s->len) {
+        size_t i = s->len - nd->len + 1;
+        while (i-- > 0) {
+            if (memcmp(s->chars + i, nd->chars, nd->len) == 0) {
+                *out = val_num((double)i);
+                return true;
+            }
+        }
+    }
+    *out = val_num(-1.0);
+    return true;
+}
+
+static bool bi_str_count(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 2 || !is_obj_type(argv[0], OBJ_STR) || !is_obj_type(argv[1], OBJ_STR)) {
+        return vm_error(vm, "str_count(s, needle) expects 2 strings");
+    }
+    PbStr *s = AS_STR(argv[0]), *nd = AS_STR(argv[1]);
+    if (nd->len == 0 || nd->len > s->len) { *out = val_num(0.0); return true; }
+    uint64_t cnt = 0;
+    size_t i = 0;
+    while (i + nd->len <= s->len) {
+        if (memcmp(s->chars + i, nd->chars, nd->len) == 0) {
+            cnt++;
+            i += nd->len;
+        } else {
+            i++;
+        }
+    }
+    *out = val_num((double)cnt);
+    return true;
+}
+
+static bool bi_str_reverse(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 1 || !is_obj_type(argv[0], OBJ_STR)) return vm_error(vm, "str_reverse(s) expects 1 string");
+    PbStr *s = AS_STR(argv[0]);
+    if (s->len == 0) { *out = argv[0]; return true; }
+    char *buf = (char *)zr_xmalloc(s->len + 1);
+    size_t pos = 0, out_pos = s->len;
+    while (pos < s->len) {
+        size_t adv = 1;
+        (void)zr_utf8_decode(s->chars + pos, s->len - pos, &adv);
+        if (adv == 0 || pos + adv > s->len) adv = 1;
+        out_pos -= adv;
+        memcpy(buf + out_pos, s->chars + pos, adv);
+        pos += adv;
+    }
+    buf[s->len] = '\0';
+    PbStr *res = pb_str_new(vm, buf, s->len);
+    free(buf);
+    *out = val_with_taint(val_obj(res), argv[0].taint);
+    return true;
+}
+
+static bool bi_str_lines(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 1 || !is_obj_type(argv[0], OBJ_STR)) return vm_error(vm, "str_lines(s) expects 1 string");
+    uint8_t taint = argv[0].taint;
+    vm_push_root(vm, argv[0]);
+    PbArray *arr = pb_array_new(vm, 8);
+    vm_push_root(vm, val_obj(arr));
+    PbStr *s = AS_STR(argv[0]);
+    size_t pos = 0;
+    while (pos < s->len) {
+        size_t nl = pos;
+        while (nl < s->len && s->chars[nl] != '\n') nl++;
+        size_t end = nl;
+        if (end > pos && s->chars[end - 1] == '\r') end--;
+        PbValue line = val_with_taint(val_obj(pb_str_new(vm, s->chars + pos, end - pos)), taint);
+        pb_array_push(vm, arr, line);
+        s = AS_STR(argv[0]);
+        pos = (nl < s->len) ? (nl + 1) : s->len;
+    }
+    vm_pop_roots(vm, 2);
+    *out = val_with_taint(val_obj(arr), taint);
+    return true;
+}
+
 static bool bi_str_to_bytes(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     if (argc != 1 || !is_obj_type(argv[0], OBJ_STR)) return vm_error(vm, "str_to_bytes() expects 1 string");
     uint8_t taint = argv[0].taint;
@@ -1357,6 +1650,211 @@ static bool bi_map_remove(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     PbValue removed = val_nil();
     (void)pb_map_delete(m, ks, &removed);
     *out = removed;
+    return true;
+}
+
+static bool bi_map_get(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc < 2 || argc > 3) return vm_error(vm, "map_get(m, key[, default]) expects 2 or 3 arguments");
+    PbMap *m = NULL;
+    if (is_obj_type(argv[0], OBJ_MAP)) m = AS_MAP(argv[0]);
+    else if (is_obj_type(argv[0], OBJ_MODULE)) m = AS_MODULE(argv[0])->exports;
+    else return vm_error(vm, "map_get(): expected map, got %s", zr_val_type_name(argv[0]));
+    PbStr *ks = is_obj_type(argv[1], OBJ_STR) ? AS_STR(argv[1]) : vm_value_to_pbstr(vm, argv[1]);
+    PbValue found = val_nil();
+    if (pb_map_get(m, ks, &found)) {
+        *out = found;
+    } else {
+        *out = (argc == 3) ? argv[2] : val_nil();
+    }
+    return true;
+}
+
+static bool bi_map_values(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 1) return vm_error(vm, "map_values(m) expects 1 map");
+    PbMap *m = NULL;
+    if (is_obj_type(argv[0], OBJ_MAP)) m = AS_MAP(argv[0]);
+    else if (is_obj_type(argv[0], OBJ_MODULE)) m = AS_MODULE(argv[0])->exports;
+    else return vm_error(vm, "map_values(): expected map, got %s", zr_val_type_name(argv[0]));
+    vm_push_root(vm, argv[0]);
+    size_t kc = 0;
+    PbStr **ks = pb_map_sorted_keys(m, &kc);
+    PbArray *arr = pb_array_new(vm, kc);
+    vm_push_root(vm, val_obj(arr));
+    m = is_obj_type(argv[0], OBJ_MAP) ? AS_MAP(argv[0]) : AS_MODULE(argv[0])->exports;
+    for (size_t i = 0; i < kc; i++) {
+        PbValue v = val_nil();
+        if (pb_map_get(m, ks[i], &v)) pb_array_push(vm, arr, v);
+    }
+    free(ks);
+    vm_pop_roots(vm, 2);
+    *out = val_with_taint(val_obj(arr), argv[0].taint);
+    return true;
+}
+
+static bool bi_map_entries(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 1) return vm_error(vm, "map_entries(m) expects 1 map");
+    PbMap *m = NULL;
+    if (is_obj_type(argv[0], OBJ_MAP)) m = AS_MAP(argv[0]);
+    else if (is_obj_type(argv[0], OBJ_MODULE)) m = AS_MODULE(argv[0])->exports;
+    else return vm_error(vm, "map_entries(): expected map, got %s", zr_val_type_name(argv[0]));
+    vm_push_root(vm, argv[0]);
+    size_t kc = 0;
+    PbStr **ks = pb_map_sorted_keys(m, &kc);
+    PbArray *arr = pb_array_new(vm, kc);
+    vm_push_root(vm, val_obj(arr));
+    for (size_t i = 0; i < kc; i++) {
+        m = is_obj_type(argv[0], OBJ_MAP) ? AS_MAP(argv[0]) : AS_MODULE(argv[0])->exports;
+        PbValue v = val_nil();
+        if (pb_map_get(m, ks[i], &v)) {
+            PbArray *pair = pb_array_new(vm, 2);
+            vm_push_root(vm, val_obj(pair));
+            pb_array_push(vm, pair, val_obj(ks[i]));
+            pb_array_push(vm, pair, v);
+            pb_array_push(vm, arr, val_obj(pair));
+            vm_pop_roots(vm, 1);
+        }
+    }
+    free(ks);
+    vm_pop_roots(vm, 2);
+    *out = val_with_taint(val_obj(arr), argv[0].taint);
+    return true;
+}
+
+static bool bi_map_merge(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 2) return vm_error(vm, "map_merge(a, b) expects 2 maps");
+    PbMap *ma = NULL, *mb = NULL;
+    if (is_obj_type(argv[0], OBJ_MAP)) ma = AS_MAP(argv[0]);
+    else if (is_obj_type(argv[0], OBJ_MODULE)) ma = AS_MODULE(argv[0])->exports;
+    else return vm_error(vm, "map_merge(): argument 1 must be a map");
+    if (is_obj_type(argv[1], OBJ_MAP)) mb = AS_MAP(argv[1]);
+    else if (is_obj_type(argv[1], OBJ_MODULE)) mb = AS_MODULE(argv[1])->exports;
+    else return vm_error(vm, "map_merge(): argument 2 must be a map");
+    uint8_t taint = argv[0].taint | argv[1].taint;
+    vm_push_root(vm, argv[0]);
+    vm_push_root(vm, argv[1]);
+    PbMap *dst = pb_map_new_raw(vm, ma->len + mb->len + 4);
+    vm_push_root(vm, val_obj(dst));
+    ma = is_obj_type(argv[0], OBJ_MAP) ? AS_MAP(argv[0]) : AS_MODULE(argv[0])->exports;
+    for (size_t i = 0; i < ma->used; i++) {
+        if (ma->entries[i].active && ma->entries[i].key) {
+            pb_map_set(vm, dst, ma->entries[i].key, ma->entries[i].val);
+        }
+    }
+    mb = is_obj_type(argv[1], OBJ_MAP) ? AS_MAP(argv[1]) : AS_MODULE(argv[1])->exports;
+    for (size_t i = 0; i < mb->used; i++) {
+        if (mb->entries[i].active && mb->entries[i].key) {
+            pb_map_set(vm, dst, mb->entries[i].key, mb->entries[i].val);
+        }
+    }
+    vm_pop_roots(vm, 3);
+    *out = val_with_taint(val_obj(dst), taint);
+    return true;
+}
+
+static bool bi_map_clone(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 1) return vm_error(vm, "map_clone(m) expects 1 map");
+    PbMap *m = NULL;
+    if (is_obj_type(argv[0], OBJ_MAP)) m = AS_MAP(argv[0]);
+    else if (is_obj_type(argv[0], OBJ_MODULE)) m = AS_MODULE(argv[0])->exports;
+    else return vm_error(vm, "map_clone(): expected map, got %s", zr_val_type_name(argv[0]));
+    vm_push_root(vm, argv[0]);
+    PbMap *dst = pb_map_new_raw(vm, m->len + 4);
+    vm_push_root(vm, val_obj(dst));
+    m = is_obj_type(argv[0], OBJ_MAP) ? AS_MAP(argv[0]) : AS_MODULE(argv[0])->exports;
+    for (size_t i = 0; i < m->used; i++) {
+        if (m->entries[i].active && m->entries[i].key) {
+            pb_map_set(vm, dst, m->entries[i].key, m->entries[i].val);
+        }
+    }
+    vm_pop_roots(vm, 2);
+    *out = val_with_taint(val_obj(dst), argv[0].taint);
+    return true;
+}
+
+static bool bi_array_contains(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 2 || !is_obj_type(argv[0], OBJ_ARRAY)) return vm_error(vm, "array_contains(arr, val) expects (array, any)");
+    PbArray *a = AS_ARRAY(argv[0]);
+    for (size_t i = 0; i < a->len; i++) {
+        if (vm_values_equal(a->items[i], argv[1])) { *out = val_bool(true); return true; }
+    }
+    *out = val_bool(false);
+    return true;
+}
+
+static bool bi_array_index_of(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 2 || !is_obj_type(argv[0], OBJ_ARRAY)) return vm_error(vm, "array_index_of(arr, val) expects (array, any)");
+    PbArray *a = AS_ARRAY(argv[0]);
+    for (size_t i = 0; i < a->len; i++) {
+        if (vm_values_equal(a->items[i], argv[1])) { *out = val_num((double)i); return true; }
+    }
+    *out = val_num(-1.0);
+    return true;
+}
+
+static bool bi_array_reverse(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 1 || !is_obj_type(argv[0], OBJ_ARRAY)) return vm_error(vm, "array_reverse(arr) expects 1 array");
+    vm_push_root(vm, argv[0]);
+    PbArray *src = AS_ARRAY(argv[0]);
+    PbArray *dst = pb_array_new(vm, src->len);
+    vm_push_root(vm, val_obj(dst));
+    src = AS_ARRAY(argv[0]);
+    for (size_t i = src->len; i > 0; i--) pb_array_push(vm, dst, src->items[i - 1]);
+    vm_pop_roots(vm, 2);
+    *out = val_with_taint(val_obj(dst), argv[0].taint);
+    return true;
+}
+
+static bool bi_array_slice(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc < 2 || argc > 3 || !is_obj_type(argv[0], OBJ_ARRAY) || argv[1].tag != VAL_NUM ||
+        (argc == 3 && argv[2].tag != VAL_NUM && argv[2].tag != VAL_NIL)) {
+        return vm_error(vm, "array_slice(arr, start[, end]) expects (array, number[, number])");
+    }
+    return bi_slice(vm, argc, argv, out);
+}
+
+static bool bi_array_concat(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 2 || !is_obj_type(argv[0], OBJ_ARRAY) || !is_obj_type(argv[1], OBJ_ARRAY)) {
+        return vm_error(vm, "array_concat(a, b) expects 2 arrays");
+    }
+    uint8_t taint = argv[0].taint | argv[1].taint;
+    vm_push_root(vm, argv[0]);
+    vm_push_root(vm, argv[1]);
+    PbArray *a = AS_ARRAY(argv[0]), *b = AS_ARRAY(argv[1]);
+    PbArray *dst = pb_array_new(vm, a->len + b->len);
+    vm_push_root(vm, val_obj(dst));
+    a = AS_ARRAY(argv[0]); b = AS_ARRAY(argv[1]);
+    for (size_t i = 0; i < a->len; i++) pb_array_push(vm, dst, a->items[i]);
+    for (size_t i = 0; i < b->len; i++) pb_array_push(vm, dst, b->items[i]);
+    vm_pop_roots(vm, 3);
+    *out = val_with_taint(val_obj(dst), taint);
+    return true;
+}
+
+static bool bi_array_fill(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 2 || argv[0].tag != VAL_NUM) return vm_error(vm, "array_fill(count, val) expects (number, any)");
+    int64_t cnt = (int64_t)argv[0].as.num;
+    if (cnt < 0 || cnt > 10000000LL) {
+        return vm_error(vm, "array_fill(): count %lld out of bounds (0..10000000)", (long long)cnt);
+    }
+    vm_push_root(vm, argv[1]);
+    PbArray *dst = pb_array_new(vm, (size_t)cnt);
+    vm_push_root(vm, val_obj(dst));
+    for (size_t i = 0; i < (size_t)cnt; i++) pb_array_push(vm, dst, argv[1]);
+    vm_pop_roots(vm, 2);
+    *out = val_with_taint(val_obj(dst), argv[1].taint);
+    return true;
+}
+
+static bool bi_array_clone(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 1 || !is_obj_type(argv[0], OBJ_ARRAY)) return vm_error(vm, "array_clone(arr) expects 1 array");
+    vm_push_root(vm, argv[0]);
+    PbArray *src = AS_ARRAY(argv[0]);
+    PbArray *dst = pb_array_new(vm, src->len);
+    vm_push_root(vm, val_obj(dst));
+    src = AS_ARRAY(argv[0]);
+    for (size_t i = 0; i < src->len; i++) pb_array_push(vm, dst, src->items[i]);
+    vm_pop_roots(vm, 2);
+    *out = val_with_taint(val_obj(dst), argv[0].taint);
     return true;
 }
 
@@ -6101,7 +6599,80 @@ static void zr_register_all_builtins(PbVM *vm) {
         {"coverage_start", bi_coverage_start},
         {"coverage_stop", bi_coverage_stop},
         {"coverage_reset", bi_coverage_reset},
-        {"coverage_snapshot", bi_coverage_snapshot}
+        {"coverage_snapshot", bi_coverage_snapshot},
+
+        /* v5.8.0 Ergonomic Strings (10) */
+        {"str_replace", bi_str_replace_all},
+        {"str_trim_start", bi_str_trim_start},
+        {"str_trim_end", bi_str_trim_end},
+        {"str_last_index_of", bi_str_last_index_of},
+        {"str_count", bi_str_count},
+        {"str_reverse", bi_str_reverse},
+        {"str_lines", bi_str_lines},
+        {"chr", bi_strfromcharcode},
+        {"ord", bi_ord},
+        {"str_char_code_at", bi_strcharcodeat},
+
+        /* v5.8.0 Ergonomic Maps (5) */
+        {"map_get", bi_map_get},
+        {"map_values", bi_map_values},
+        {"map_entries", bi_map_entries},
+        {"map_merge", bi_map_merge},
+        {"map_clone", bi_map_clone},
+
+        /* v5.8.0 Ergonomic Arrays (7) */
+        {"array_contains", bi_array_contains},
+        {"array_index_of", bi_array_index_of},
+        {"array_reverse", bi_array_reverse},
+        {"array_slice", bi_array_slice},
+        {"array_concat", bi_array_concat},
+        {"array_fill", bi_array_fill},
+        {"array_clone", bi_array_clone},
+
+        /* v5.8.0 Math & Conversions (12) */
+        {"num_clamp", bi_clamp},
+        {"num_lerp", bi_num_lerp},
+        {"num_round_dec", bi_num_round_dec},
+        {"num_sign", bi_num_sign},
+        {"num_isfinite", bi_num_isfinite},
+        {"num_isnan", bi_num_isnan},
+        {"num_asin", bi_num_asin},
+        {"num_acos", bi_num_acos},
+        {"num_atan", bi_num_atan},
+        {"num_hypot", bi_num_hypot},
+        {"to_int", bi_to_int},
+        {"to_float", bi_to_float},
+
+        /* v5.8.0 FS & OS Ergonomics (7) */
+        {"fs_stat", bi_fs_stat},
+        {"fs_is_file", bi_fs_is_file},
+        {"fs_is_dir", bi_fs_is_dir},
+        {"fs_size", bi_fs_size},
+        {"fs_temp_dir", bi_fs_temp_dir},
+        {"fs_list", bi_fs_listdir},
+        {"os_pid", bi_os_pid},
+
+        /* v5.8.0 Zero-Copy `f64buf_*` (13), `bytes_*` (5) & BitNet b1.58 Kernels (2) */
+        {"f64buf_from_array", bi_f64buf_from_array},
+        {"f64buf_to_array", bi_f64buf_to_array},
+        {"f64buf_add", bi_f64buf_add},
+        {"f64buf_sub", bi_f64buf_sub},
+        {"f64buf_mul", bi_f64buf_mul},
+        {"f64buf_scale", bi_f64buf_scale},
+        {"f64buf_axpy", bi_f64buf_axpy},
+        {"f64buf_norm", bi_f64buf_norm},
+        {"f64buf_cosine", bi_f64buf_cosine},
+        {"f64buf_softmax", bi_f64buf_softmax},
+        {"f64buf_rms_norm", bi_f64buf_rms_norm},
+        {"f64buf_argmax", bi_f64buf_argmax},
+        {"f64buf_matvec", bi_f64buf_matvec},
+        {"bytes_concat", bi_bytes_concat},
+        {"bytes_xor", bi_bytes_xor},
+        {"bytes_fill", bi_bytes_fill},
+        {"bytes_index_of", bi_bytes_index_of},
+        {"bytes_to_array", bi_bytes_to_array},
+        {"bitnet_pack_ternary", bi_bitnet_pack_ternary},
+        {"bitnet_matvec", bi_bitnet_matvec}
     };
 
     for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {

@@ -1,26 +1,27 @@
-# Security & Privacy Policy (`PBLang 5.7.0`)
+# Security & Privacy Policy (`PBLang 5.8.0`)
 
 ## Supported Versions
 
 | Version | Channel | Supported | Security Updates |
 | :--- | :--- | :--- | :--- |
-| **`5.7.x`** | **`stable`** | ✅ **Yes** | Active support — **Quantum & Heterogeneous Computing Human+AI Perception (`stdlib/ai/quantum_heterogeneous_perception.sapp`: Statevectors, Bloch Sphere, Partial-Trace Von Neumann Entanglement Entropy, Quantum Circuit Depth/T-Count/NISQ Fidelity Audit, Neuromorphic SNN Spike Rasters, Photonic/Analog/Ternary Substrates & EN/EL Explainability Cards)**, **Sovereign Privacy-First Universal Synthetic Data Generator (`stdlib/ai/sovereign_synthetic_data_generator.sapp`: 6 Modalities, Differential Privacy Laplace, Fail-Closed Zero-PII Audit, Data Quality Certificate & SHA-256 Provenance)**, High-Performance Multimodal Perception & AI Weights Programming (`5.6`), Universal Scale-Invariant RAM Governor (`8-bit MCU` → `QPU`), `MorphBoot`, `Micro-VM Prisms`, `--strict-taint`, and Universal `GLIBC_2.17` Linux `x86_64` Runtime |
-| `5.6.x` | `maintenance` | ✅ Yes | Previous `5.6` High-Performance Perception & Weights series; upgrade to `5.7.0` recommended |
-| `5.5.x` | `maintenance` | ✅ Yes | Previous `5.5` Multimodal Perception & Weights series; upgrade to `5.7.0` recommended |
-| `5.4.x` | `maintenance` | ✅ Yes | Previous `5.4` Universal RAM Governor & Stage-4 Pure Runtime series; upgrade to `5.7.0` recommended |
-| `5.3.x` | `maintenance` | ✅ Yes | Previous `5.3` Quantum-Native `Q-MORPH` & Physics-Bound Crypto release; upgrade to `5.7.0` recommended |
-| `5.2.x` | `maintenance` | ✅ Yes | Previous `5.2` Post-Transformer release; upgrade to `5.7.0` recommended |
-| `5.1.x` | `maintenance` | ✅ Yes | Previous `5.1` pure-microkernel release; upgrade to `5.7.0` recommended |
-| `5.0.x` | `maintenance` | ✅ Yes | Sovereign `5.0` series; upgrade to `5.7.0` recommended |
-| `4.0.x – 4.2.x` | `maintenance` | ⚠️ Security fixes only | `4.x` Dual-Lock / Closed-Shield series; upgrade to `5.7.0` recommended |
-| `2.0.x – 3.0.x` | `legacy` | ❌ No | Superseded by `5.7.0` |
+| **`5.8.x`** | **`stable`** | ✅ **Yes** | Active support — **60+ Native Ergonomic, Zero-Copy Vector (`f64buf_*`/`bytes_*`) & Zero-Multiply BitNet b1.58 Ternary (`bitnet_pack_ternary`/`bitnet_matvec`, `mul=0`) Builtins**, **100% Static-Checker Builtin-Table Sync (0 Drift)**, **Levenshtein "Did You Mean" Diagnostics**, `pblang lint`, `pblang doctor --json`, enhanced `hardware_probe()` (`simd_isa`, `endianness`, `page_size`, `device_class`), **Pure-`PBLang` `stdlib/prelude.sapp` & `stdlib/os/universal_device_adapter.sapp` (`7×7` OS/Device Matrix with Fail-Closed traversal/NUL & Zero-OOM guards)**, Quantum & Heterogeneous Perception, Sovereign DP Synthetic Data Generator, Universal RAM Governor, `MorphBoot`, `Micro-VM Prisms`, `--strict-taint`, and Universal `GLIBC_2.17` Linux `x86_64` Runtime |
+| `5.7.x` | `maintenance` | ✅ Yes | Previous `5.7` Quantum Perception & Synthetic Data series; upgrade to `5.8.0` recommended |
+| `5.6.x` | `maintenance` | ✅ Yes | Previous `5.6` High-Performance Perception & Weights series; upgrade to `5.8.0` recommended |
+| `5.5.x` | `maintenance` | ✅ Yes | Previous `5.5` Multimodal Perception & Weights series; upgrade to `5.8.0` recommended |
+| `5.4.x` | `maintenance` | ✅ Yes | Previous `5.4` Universal RAM Governor & Stage-4 Pure Runtime series; upgrade to `5.8.0` recommended |
+| `5.3.x` | `maintenance` | ✅ Yes | Previous `5.3` Quantum-Native `Q-MORPH` & Physics-Bound Crypto release; upgrade to `5.8.0` recommended |
+| `5.2.x` | `maintenance` | ✅ Yes | Previous `5.2` Post-Transformer release; upgrade to `5.8.0` recommended |
+| `5.1.x` | `maintenance` | ✅ Yes | Previous `5.1` pure-microkernel release; upgrade to `5.8.0` recommended |
+| `5.0.x` | `maintenance` | ✅ Yes | Sovereign `5.0` series; upgrade to `5.8.0` recommended |
+| `4.0.x – 4.2.x` | `maintenance` | ⚠️ Security fixes only | `4.x` Dual-Lock / Closed-Shield series; upgrade to `5.8.0` recommended |
+| `2.0.x – 3.0.x` | `legacy` | ❌ No | Superseded by `5.8.0` |
 | `< 2.0.0` | `legacy` | ❌ No | Unsupported historical series |
 
 ---
 
-## Built-In Security Architecture (`PBLang 5.7.0`)
+## Built-In Security Architecture (`PBLang 5.8.0`)
 
-PBLang `5.7.0` is engineered around **100% Pure-PBLang Sovereign Auditable Subsystems**, **Zero-Trust Capability Isolation**, **Unprivileged OS Kernel Sandboxing**, **Constant-Time & Post-Quantum Cryptography**, and **By-Default Supply-Chain & Public Privacy Hardening**:
+PBLang `5.8.0` is engineered around **100% Pure-PBLang Sovereign Auditable Subsystems**, **Zero-Trust Capability Isolation**, **Unprivileged OS Kernel Sandboxing**, **Constant-Time & Post-Quantum Cryptography**, and **By-Default Supply-Chain & Public Privacy Hardening**:
 
 1. **Capability-Gated Execution & Unprivileged OS Kernel Sandbox (`--sandbox`, `stdlib/vm/sovereign_pure_microkernel.sapp`, `stdlib/concurrency/green_fibers_doh_sandbox.sapp`)**:
    - `pblang run script.sapp --sandbox` permits canonicalized, symlink-free `stdlib:...` imports while denying ambient file system (`--deny-fs`), network (`--deny-net`), HTTP (`--deny-http`), SQLite, subprocess (`--deny-exec`), environment, and native FFI (`--deny-ffi`) capabilities unless explicitly granted.

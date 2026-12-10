@@ -278,6 +278,685 @@ static bool bi_is_f64buf(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     return true;
 }
 
+/* ---- Expanded Zero-Copy `bytes_*` Kernels (v5.8.0) ---- */
+
+static bool bi_bytes_concat(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 2 || !IS_BYTES(argv[0]) || !IS_BYTES(argv[1])) {
+        return vm_error(vm, "bytes_concat(a, b) expects 2 bytes buffers");
+    }
+    PbBytes *a = AS_BYTES(argv[0]);
+    PbBytes *b = AS_BYTES(argv[1]);
+    if (a->len > (size_t)536870912u - b->len) {
+        return vm_error(vm, "bytes_concat(): combined length exceeds 512 MiB limit");
+    }
+    size_t tot = a->len + b->len;
+    uint8_t taint = argv[0].taint | argv[1].taint;
+    vm_push_root(vm, argv[0]);
+    vm_push_root(vm, argv[1]);
+    PbBytes *res = pb_bytes_new(vm, tot, true);
+    a = AS_BYTES(argv[0]);
+    b = AS_BYTES(argv[1]);
+    if (a->len > 0) memcpy(res->data, a->data, a->len);
+    if (b->len > 0) memcpy(res->data + a->len, b->data, b->len);
+    vm_pop_roots(vm, 2);
+    *out = val_with_taint(val_obj(res), taint);
+    return true;
+}
+
+static bool bi_bytes_xor(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 2 || !IS_BYTES(argv[0]) || !IS_BYTES(argv[1])) {
+        return vm_error(vm, "bytes_xor(a, b) expects 2 bytes buffers");
+    }
+    PbBytes *a = AS_BYTES(argv[0]);
+    PbBytes *b = AS_BYTES(argv[1]);
+    if (a->len != b->len) {
+        return vm_error(vm, "bytes_xor(): length mismatch (%zu vs %zu)", a->len, b->len);
+    }
+    uint8_t taint = argv[0].taint | argv[1].taint;
+    vm_push_root(vm, argv[0]);
+    vm_push_root(vm, argv[1]);
+    PbBytes *res = pb_bytes_new(vm, a->len, true);
+    a = AS_BYTES(argv[0]);
+    b = AS_BYTES(argv[1]);
+    size_t n = a->len, i = 0;
+    const uint8_t *pa = a->data, *pb = b->data;
+    uint8_t *po = res->data;
+    for (; i + 4 <= n; i += 4) {
+        po[i]     = pa[i]     ^ pb[i];
+        po[i + 1] = pa[i + 1] ^ pb[i + 1];
+        po[i + 2] = pa[i + 2] ^ pb[i + 2];
+        po[i + 3] = pa[i + 3] ^ pb[i + 3];
+    }
+    for (; i < n; i++) po[i] = pa[i] ^ pb[i];
+    vm_pop_roots(vm, 2);
+    *out = val_with_taint(val_obj(res), taint);
+    return true;
+}
+
+static bool bi_bytes_fill(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 2 || !IS_NUM(argv[0]) || !IS_NUM(argv[1])) {
+        return vm_error(vm, "bytes_fill(n, byte_val) expects (number, number)");
+    }
+    int64_t n = (int64_t)argv[0].as.num;
+    if (n < 0 || (uint64_t)n > (uint64_t)536870912u) {
+        return vm_error(vm, "bytes_fill(): length %lld out of range", (long long)n);
+    }
+    uint8_t bv = (uint8_t)(((int64_t)argv[1].as.num) & 0xFF);
+    PbBytes *res = pb_bytes_new(vm, (size_t)n, true);
+    if (n > 0) memset(res->data, (int)bv, (size_t)n);
+    *out = val_obj(res);
+    return true;
+}
+
+static bool bi_bytes_index_of(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 2 || !IS_BYTES(argv[0])) {
+        return vm_error(vm, "bytes_index_of(hay, needle) expects (bytes, bytes|string|byte)");
+    }
+    PbBytes *hay = AS_BYTES(argv[0]);
+    const uint8_t *nd = NULL;
+    size_t nlen = 0;
+    uint8_t single_b = 0;
+    if (IS_BYTES(argv[1])) {
+        nd = AS_BYTES(argv[1])->data;
+        nlen = AS_BYTES(argv[1])->len;
+    } else if (IS_STR(argv[1])) {
+        nd = (const uint8_t *)AS_STR(argv[1])->chars;
+        nlen = AS_STR(argv[1])->len;
+    } else if (IS_NUM(argv[1])) {
+        single_b = (uint8_t)(((int64_t)argv[1].as.num) & 0xFF);
+        nd = &single_b;
+        nlen = 1;
+    } else {
+        return vm_error(vm, "bytes_index_of(): needle must be bytes, string, or byte number");
+    }
+    if (nlen == 0) { *out = val_num(0.0); return true; }
+    if (nlen <= hay->len) {
+        uint8_t first = nd[0];
+        for (size_t i = 0; i + nlen <= hay->len; i++) {
+            if (hay->data[i] == first && (nlen == 1 || memcmp(hay->data + i, nd, nlen) == 0)) {
+                *out = val_num((double)i);
+                return true;
+            }
+        }
+    }
+    *out = val_num(-1.0);
+    return true;
+}
+
+static bool bi_bytes_to_array(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 1 || !IS_BYTES(argv[0])) {
+        return vm_error(vm, "bytes_to_array(b) expects 1 bytes buffer");
+    }
+    uint8_t taint = argv[0].taint;
+    vm_push_root(vm, argv[0]);
+    PbBytes *b = AS_BYTES(argv[0]);
+    PbArray *arr = pb_array_new(vm, b->len);
+    vm_push_root(vm, val_obj(arr));
+    b = AS_BYTES(argv[0]);
+    for (size_t i = 0; i < b->len; i++) {
+        PbValue v = val_num((double)b->data[i]);
+        v.taint = taint;
+        pb_array_push(vm, arr, v);
+    }
+    vm_pop_roots(vm, 2);
+    *out = val_with_taint(val_obj(arr), taint);
+    return true;
+}
+
+/* ---- Expanded Zero-Copy `f64buf_*` Vector & Matrix Kernels (v5.8.0) ---- */
+
+static bool bi_f64buf_from_array(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 1) return vm_error(vm, "f64buf_from_array(arr) expects 1 array");
+    if (IS_F64BUF(argv[0])) {
+        vm_push_root(vm, argv[0]);
+        PbF64Buf *src = AS_F64BUF(argv[0]);
+        PbF64Buf *dst = pb_f64buf_new(vm, src->len, true);
+        src = AS_F64BUF(argv[0]);
+        if (src->len > 0) memcpy(dst->data, src->data, src->len * sizeof(double));
+        vm_pop_roots(vm, 1);
+        *out = val_obj(dst);
+        return true;
+    }
+    if (!IS_ARRAY(argv[0])) return vm_error(vm, "f64buf_from_array(arr) expects a numeric array");
+    vm_push_root(vm, argv[0]);
+    PbArray *arr = AS_ARRAY(argv[0]);
+    PbF64Buf *dst = pb_f64buf_new(vm, arr->len, true);
+    arr = AS_ARRAY(argv[0]);
+    for (size_t i = 0; i < arr->len; i++) {
+        if (!IS_NUM(arr->items[i])) {
+            vm_pop_roots(vm, 1);
+            return vm_error(vm, "f64buf_from_array(): element %zu is not a number", i);
+        }
+        dst->data[i] = arr->items[i].as.num;
+    }
+    vm_pop_roots(vm, 1);
+    *out = val_obj(dst);
+    return true;
+}
+
+static bool bi_f64buf_to_array(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 1 || !IS_F64BUF(argv[0])) {
+        return vm_error(vm, "f64buf_to_array(buf) expects 1 f64buf");
+    }
+    vm_push_root(vm, argv[0]);
+    PbF64Buf *b = AS_F64BUF(argv[0]);
+    PbArray *arr = pb_array_new(vm, b->len);
+    vm_push_root(vm, val_obj(arr));
+    b = AS_F64BUF(argv[0]);
+    for (size_t i = 0; i < b->len; i++) {
+        pb_array_push(vm, arr, val_num(b->data[i]));
+    }
+    vm_pop_roots(vm, 2);
+    *out = val_obj(arr);
+    return true;
+}
+
+static bool zr_f64buf_binop(PbVM *vm, int argc, PbValue *argv, int op_kind, const char *fn_name, PbValue *out) {
+    if (argc != 2 || !IS_F64BUF(argv[0]) || !IS_F64BUF(argv[1])) {
+        return vm_error(vm, "%s(a, b) expects 2 f64bufs", fn_name);
+    }
+    PbF64Buf *a = AS_F64BUF(argv[0]);
+    PbF64Buf *b = AS_F64BUF(argv[1]);
+    if (a->len != b->len) {
+        return vm_error(vm, "%s(): length mismatch (%zu vs %zu)", fn_name, a->len, b->len);
+    }
+    vm_push_root(vm, argv[0]);
+    vm_push_root(vm, argv[1]);
+    PbF64Buf *res = pb_f64buf_new(vm, a->len, true);
+    a = AS_F64BUF(argv[0]);
+    b = AS_F64BUF(argv[1]);
+    const double *pa = a->data, *pb = b->data;
+    double *po = res->data;
+    size_t n = a->len, i = 0;
+    if (op_kind == 0) {
+        for (; i + 4 <= n; i += 4) {
+            po[i]     = pa[i]     + pb[i];
+            po[i + 1] = pa[i + 1] + pb[i + 1];
+            po[i + 2] = pa[i + 2] + pb[i + 2];
+            po[i + 3] = pa[i + 3] + pb[i + 3];
+        }
+        for (; i < n; i++) po[i] = pa[i] + pb[i];
+    } else if (op_kind == 1) {
+        for (; i + 4 <= n; i += 4) {
+            po[i]     = pa[i]     - pb[i];
+            po[i + 1] = pa[i + 1] - pb[i + 1];
+            po[i + 2] = pa[i + 2] - pb[i + 2];
+            po[i + 3] = pa[i + 3] - pb[i + 3];
+        }
+        for (; i < n; i++) po[i] = pa[i] - pb[i];
+    } else {
+        for (; i + 4 <= n; i += 4) {
+            po[i]     = pa[i]     * pb[i];
+            po[i + 1] = pa[i + 1] * pb[i + 1];
+            po[i + 2] = pa[i + 2] * pb[i + 2];
+            po[i + 3] = pa[i + 3] * pb[i + 3];
+        }
+        for (; i < n; i++) po[i] = pa[i] * pb[i];
+    }
+    vm_pop_roots(vm, 2);
+    *out = val_obj(res);
+    return true;
+}
+
+static bool bi_f64buf_add(PbVM *vm, int argc, PbValue *argv, PbValue *out) { return zr_f64buf_binop(vm, argc, argv, 0, "f64buf_add", out); }
+static bool bi_f64buf_sub(PbVM *vm, int argc, PbValue *argv, PbValue *out) { return zr_f64buf_binop(vm, argc, argv, 1, "f64buf_sub", out); }
+static bool bi_f64buf_mul(PbVM *vm, int argc, PbValue *argv, PbValue *out) { return zr_f64buf_binop(vm, argc, argv, 2, "f64buf_mul", out); }
+
+static bool bi_f64buf_scale(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 2 || !IS_F64BUF(argv[0]) || !IS_NUM(argv[1])) {
+        return vm_error(vm, "f64buf_scale(a, s) expects (f64buf, number)");
+    }
+    double s = argv[1].as.num;
+    vm_push_root(vm, argv[0]);
+    PbF64Buf *a = AS_F64BUF(argv[0]);
+    PbF64Buf *res = pb_f64buf_new(vm, a->len, true);
+    a = AS_F64BUF(argv[0]);
+    const double *pa = a->data;
+    double *po = res->data;
+    size_t n = a->len, i = 0;
+    for (; i + 4 <= n; i += 4) {
+        po[i]     = pa[i]     * s;
+        po[i + 1] = pa[i + 1] * s;
+        po[i + 2] = pa[i + 2] * s;
+        po[i + 3] = pa[i + 3] * s;
+    }
+    for (; i < n; i++) po[i] = pa[i] * s;
+    vm_pop_roots(vm, 1);
+    *out = val_obj(res);
+    return true;
+}
+
+static bool bi_f64buf_axpy(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 3 || !IS_F64BUF(argv[0]) || !IS_F64BUF(argv[1]) || !IS_NUM(argv[2])) {
+        return vm_error(vm, "f64buf_axpy(a, b, alpha) expects (f64buf, f64buf, number)");
+    }
+    PbF64Buf *a = AS_F64BUF(argv[0]);
+    PbF64Buf *b = AS_F64BUF(argv[1]);
+    if (a->len != b->len) {
+        return vm_error(vm, "f64buf_axpy(): length mismatch (%zu vs %zu)", a->len, b->len);
+    }
+    double alpha = argv[2].as.num;
+    vm_push_root(vm, argv[0]);
+    vm_push_root(vm, argv[1]);
+    PbF64Buf *res = pb_f64buf_new(vm, a->len, true);
+    a = AS_F64BUF(argv[0]);
+    b = AS_F64BUF(argv[1]);
+    const double *pa = a->data, *pb = b->data;
+    double *po = res->data;
+    size_t n = a->len, i = 0;
+    for (; i + 4 <= n; i += 4) {
+        po[i]     = pa[i]     + alpha * pb[i];
+        po[i + 1] = pa[i + 1] + alpha * pb[i + 1];
+        po[i + 2] = pa[i + 2] + alpha * pb[i + 2];
+        po[i + 3] = pa[i + 3] + alpha * pb[i + 3];
+    }
+    for (; i < n; i++) po[i] = pa[i] + alpha * pb[i];
+    vm_pop_roots(vm, 2);
+    *out = val_obj(res);
+    return true;
+}
+
+static bool bi_f64buf_norm(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 1 || !IS_F64BUF(argv[0])) {
+        return vm_error(vm, "f64buf_norm(a) expects 1 f64buf");
+    }
+    PbF64Buf *a = AS_F64BUF(argv[0]);
+    const double *p = a->data;
+    size_t n = a->len, i = 0;
+    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+    for (; i + 4 <= n; i += 4) {
+        s0 += p[i]     * p[i];
+        s1 += p[i + 1] * p[i + 1];
+        s2 += p[i + 2] * p[i + 2];
+        s3 += p[i + 3] * p[i + 3];
+    }
+    double tot = (s0 + s1) + (s2 + s3);
+    for (; i < n; i++) tot += p[i] * p[i];
+    *out = val_num(sqrt(tot));
+    return true;
+}
+
+static bool bi_f64buf_cosine(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 2 || !IS_F64BUF(argv[0]) || !IS_F64BUF(argv[1])) {
+        return vm_error(vm, "f64buf_cosine(a, b) expects 2 f64bufs");
+    }
+    PbF64Buf *a = AS_F64BUF(argv[0]);
+    PbF64Buf *b = AS_F64BUF(argv[1]);
+    if (a->len != b->len) {
+        return vm_error(vm, "f64buf_cosine(): length mismatch (%zu vs %zu)", a->len, b->len);
+    }
+    const double *pa = a->data, *pb = b->data;
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < a->len; i++) {
+        double va = pa[i], vb = pb[i];
+        dot += va * vb;
+        na += va * va;
+        nb += vb * vb;
+    }
+    double denom = sqrt(na) * sqrt(nb);
+    *out = val_num(denom > 0.0 ? (dot / denom) : 0.0);
+    return true;
+}
+
+static bool bi_f64buf_softmax(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 1 || !IS_F64BUF(argv[0])) {
+        return vm_error(vm, "f64buf_softmax(a) expects 1 f64buf");
+    }
+    vm_push_root(vm, argv[0]);
+    PbF64Buf *a = AS_F64BUF(argv[0]);
+    size_t n = a->len;
+    PbF64Buf *res = pb_f64buf_new(vm, n, true);
+    a = AS_F64BUF(argv[0]);
+    if (n > 0) {
+        const double *pa = a->data;
+        double *po = res->data;
+        double mx = pa[0];
+        for (size_t i = 1; i < n; i++) {
+            if (pa[i] > mx) mx = pa[i];
+        }
+        double sum = 0.0;
+        for (size_t i = 0; i < n; i++) {
+            double e = exp(pa[i] - mx);
+            po[i] = e;
+            sum += e;
+        }
+        if (sum > 0.0) {
+            double inv = 1.0 / sum;
+            for (size_t i = 0; i < n; i++) po[i] *= inv;
+        }
+    }
+    vm_pop_roots(vm, 1);
+    *out = val_obj(res);
+    return true;
+}
+
+static bool bi_f64buf_rms_norm(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc < 1 || argc > 2 || !IS_F64BUF(argv[0]) || (argc == 2 && !IS_NUM(argv[1]))) {
+        return vm_error(vm, "f64buf_rms_norm(a[, eps]) expects (f64buf[, number])");
+    }
+    double eps = (argc == 2) ? argv[1].as.num : 1e-6;
+    if (eps < 0.0) eps = 1e-6;
+    vm_push_root(vm, argv[0]);
+    PbF64Buf *a = AS_F64BUF(argv[0]);
+    size_t n = a->len;
+    PbF64Buf *res = pb_f64buf_new(vm, n, true);
+    a = AS_F64BUF(argv[0]);
+    if (n > 0) {
+        const double *pa = a->data;
+        double *po = res->data;
+        double sq = 0.0;
+        for (size_t i = 0; i < n; i++) sq += pa[i] * pa[i];
+        double inv_rms = 1.0 / sqrt((sq / (double)n) + eps);
+        for (size_t i = 0; i < n; i++) po[i] = pa[i] * inv_rms;
+    }
+    vm_pop_roots(vm, 1);
+    *out = val_obj(res);
+    return true;
+}
+
+static bool bi_f64buf_argmax(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 1 || !IS_F64BUF(argv[0])) {
+        return vm_error(vm, "f64buf_argmax(a) expects 1 f64buf");
+    }
+    PbF64Buf *a = AS_F64BUF(argv[0]);
+    if (a->len == 0) { *out = val_num(-1.0); return true; }
+    size_t best_i = 0;
+    double best_v = a->data[0];
+    for (size_t i = 1; i < a->len; i++) {
+        if (a->data[i] > best_v) {
+            best_v = a->data[i];
+            best_i = i;
+        }
+    }
+    *out = val_num((double)best_i);
+    return true;
+}
+
+static bool bi_f64buf_matvec(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 4 || !IS_F64BUF(argv[0]) || !IS_NUM(argv[1]) || !IS_NUM(argv[2]) || !IS_F64BUF(argv[3])) {
+        return vm_error(vm, "f64buf_matvec(mat_buf, rows, cols, x_buf) expects (f64buf, number, number, f64buf)");
+    }
+    int64_t r64 = (int64_t)argv[1].as.num;
+    int64_t c64 = (int64_t)argv[2].as.num;
+    if (r64 < 0 || c64 < 0) return vm_error(vm, "f64buf_matvec(): rows and cols must be non-negative");
+    size_t rows = (size_t)r64, cols = (size_t)c64;
+    PbF64Buf *mat = AS_F64BUF(argv[0]);
+    PbF64Buf *x = AS_F64BUF(argv[3]);
+    if (cols > 0 && rows > SIZE_MAX / cols) return vm_error(vm, "f64buf_matvec(): dimensions overflow");
+    if (mat->len < rows * cols) {
+        return vm_error(vm, "f64buf_matvec(): matrix buffer too small (%zu < %zu)", mat->len, rows * cols);
+    }
+    if (x->len != cols) {
+        return vm_error(vm, "f64buf_matvec(): vector length mismatch (%zu != %zu)", x->len, cols);
+    }
+    vm_push_root(vm, argv[0]);
+    vm_push_root(vm, argv[3]);
+    PbF64Buf *res = pb_f64buf_new(vm, rows, true);
+    mat = AS_F64BUF(argv[0]);
+    x = AS_F64BUF(argv[3]);
+    const double *pm = mat->data;
+    const double *px = x->data;
+    double *po = res->data;
+    for (size_t r = 0; r < rows; r++) {
+        const double *rowp = pm + r * cols;
+        size_t c = 0;
+        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        for (; c + 4 <= cols; c += 4) {
+            s0 += rowp[c]     * px[c];
+            s1 += rowp[c + 1] * px[c + 1];
+            s2 += rowp[c + 2] * px[c + 2];
+            s3 += rowp[c + 3] * px[c + 3];
+        }
+        double acc = (s0 + s1) + (s2 + s3);
+        for (; c < cols; c++) acc += rowp[c] * px[c];
+        po[r] = acc;
+    }
+    vm_pop_roots(vm, 2);
+    *out = val_obj(res);
+    return true;
+}
+
+/* ---- Native BitNet b1.58 Zero-Multiply Ternary Kernels (v5.8.0) ---- */
+
+static bool bi_bitnet_pack_ternary(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 3 && argc != 1) {
+        return vm_error(vm, "bitnet_pack_ternary(weights, rows, cols) expects (array|f64buf, rows, cols)");
+    }
+    size_t rows = 0, cols = 0;
+    bool is_2d = false;
+    if (argc == 1) {
+        if (!IS_ARRAY(argv[0])) {
+            return vm_error(vm, "bitnet_pack_ternary(weights_2d) with 1 arg expects a 2D array");
+        }
+        PbArray *outer = AS_ARRAY(argv[0]);
+        rows = outer->len;
+        if (rows > 0) {
+            if (!IS_ARRAY(outer->items[0])) {
+                return vm_error(vm, "bitnet_pack_ternary(weights_2d): row 0 is not an array");
+            }
+            cols = AS_ARRAY(outer->items[0])->len;
+            is_2d = true;
+        }
+    } else {
+        if (!IS_NUM(argv[1]) || !IS_NUM(argv[2])) {
+            return vm_error(vm, "bitnet_pack_ternary(weights, rows, cols): rows and cols must be numbers");
+        }
+        int64_t r64 = (int64_t)argv[1].as.num;
+        int64_t c64 = (int64_t)argv[2].as.num;
+        if (r64 < 0 || c64 < 0) return vm_error(vm, "bitnet_pack_ternary(): rows and cols must be non-negative");
+        rows = (size_t)r64;
+        cols = (size_t)c64;
+        if (IS_ARRAY(argv[0]) && AS_ARRAY(argv[0])->len > 0 && IS_ARRAY(AS_ARRAY(argv[0])->items[0])) {
+            is_2d = true;
+        }
+    }
+    if (cols > 0 && rows > (size_t)67108864u / cols) {
+        return vm_error(vm, "bitnet_pack_ternary(): matrix dimensions too large");
+    }
+    size_t total = rows * cols;
+    double *flat = NULL;
+    bool free_flat = false;
+    if (IS_F64BUF(argv[0])) {
+        PbF64Buf *fb = AS_F64BUF(argv[0]);
+        if (fb->len < total) {
+            return vm_error(vm, "bitnet_pack_ternary(): f64buf length %zu < %zu", fb->len, total);
+        }
+        flat = fb->data;
+    } else if (IS_ARRAY(argv[0])) {
+        PbArray *arr = AS_ARRAY(argv[0]);
+        if (total > 0) {
+            flat = (double *)zr_xmalloc(total * sizeof(double));
+            free_flat = true;
+            if (is_2d) {
+                if (arr->len != rows) {
+                    free(flat);
+                    return vm_error(vm, "bitnet_pack_ternary(): row count mismatch (%zu != %zu)", arr->len, rows);
+                }
+                for (size_t r = 0; r < rows; r++) {
+                    if (!IS_ARRAY(arr->items[r]) || AS_ARRAY(arr->items[r])->len != cols) {
+                        free(flat);
+                        return vm_error(vm, "bitnet_pack_ternary(): row %zu length mismatch", r);
+                    }
+                    PbArray *row = AS_ARRAY(arr->items[r]);
+                    for (size_t c = 0; c < cols; c++) {
+                        if (!IS_NUM(row->items[c])) {
+                            free(flat);
+                            return vm_error(vm, "bitnet_pack_ternary(): weight[%zu][%zu] is not numeric", r, c);
+                        }
+                        flat[r * cols + c] = row->items[c].as.num;
+                    }
+                }
+            } else {
+                if (arr->len < total) {
+                    free(flat);
+                    return vm_error(vm, "bitnet_pack_ternary(): flat array length %zu < %zu", arr->len, total);
+                }
+                for (size_t i = 0; i < total; i++) {
+                    if (!IS_NUM(arr->items[i])) {
+                        free(flat);
+                        return vm_error(vm, "bitnet_pack_ternary(): element %zu is not numeric", i);
+                    }
+                    flat[i] = arr->items[i].as.num;
+                }
+            }
+        }
+    } else {
+        return vm_error(vm, "bitnet_pack_ternary(): weights must be a 2D array, flat array, or f64buf");
+    }
+
+    double sum_abs = 0.0;
+    for (size_t i = 0; i < total; i++) sum_abs += fabs(flat[i]);
+    double gamma = (total > 0) ? (sum_abs / (double)total) : 0.0;
+
+    size_t packed_len = (total + 3u) / 4u;
+    vm_push_root(vm, argv[0]);
+    PbBytes *packed = pb_bytes_new(vm, packed_len, true);
+    vm_push_root(vm, val_obj(packed));
+    if (!free_flat && IS_F64BUF(argv[0])) flat = AS_F64BUF(argv[0])->data;
+
+    uint64_t nnz = 0;
+    if (gamma > 1e-12 && total > 0) {
+        double inv_gamma = 1.0 / (gamma + 1e-12);
+        uint8_t *dst = packed->data;
+        for (size_t i = 0; i < total; i++) {
+            double sc = flat[i] * inv_gamma;
+            uint8_t code = 0u;
+            if (sc >= 0.5) { code = 1u; nnz++; }
+            else if (sc <= -0.5) { code = 2u; nnz++; }
+            if (code != 0u) {
+                dst[i >> 2] |= (uint8_t)(code << ((i & 3u) * 2u));
+            }
+        }
+    }
+    if (free_flat) free(flat);
+
+    double sparsity = (total > 0) ? (1.0 - ((double)nnz / (double)total)) : 0.0;
+    PbMap *res = pb_map_new_raw(vm, 8);
+    vm_push_root(vm, val_obj(res));
+    pb_map_set_cstr(vm, res, "rows", val_num((double)rows));
+    pb_map_set_cstr(vm, res, "cols", val_num((double)cols));
+    pb_map_set_cstr(vm, res, "gamma", val_num(gamma));
+    pb_map_set_cstr(vm, res, "packed", val_obj(packed));
+    pb_map_set_cstr(vm, res, "nnz", val_num((double)nnz));
+    pb_map_set_cstr(vm, res, "sparsity", val_num(sparsity));
+    vm_pop_roots(vm, 3);
+    *out = val_obj(res);
+    return true;
+}
+
+static bool bi_bitnet_matvec(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 2 || !IS_MAP(argv[0]) || (!IS_ARRAY(argv[1]) && !IS_F64BUF(argv[1]))) {
+        return vm_error(vm, "bitnet_matvec(packed_map, x) expects (map, array|f64buf)");
+    }
+    PbMap *pm = AS_MAP(argv[0]);
+    PbValue v_rows = val_nil(), v_cols = val_nil(), v_gamma = val_nil(), v_packed = val_nil();
+    if (!pb_map_get_cstr(pm, "rows", &v_rows) || !IS_NUM(v_rows) ||
+        !pb_map_get_cstr(pm, "cols", &v_cols) || !IS_NUM(v_cols) ||
+        !pb_map_get_cstr(pm, "gamma", &v_gamma) || !IS_NUM(v_gamma) ||
+        !pb_map_get_cstr(pm, "packed", &v_packed) || !IS_BYTES(v_packed)) {
+        return vm_error(vm, "bitnet_matvec(): invalid packed_map (requires rows, cols, gamma, packed bytes)");
+    }
+    int64_t r64 = (int64_t)v_rows.as.num;
+    int64_t c64 = (int64_t)v_cols.as.num;
+    if (r64 < 0 || c64 < 0) return vm_error(vm, "bitnet_matvec(): invalid negative dimensions");
+    size_t rows = (size_t)r64, cols = (size_t)c64;
+    double gamma = v_gamma.as.num;
+    PbBytes *packed_obj = AS_BYTES(v_packed);
+    size_t need_bytes = (rows * cols + 3u) / 4u;
+    if (packed_obj->len < need_bytes) {
+        return vm_error(vm, "bitnet_matvec(): packed bytes too short (%zu < %zu)", packed_obj->len, need_bytes);
+    }
+
+    double stack_x[512];
+    const double *x_ptr = NULL;
+    double *heap_x = NULL;
+    if (IS_F64BUF(argv[1])) {
+        PbF64Buf *xf = AS_F64BUF(argv[1]);
+        if (xf->len != cols) {
+            return vm_error(vm, "bitnet_matvec(): input vector length %zu != cols %zu", xf->len, cols);
+        }
+        x_ptr = xf->data;
+    } else {
+        PbArray *xa = AS_ARRAY(argv[1]);
+        if (xa->len != cols) {
+            return vm_error(vm, "bitnet_matvec(): input array length %zu != cols %zu", xa->len, cols);
+        }
+        double *dst_x = (cols <= 512u) ? stack_x : (heap_x = (double *)zr_xmalloc((cols ? cols : 1u) * sizeof(double)));
+        for (size_t i = 0; i < cols; i++) {
+            if (!IS_NUM(xa->items[i])) {
+                free(heap_x);
+                return vm_error(vm, "bitnet_matvec(): x[%zu] is not a number", i);
+            }
+            dst_x[i] = xa->items[i].as.num;
+        }
+        x_ptr = dst_x;
+    }
+
+    double stack_y[512];
+    double *heap_y = NULL;
+    double *y_buf = (rows <= 512u) ? stack_y : (heap_y = (double *)zr_xmalloc((rows ? rows : 1u) * sizeof(double)));
+
+    const uint8_t *pbytes = packed_obj->data;
+    uint64_t add_ops = 0;
+    uint64_t sub_ops = 0;
+
+    /* Pure zero-multiply ternary inner loop: ONLY additions and subtractions */
+    for (size_t r = 0; r < rows; r++) {
+        double acc = 0.0;
+        size_t base = r * cols;
+        size_t c = 0;
+        while (c < cols && ((base + c) & 3u) != 0u) {
+            size_t idx = base + c;
+            uint8_t code = (pbytes[idx >> 2] >> ((idx & 3u) * 2u)) & 3u;
+            if (code == 1u) { acc += x_ptr[c]; add_ops++; }
+            else if (code == 2u) { acc -= x_ptr[c]; sub_ops++; }
+            c++;
+        }
+        while (c + 4u <= cols) {
+            uint8_t byte = pbytes[(base + c) >> 2];
+            if (byte != 0u) {
+                uint8_t t0 = byte & 3u;
+                uint8_t t1 = (byte >> 2) & 3u;
+                uint8_t t2 = (byte >> 4) & 3u;
+                uint8_t t3 = (byte >> 6) & 3u;
+                if (t0 == 1u) { acc += x_ptr[c];     add_ops++; }
+                else if (t0 == 2u) { acc -= x_ptr[c];     sub_ops++; }
+                if (t1 == 1u) { acc += x_ptr[c + 1]; add_ops++; }
+                else if (t1 == 2u) { acc -= x_ptr[c + 1]; sub_ops++; }
+                if (t2 == 1u) { acc += x_ptr[c + 2]; add_ops++; }
+                else if (t2 == 2u) { acc -= x_ptr[c + 2]; sub_ops++; }
+                if (t3 == 1u) { acc += x_ptr[c + 3]; add_ops++; }
+                else if (t3 == 2u) { acc -= x_ptr[c + 3]; sub_ops++; }
+            }
+            c += 4u;
+        }
+        for (; c < cols; c++) {
+            size_t idx = base + c;
+            uint8_t code = (pbytes[idx >> 2] >> ((idx & 3u) * 2u)) & 3u;
+            if (code == 1u) { acc += x_ptr[c]; add_ops++; }
+            else if (code == 2u) { acc -= x_ptr[c]; sub_ops++; }
+        }
+        y_buf[r] = acc * gamma;
+    }
+
+    free(heap_x);
+
+    PbArray *out_arr = pb_array_new(vm, rows);
+    vm_push_root(vm, val_obj(out_arr));
+    for (size_t r = 0; r < rows; r++) pb_array_push(vm, out_arr, val_num(y_buf[r]));
+    free(heap_y);
+
+    PbMap *res = pb_map_new_raw(vm, 6);
+    vm_push_root(vm, val_obj(res));
+    pb_map_set_cstr(vm, res, "out", val_obj(out_arr));
+    pb_map_set_cstr(vm, res, "mul_ops", val_num(0.0));
+    pb_map_set_cstr(vm, res, "add_ops", val_num((double)add_ops));
+    pb_map_set_cstr(vm, res, "sub_ops", val_num((double)sub_ops));
+    vm_pop_roots(vm, 2);
+    *out = val_obj(res);
+    return true;
+}
+
 /* ============================================================================
  * 2. VM-Level Taint Tracking (`TAINT_SECRET`, `TAINT_PII`)
  * ============================================================================ */

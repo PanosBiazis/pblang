@@ -2,12 +2,12 @@
 
 <img src="assets/brand/icon.svg" width="96" height="96" alt="PBLang icon" />
 
-# PBLang `5.7.0`
+# PBLang `5.8.0`
 
 **Self-Hosting, Zero-Dependency Universal Programming Language (`.sapp`)**  
 *One clean language from `8-bit` MCUs and bare-metal `Ring-0` OS kernels to Desktop, Mobile, Web, AI & Quantum (`Q0 → Q3`).*
 
-[![Release](https://img.shields.io/badge/release-v5.7.0-0A84FF?style=for-the-badge)](https://github.com/PanosBiazis/pblang/releases/tag/v5.7.0)
+[![Release](https://img.shields.io/badge/release-v5.8.0-0A84FF?style=for-the-badge)](https://github.com/PanosBiazis/pblang/releases/tag/v5.8.0)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0_%2B_NOTICE-2EA043?style=for-the-badge)](LICENSE)
 [![Cheat Sheet](https://img.shields.io/badge/Cheat_Sheet-Humans_%26_LLMs-10B981?style=for-the-badge)](CHEATSHEET.md)
 [![Targets](https://img.shields.io/badge/Targets-64%2F32%2F16%2F8--bit_%7C_Mobile_%7C_WASM_%7C_Ring--0-8A2BE2?style=for-the-badge)](#universal-target-matrix)
@@ -32,15 +32,17 @@ Write `.sapp` once and run it on the native VM/JIT, compile it ahead-of-time (`-
 Download a standalone `pblang` executable from [GitHub Releases](https://github.com/PanosBiazis/pblang/releases/latest) (no Rust or external toolchain required):
 
 ```bash
-# 1. Verify installation
+# 1. Verify installation & inspect hardware/SIMD capabilities
 pblang --version
+pblang doctor --json
 
 # 2. Run inline or start the interactive REPL
-pblang -e 'println("Hello from PBLang 5.5.0!");'
+pblang -e 'println("Hello from PBLang 5.8.0!");'
 pblang repl
 
-# 3. Type-check, run, test, or compile a .sapp program
+# 3. Type-check, lint, run, test, or compile a .sapp program
 pblang check app.sapp
+pblang lint app.sapp
 pblang run app.sapp --sandbox
 pblang test tests/
 pblang build app.sapp -o app --aot-native
@@ -56,27 +58,25 @@ Pure-`PBLang` compiler driver (`tools/pbc.sapp`) is also included for self-hoste
 
 ```pblang
 // 1. Variables, arrays & maps (maps ALWAYS use map{ ... }!)
-let name = "PBLang";
+let name = str_replace("PBLang-5.8", "-", " ");
 let nums = [1, 2, 3];
 push(nums, 4);
 let cfg = map{ host: "127.0.0.1", port: 8080, tls: true };
 
-// 2. Functions, closures & word-based boolean operators (and / or / not)
-fn clamp(v, lo, hi) {
-    if v < lo { return lo; }
-    if v > hi { return hi; }
-    return v;
-}
+// 2. Native ergonomic helpers & word-based boolean operators (and / or / not)
+let port = map_get(cfg, "port", 443);
+let clipped = num_clamp(port, 1024, 65535);
 
-// 3. Expression-form try / catch & standard library imports
-let M = import("stdlib:math.sapp");
+// 3. Unified Prelude, Universal Cross-OS Adapter & expression-form try / catch
+let Pre = import("stdlib:prelude.sapp");
+let Uda = import("stdlib:os/universal_device_adapter.sapp");
 let text = try fs_read("data.txt") catch "fallback";
 if map_has(cfg, "tls") and not (len(text) == 0) {
-    println(name + " -> " + str(clamp(M.abs(-42), 0, 100)));
+    println(name + " [" + Uda.uda_detect_os()["os_family"] + "] -> " + Pre.fmt_bytes(clipped));
 }
 ```
 
-**Top 4 LLM / Human Rules:** Use `map{ ... }` for maps (never bare `{}`), use `and`/`or`/`not` (never `&&`/`||`/`!`), avoid reserved keyword `pub` as a variable name, and always verify with `pblang check <file.sapp>`.
+**Top 4 LLM / Human Rules:** Use `map{ ... }` for maps (never bare `{}`), use `and`/`or`/`not` (never `&&`/`||`/`!`), avoid reserved keyword `pub` as a variable name, and always verify with `pblang check <file.sapp>` (or `pblang lint`).
 
 ---
 
@@ -84,12 +84,13 @@ if map_has(cfg, "tls") and not (len(text) == 0) {
 
 | Domain | Highlights | Key Stdlib Modules |
 | :--- | :--- | :--- |
-| **Systems, OS & Resource Governance** | Self-hosting native `x86_64` / `ARM64` / `PE32+` AOT compilers, `@nogc` freestanding Ring-0 OS & UEFI `MorphBoot`, native FFI, and 6-tier scale-invariant RAM/hardware governor (`8-bit MCU → QPU`). | `stdlib/native/codegen_x64.sapp`, `stdlib/os/universal_resource_and_memory_governor.sapp`, `stdlib/os/morphboot_uefi_tpm2_ring0_aot.sapp` |
-| **AI, Multimodal Perception & Weights** | N-D/2D heatmaps, UI overlap & WCAG 2.1 auditing, pure-`PBLang` audio DFT, video motion/freeze/stutter auditing, code-spatial binding, deterministic AI weights programming (`patch`, `prune`, `INT8`, `LoRA`), and multimodal dataset labeling. | `stdlib/ai/multimodal_perception_nd.sapp`, `stdlib/ai/weights_programming_and_labeling.sapp`, `stdlib/onnx.sapp` |
+| **Ergonomics, Prelude & Universal OS/Device** | `475+` native builtins (`str_replace`, `chr`/`ord`, `map_get/values/merge`, `array_contains/slice/concat`, `num_clamp/lerp/round_dec`, `fs_stat/is_file/is_dir/size`, `os_pid`), unified `prelude.sapp`, `7×7` Cross-OS/Device Adapter, Levenshtein *"did you mean"* diagnostics, `pblang lint` & `doctor --json`. | `stdlib/prelude.sapp`, `stdlib/os/universal_device_adapter.sapp`, `stdlib/os/universal_resource_and_memory_governor.sapp` |
+| **Systems, OS & Resource Governance** | Self-hosting native `x86_64` / `ARM64` / `PE32+` AOT compilers, `@nogc` freestanding Ring-0 OS & UEFI `MorphBoot`, native FFI, and scale-invariant RAM/hardware governance (`8-bit MCU → QPU`). | `stdlib/native/codegen_x64.sapp`, `stdlib/os/morphboot_uefi_tpm2_ring0_aot.sapp`, `stdlib/devtools/sovereign_pure_runtime.sapp` |
+| **AI, Native BitNet b1.58, Perception & Weights** | Native zero-copy `f64buf_*` vector/softmax/RMSNorm/cosine/matvec & zero-multiply **`bitnet_pack_ternary` / `bitnet_matvec` (`mul=0`)** kernels, N-D heatmaps, WCAG 2.1, audio FFT/STFT, optical flow, AI weights programming & 6-modality DP synthetic data. | `stdlib/ai/multimodal_perception_nd.sapp`, `stdlib/ai/weights_programming_and_labeling.sapp`, `stdlib/ai/quantum_heterogeneous_perception.sapp`, `stdlib/ai/sovereign_synthetic_data_generator.sapp` |
 | **Security & Post-Quantum Crypto** | Capability `--sandbox`, taint & Trojan Source Unicode checks, constant-time `TLS 1.3` + hybrid `X25519MLKEM768` (`ML-KEM-768`), `SHA-256`/`SHA-512`, `PBSH-v1` bytecode shield, and `Ed25519` signing. | `stdlib/pqc_mlkem768.sapp`, `stdlib/tls.sapp`, `stdlib/safety_guard.sapp`, `stdlib/security/closed_source_shield.sapp` |
 | **Networking & Databases** | Native `HTTP/1.1` / `HTTP/2` / `HTTP/3` (`QUIC`, `WebTransport`, `DoH`/`DoQ`), sovereign ACID `PBDB`, plus pure-`PBLang` binary wire drivers for PostgreSQL, MSSQL, and MySQL. | `stdlib/net/http2_http3_adaptive.sapp`, `stdlib/db/sovereign_unified_db.sapp`, `stdlib/db/postgres_wire_v3.sapp` |
 | **Mathematics & Quantum (`Q0 → Q3`)** | Complete `MSC2020` symbolic CAS (`90K+` LOC), `CAD` & `CIC` proof kernel, `9D SI` dimensional analysis, statevector/Clifford/QEC quantum simulation, `OpenQASM 3.0`, and `Cirq`/`Qiskit` bridges. | `stdlib/mathematics.sapp`, `stdlib/quantum_computing.sapp`, `stdlib/quantum/reversible_qmorph_compiler.sapp` |
-| **Developer Tooling** | Built-in `pblang check`, `fmt`, `test --coverage`, `fuzz`, `prof`, `debug`, `replay`, `doc`, `lsp` (JSON-RPC 2.0), and portable `pblang.toml` / `pblang.lock` package management. | `stdlib/static_checker.sapp`, `stdlib/devtools/workspace_lsp_v42.sapp`, `stdlib/devtools/coverage_and_fuzzer.sapp` |
+| **Developer Tooling** | Built-in `pblang check`, `lint`, `fmt`, `test --coverage`, `fuzz`, `prof`, `debug`, `replay`, `doc`, `doctor --json`, `lsp` (JSON-RPC 2.0), and portable `pblang.toml` / `pblang.lock` package management. | `stdlib/static_checker.sapp`, `stdlib/compiler/builtins_list.sapp`, `stdlib/devtools/workspace_lsp_v42.sapp` |
 
 ---
 

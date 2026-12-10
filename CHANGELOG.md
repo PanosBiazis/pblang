@@ -2,6 +2,25 @@
 
 All notable changes to **PBLang** are documented in this file.
 
+## [`5.8.0`] — 2026-12-10 (Universal Language Ergonomics, Native Zero-Copy Vector & BitNet b1.58 `mul=0` Kernels, 100% Builtin-Table Sync, Levenshtein Diagnostics, `pblang lint` / `doctor --json`, Pure-`PBLang` `stdlib/prelude.sapp` & `7×7` Cross-OS/Device Adapter)
+
+- **60+ New Native Runtime Builtins (`runtime_stage3/zr_builtins_core.h`, `zr_fs_os.h`, `zr_buffers_taint_replay.h`)**:
+  - **Strings & Codepoints (10):** `str_replace`, `str_trim_start`, `str_trim_end`, `str_last_index_of`, `str_count`, `str_reverse` (UTF-8 aware), `str_lines`, `chr`, `ord`, `str_char_code_at`.
+  - **Maps & Arrays (12):** `map_get(m, k, default)`, `map_values`, `map_entries`, `map_merge`, `map_clone`, `array_contains`, `array_index_of`, `array_reverse`, `array_slice`, `array_concat`, `array_fill`, `array_clone`.
+  - **Math & Conversions (12):** `num_clamp`, `num_lerp`, `num_round_dec`, `num_sign`, `num_isfinite`, `num_isnan`, `num_asin`, `num_acos`, `num_atan`, `num_hypot`, `to_int`, `to_float`.
+  - **Portable Filesystem & OS (7):** `fs_stat`, `fs_is_file`, `fs_is_dir`, `fs_size`, `fs_temp_dir`, `fs_list` (alias for `fs_listdir`), `os_pid`.
+  - **Native Zero-Copy Vector, Bytes & BitNet b1.58 Kernels (20):** `f64buf_from_array`, `f64buf_to_array`, `f64buf_add`, `f64buf_sub`, `f64buf_mul`, `f64buf_scale`, `f64buf_axpy`, `f64buf_norm`, `f64buf_cosine`, `f64buf_softmax`, `f64buf_rms_norm`, `f64buf_argmax`, `f64buf_matvec`, `bytes_concat`, `bytes_xor`, `bytes_fill`, `bytes_index_of`, `bytes_to_array`, plus **`bitnet_pack_ternary`** & **`bitnet_matvec`** (exact zero-multiply ternary matvec with `mul_ops == 0`).
+- **Developer Experience, Diagnostics & Hardware Introspection**:
+  - **Levenshtein "Did You Mean" Suggestions (`zr_vm_core.h`)**: Undefined global/builtin errors automatically suggest the closest matching symbol (`distance <= 3`).
+  - **Enhanced `hardware_probe()` (`zr_fs_os.h`)**: Adds `simd_isa` (`avx2`/`sse2`/`neon`/`rvv`/`wasm_simd`/`scalar`), `endianness`, `page_size`, `pid`, `is_tty`, `temp_dir`, `device_class`, and live `zero-rust-c99-v5.8.0` runtime tag.
+  - **CLI Ergonomics (`pblang_zero_rust_vm.c`)**: Added `pblang lint` (`check --strict`), `pblang doctor --json`, and complete `pblang --help` subcommand listing.
+- **100% Static-Checker Builtin-Table Sync (`stdlib/compiler/builtins_list.sapp`, `tests/v580_builtins_sync_audit_test.sapp`)**:
+  - Eliminated all `121+` previously drifting builtins so static checking (`pblang check` / `pblang lint`) recognizes 100% of all registered VM builtins with `0` drift.
+- **Pure-`PBLang` Unified Standard Library Pillars (`stdlib/prelude.sapp`, `stdlib/os/universal_device_adapter.sapp`, `tests/v580_prelude_and_universal_adapter_test.sapp` — `20/20 PASS`, `0` External Imports)**:
+  - **`stdlib/prelude.sapp`**: Single-import Result/Option (`ok`/`err`/`unwrap_or`/`some`/`none`), safe collection/map/string/Greek-slugify/number/formatting (`fmt_fixed`, `fmt_bytes`, `fmt_duration_ms`), pipeline (`pipe_val`), and micro-benchmark (`bench_ms`) utilities.
+  - **`stdlib/os/universal_device_adapter.sapp`**: Cross-OS & cross-device adaptation across all **7 OS families** (`linux`, `entelechon`, `windows`, `macos`, `android`, `ios`, `wasi`) and **7 device classes** (`MCU_8BIT_16BIT` → `GPU_TPU_CLUSTER`, `49/49` verified Zero-OOM cross-matrix with Fail-Closed traversal/NUL guards).
+- **CI & Docs Synchronization**: Updated `.github/workflows/ci.yml` (`--expected-version 5.8.0` + v5.5–v5.8 test suites), `CHEATSHEET.md` (`ffi_load`, `fs_listdir`, new builtins), `README.md`, `SECURITY.md`, `CITATION.cff`, `pblang.toml`, `Cargo.toml`, and `editors/vscode/package.json`.
+
 ## [`5.7.0`] — 2026-12-06 (100% Pure-`PBLang` Quantum & Heterogeneous Computing Human+AI Perception + Sovereign Privacy-First Universal Synthetic Data Generator for ALL Modalities — `40/40 PASS`)
 
 - **Quantum & Heterogeneous Computing Human+AI Perception (`stdlib/ai/quantum_heterogeneous_perception.sapp`, `tests/quantum_heterogeneous_perception_test.sapp`, `20/20 PASS`, `0` External Imports)**:
