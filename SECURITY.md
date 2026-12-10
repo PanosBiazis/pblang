@@ -1,28 +1,29 @@
-# Security & Privacy Policy (`PBLang 5.9.0`)
+# Security & Privacy Policy (`PBLang 5.10.0`)
 
 ## Supported Versions
 
 | Version | Channel | Supported | Security Updates |
 | :--- | :--- | :--- | :--- |
-| **`5.9.x`** | **`stable`** | ✅ **Yes** | Active support — **100% Pure-`PBLang` Embedded Omni-Polyglot (`146` families / `71` zero-subprocess native engines + 10+ language Transpiler-to-Pure-`PBLang` + Pure-`PBLang` Compliance Auditor)**, **Pure-`PBLang` CLI Tools (`tools/pbdoctor.sapp`, `tools/pblint.sapp`, `tools/pbbench.sapp`) & Stage-4 Zero-C Runtime (`stdlib/devtools/sovereign_pure_runtime.sapp`)**, **Zero-Import Pure Builtins (`stdlib/runtime/pure_pblang_builtins.sapp`)**, **Sovereign BitNet/Tensor (`stdlib/ai/sovereign_bitnet_tensor.sapp`) & Collections (`stdlib/collections/sovereign_collections.sapp`)**, **Prelude v5.9 & `7×8` Cross-OS/Device Adapter (`56/56` Zero-OOM)**, plus all `5.8` PQC/Sandbox/Taint protections |
-| `5.8.x` | `maintenance` | ✅ Yes | Previous `5.8` Ergonomics, BitNet & Prelude series; upgrade to `5.9.0` recommended |
-| `5.7.x` | `maintenance` | ✅ Yes | Previous `5.7` Quantum Perception & Synthetic Data series; upgrade to `5.9.0` recommended |
-| `5.6.x` | `maintenance` | ✅ Yes | Previous `5.6` High-Performance Perception & Weights series; upgrade to `5.9.0` recommended |
-| `5.5.x` | `maintenance` | ✅ Yes | Previous `5.5` Multimodal Perception & Weights series; upgrade to `5.9.0` recommended |
-| `5.4.x` | `maintenance` | ✅ Yes | Previous `5.4` Universal RAM Governor & Stage-4 Pure Runtime series; upgrade to `5.9.0` recommended |
-| `5.3.x` | `maintenance` | ✅ Yes | Previous `5.3` Quantum-Native `Q-MORPH` & Physics-Bound Crypto release; upgrade to `5.9.0` recommended |
-| `5.2.x` | `maintenance` | ✅ Yes | Previous `5.2` Post-Transformer release; upgrade to `5.9.0` recommended |
-| `5.1.x` | `maintenance` | ✅ Yes | Previous `5.1` pure-microkernel release; upgrade to `5.9.0` recommended |
-| `5.0.x` | `maintenance` | ✅ Yes | Sovereign `5.0` series; upgrade to `5.9.0` recommended |
-| `4.0.x – 4.2.x` | `maintenance` | ⚠️ Security fixes only | `4.x` Dual-Lock / Closed-Shield series; upgrade to `5.9.0` recommended |
-| `2.0.x – 3.0.x` | `legacy` | ❌ No | Superseded by `5.9.0` |
+| **`5.10.x`** | **`stable`** | ✅ **Yes** | Active support — **100% Pure-`PBLang` Embedded Omni-Polyglot v2 (`147` families / `78` zero-subprocess native engines + 15+ language Batch Transpiler-to-Pure-`PBLang` + `verify_transpiled_pblang`)**, **Zero-Import UI Icon/Theme Kit (`stdlib/ui/sovereign_icon_theme_kit.sapp`, Fail-Closed `.pbicon` anti-XSS/traversal) & Linear Algebra/DSP (`stdlib/math/sovereign_signal_linear_algebra.sapp`)**, **Built-In Emulated Universal Release Verifier (`tools/verify_universal_release_emulated.sapp`)**, Stage-4 Zero-C `version`/`bench`, plus all `5.9` PQC/Sandbox/Taint protections |
+| `5.9.x` | `maintenance` | ✅ Yes | Previous `5.9` Omni-Polyglot & Pure CLI Tools series; upgrade to `5.10.0` recommended |
+| `5.8.x` | `maintenance` | ✅ Yes | Previous `5.8` Ergonomics, BitNet & Prelude series; upgrade to `5.10.0` recommended |
+| `5.7.x` | `maintenance` | ✅ Yes | Previous `5.7` Quantum Perception & Synthetic Data series; upgrade to `5.10.0` recommended |
+| `5.6.x` | `maintenance` | ✅ Yes | Previous `5.6` High-Performance Perception & Weights series; upgrade to `5.10.0` recommended |
+| `5.5.x` | `maintenance` | ✅ Yes | Previous `5.5` Multimodal Perception & Weights series; upgrade to `5.10.0` recommended |
+| `5.4.x` | `maintenance` | ✅ Yes | Previous `5.4` Universal RAM Governor & Stage-4 Pure Runtime series; upgrade to `5.10.0` recommended |
+| `5.3.x` | `maintenance` | ✅ Yes | Previous `5.3` Quantum-Native `Q-MORPH` & Physics-Bound Crypto release; upgrade to `5.10.0` recommended |
+| `5.2.x` | `maintenance` | ✅ Yes | Previous `5.2` Post-Transformer release; upgrade to `5.10.0` recommended |
+| `5.1.x` | `maintenance` | ✅ Yes | Previous `5.1` pure-microkernel release; upgrade to `5.10.0` recommended |
+| `5.0.x` | `maintenance` | ✅ Yes | Sovereign `5.0` series; upgrade to `5.10.0` recommended |
+| `4.0.x – 4.2.x` | `maintenance` | ⚠️ Security fixes only | `4.x` Dual-Lock / Closed-Shield series; upgrade to `5.10.0` recommended |
+| `2.0.x – 3.0.x` | `legacy` | ❌ No | Superseded by `5.10.0` |
 | `< 2.0.0` | `legacy` | ❌ No | Unsupported historical series |
 
 ---
 
-## Built-In Security Architecture (`PBLang 5.9.0`)
+## Built-In Security Architecture (`PBLang 5.10.0`)
 
-PBLang `5.9.0` is engineered around **100% Pure-PBLang Sovereign Auditable Subsystems**, **Zero-Trust Capability Isolation**, **Unprivileged OS Kernel Sandboxing**, **Constant-Time & Post-Quantum Cryptography**, and **By-Default Supply-Chain & Public Privacy Hardening**:
+PBLang `5.10.0` is engineered around **100% Pure-PBLang Sovereign Auditable Subsystems**, **Zero-Trust Capability Isolation**, **Unprivileged OS Kernel Sandboxing**, **Constant-Time & Post-Quantum Cryptography**, and **By-Default Supply-Chain & Public Privacy Hardening**:
 
 1. **Capability-Gated Execution & Unprivileged OS Kernel Sandbox (`--sandbox`, `stdlib/vm/sovereign_pure_microkernel.sapp`, `stdlib/concurrency/green_fibers_doh_sandbox.sapp`)**:
    - `pblang run script.sapp --sandbox` permits canonicalized, symlink-free `stdlib:...` imports while denying ambient file system (`--deny-fs`), network (`--deny-net`), HTTP (`--deny-http`), SQLite, subprocess (`--deny-exec`), environment, and native FFI (`--deny-ffi`) capabilities unless explicitly granted.

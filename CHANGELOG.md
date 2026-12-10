@@ -2,6 +2,18 @@
 
 All notable changes to **PBLang** are documented in this file.
 
+## [`5.10.0`] — 2026-12-10 (100% Pure-`PBLang` Embedded Omni-Polyglot v2, Batch Transpiler-to-Pure-`PBLang`, Zero-Import UI Icon/Theme Kit & Linear Algebra/DSP Stdlib, Built-In Emulated Universal Release Verifier & Stage-4 Zero-C `version`/`bench`)
+
+- **Embedded 100% Pure-`PBLang` Omni-Polyglot v2 (`stdlib/polyglot_universal.sapp`, `stdlib/polyglot.sapp`, `tests/v5100_polyglot_batch_and_engines_test.sapp` — `28/28 PASS`)**:
+  - Expanded catalog to **147 canonical language families / 492 IDs** and **78 zero-subprocess native engines** (`+lua`, `+ruby`, `+awk`, `+powershell` safe sandbox, `+jq`/`jsonpath`, `+kotlin`, `+swift`, plus Pure-`PBLang` relational SQL `JOIN`/`GROUP BY`/`COUNT`/`SUM`/`AVG`/`MIN`/`MAX`/`ORDER BY`).
+  - Extended `transpile_to_pblang` to **15+ languages** (`+lua`, `+ruby`, `+php`, `+kotlin`, `+swift`, `+powershell`, all live-executed via `pblang eval`) and added **`transpile_project_to_pblang`** batch migrator + **`verify_transpiled_pblang`** structural/safety validator.
+- **New Zero-Import Pure-`PBLang` Stdlib Pillars (`0` External Imports, `tests/v5100_ui_icon_math_dsp_test.sapp` — `26/26 PASS`)**:
+  - **`stdlib/ui/sovereign_icon_theme_kit.sapp`**: 7 curated themes, exact WCAG 2.1 contrast (`#FFF`/`#000` = `21.0`), `.pbicon-v1` builder/recolorer/Fail-Closed XSS validator, and per-app icon override registry with JSON persistence & path traversal guard.
+  - **`stdlib/math/sovereign_signal_linear_algebra.sapp`**: Partial-pivoting LU solver & determinant (`<1e-15`), Cholesky SPD, Power Eigenvalue, Cooley-Tukey Radix-2 FFT, FIR filter, 1D Kalman sensor fusion, and bias-corrected Adam optimizer.
+- **Built-In Emulated Universal Release Verifier (`tools/verify_universal_release_emulated.sapp`) & Stage-4 Zero-C (`v5.10.0-stage4-pure`, `9/9 PASS`)**:
+  - Verifies universal multi-OS & multi-device release executables live through PBLang's own built-in Pure-`PBLang` Multi-ISA emulators (`wasm32`, `riscv64`, `z80`, `6502`, `avr8`), Native Android APK/Dalvik DEX executor, and Entelechon Foreign ABI Micro-VM Prisms (`linux_elf64`, `windows_pe32plus`, `wasm_wasi`, `android_apk`, `macOS`/`iOS` Mach-O).
+  - Upgraded **Stage-4 Zero-C / Zero-GLIBC** `stdlib/devtools/sovereign_pure_runtime.sapp` (`143,488 B` static ELF64) with `version [--json]` and `bench [iters] [--json]` (zero new C feature logic!).
+
 ## [`5.9.0`] — 2026-12-10 (100% Pure-`PBLang` Embedded Omni-Polyglot Upgrade, C-to-Pure-`PBLang` CLI Tools & Stage-4 Zero-C Runtime, Sovereign BitNet/Tensor & Collections Stdlib, Prelude v5.9 & `7×8` Cross-OS/Device Adapter)
 
 - **Embedded 100% Pure-`PBLang` Omni-Polyglot Upgrade (`stdlib/polyglot_universal.sapp`, `stdlib/polyglot.sapp`, `tests/v590_polyglot_universal_upgrade_test.sapp` — `28/28 PASS`)**:

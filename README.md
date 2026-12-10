@@ -2,12 +2,12 @@
 
 <img src="assets/brand/icon.svg" width="96" height="96" alt="PBLang icon" />
 
-# PBLang `5.9.0`
+# PBLang `5.10.0`
 
 **Self-Hosting, Zero-Dependency Universal Programming Language (`.sapp`)**  
 *One clean language from `8-bit` MCUs and bare-metal `Ring-0` OS kernels to Desktop, Mobile, Web, AI & Quantum (`Q0 → Q3`).*
 
-[![Release](https://img.shields.io/badge/release-v5.9.0-0A84FF?style=for-the-badge)](https://github.com/PanosBiazis/pblang/releases/tag/v5.9.0)
+[![Release](https://img.shields.io/badge/release-v5.10.0-0A84FF?style=for-the-badge)](https://github.com/PanosBiazis/pblang/releases/tag/v5.10.0)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0_%2B_NOTICE-2EA043?style=for-the-badge)](LICENSE)
 [![Cheat Sheet](https://img.shields.io/badge/Cheat_Sheet-Humans_%26_LLMs-10B981?style=for-the-badge)](CHEATSHEET.md)
 [![Targets](https://img.shields.io/badge/Targets-64%2F32%2F16%2F8--bit_%7C_Mobile_%7C_WASM_%7C_Ring--0-8A2BE2?style=for-the-badge)](#universal-target-matrix)
@@ -37,7 +37,7 @@ pblang --version
 pblang doctor --json
 
 # 2. Run inline or start the interactive REPL
-pblang -e 'println("Hello from PBLang 5.9.0!");'
+pblang -e 'println("Hello from PBLang 5.10.0!");'
 pblang repl
 
 # 3. Type-check, lint, run, test, benchmark, or compile a .sapp program
@@ -49,7 +49,7 @@ pblang run tools/pbbench.sapp -- --self
 pblang build app.sapp -o app --aot-native
 ```
 
-Pure-`PBLang` compiler driver (`tools/pbc.sapp`), pure CLI tools (`tools/pbdoctor.sapp`, `tools/pblint.sapp`, `tools/pbbench.sapp`), Stage-4 Zero-C self-hosted runtime (`stdlib/devtools/sovereign_pure_runtime.sapp`), and universal cross-bundler (`tools/build_universal_devices.sapp`) are all included.
+Pure-`PBLang` compiler driver (`tools/pbc.sapp`), pure CLI tools (`tools/pbdoctor.sapp`, `tools/pblint.sapp`, `tools/pbbench.sapp`), Stage-4 Zero-C self-hosted runtime (`stdlib/devtools/sovereign_pure_runtime.sapp`), built-in emulated release verifier (`tools/verify_universal_release_emulated.sapp`), and universal cross-bundler (`tools/build_universal_devices.sapp`) are all included.
 
 ---
 
@@ -59,7 +59,7 @@ Pure-`PBLang` compiler driver (`tools/pbc.sapp`), pure CLI tools (`tools/pbdocto
 
 ```pblang
 // 1. Variables, arrays & maps (maps ALWAYS use map{ ... }!)
-let name = str_replace("PBLang-5.9", "-", " ");
+let name = str_replace("PBLang-5.10", "-", " ");
 let nums = [1, 2, 3];
 push(nums, 4);
 let cfg = map{ host: "127.0.0.1", port: 8080, tls: true };
