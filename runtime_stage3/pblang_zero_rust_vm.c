@@ -39,7 +39,7 @@
 #include <sys/resource.h>
 #endif
 
-#define PBLANG_ZR_VERSION_STR "pblang 5.8.0 (sovereign zero-rust runtime; compat 1.5.0)"
+#define PBLANG_ZR_VERSION_STR "pblang 5.9.0 (sovereign zero-rust runtime; compat 1.5.0)"
 
 static bool zr_stdin_is_tty(void) {
 #if defined(__wasi__)
@@ -2563,121 +2563,45 @@ static int zr_cmd_fuzz(const char *self_exe, int argc, char **argv) {
     return 0;
 }
 
+/* Thin pure-PBLang CLI tool locator (CWD, stdlib_root/.., or self_exe/..) */
+static bool zr_find_pure_tool(const char *self_exe, const char *stdlib_ov, const char *tool_rel, char out_path[4160]) {
+    out_path[0] = '\0';
+    if (zr_file_exists_reg(tool_rel)) { snprintf(out_path, 4160, "%.4090s", tool_rel); return true; }
+    PbVM probe;
+    vm_init(&probe);
+    zr_configure_vm_paths(&probe, self_exe, NULL, stdlib_ov);
+    if (probe.stdlib_root && *probe.stdlib_root) snprintf(out_path, 4160, "%.4000s/../%.120s", probe.stdlib_root, tool_rel);
+    vm_free(&probe);
+    if (out_path[0] && zr_file_exists_reg(out_path)) return true;
+    if (self_exe && *self_exe) {
+        char dir[4096];
+        zr_path_parent_dir(self_exe, dir);
+        if (dir[0]) {
+            snprintf(out_path, 4160, "%.4000s/../%.120s", dir, tool_rel);
+            if (zr_file_exists_reg(out_path)) return true;
+            snprintf(out_path, 4160, "%.4000s/%.120s", dir, tool_rel);
+            if (zr_file_exists_reg(out_path)) return true;
+        }
+    }
+    out_path[0] = '\0';
+    return false;
+}
+
+/* Thin forwarder: ALL doctor/hardware telemetry & JSON formatting live 100% in pure PBLang (tools/pbdoctor.sapp). */
 static int zr_cmd_doctor(const char *self_exe, int argc, char **argv) {
     bool json_mode = false;
     const char *stdlib_ov = NULL;
-    for (int i = 0; i < argc; i++) {
+    for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--json") == 0) json_mode = true;
         else if (strcmp(argv[i], "--stdlib") == 0 && i + 1 < argc) stdlib_ov = argv[++i];
     }
-
-    PbVM vm;
-    vm_init(&vm);
-    zr_caps_allow_all(&vm.caps);
-    zr_configure_vm_paths(&vm, self_exe, NULL, stdlib_ov);
-
-    PbValue hw = val_nil();
-    bi_hardware_probe(&vm, 0, NULL, &hw);
-    vm_push_root(&vm, hw);
-    PbValue gfxp = val_nil();
-    bi_gfxbackendprofile(&vm, 0, NULL, &gfxp);
-    vm_push_root(&vm, gfxp);
-
-    char cache_sample[4096];
-    cache_sample[0] = '\0';
-    const uint8_t probe_src[] = "doctor";
-    bool has_cache = zr_get_pbck_cache_path(probe_src, sizeof(probe_src) - 1, cache_sample);
-    char cache_dir[4096];
-    cache_dir[0] = '\0';
-    if (has_cache) zr_path_parent_dir(cache_sample, cache_dir);
-
-    char ssl_err[256] = {0}, sql_err[256] = {0};
-    bool ssl_ok = zr_ensure_openssl(ssl_err);
-    bool sql_ok = zr_ensure_sqlite(sql_err);
-#if ZR_JIT_ARCH_AVAILABLE
-    const char *jit_desc = "x86_64 SSE2 W^X native JIT + computed-goto VM";
-    bool jit_avail = true;
-#else
-    const char *jit_desc = "portable C99 interpreter + peephole superinstructions";
-    bool jit_avail = false;
-#endif
-
-    if (json_mode) {
-        PbMap *doc = pb_map_new_raw(&vm, 16);
-        vm_push_root(&vm, val_obj(doc));
-        pb_map_set_cstr(&vm, doc, "version", val_obj(pb_str_c(&vm, PBLANG_ZR_VERSION)));
-        pb_map_set_cstr(&vm, doc, "banner", val_obj(pb_str_c(&vm, PBLANG_ZR_VERSION_STR)));
-        pb_map_set_cstr(&vm, doc, "executable", self_exe ? val_obj(pb_str_c(&vm, self_exe)) : val_nil());
-        pb_map_set_cstr(&vm, doc, "stdlib_root", vm.stdlib_root ? val_obj(pb_str_c(&vm, vm.stdlib_root)) : val_nil());
-        pb_map_set_cstr(&vm, doc, "pbck_disk_cache", cache_dir[0] ? val_obj(pb_str_c(&vm, cache_dir)) : val_nil());
-        pb_map_set_cstr(&vm, doc, "builtins_count", val_num((double)vm.builtin_count));
-        pb_map_set_cstr(&vm, doc, "jit_available", val_bool(jit_avail));
-        pb_map_set_cstr(&vm, doc, "jit_engine", val_obj(pb_str_c(&vm, jit_desc)));
-        pb_map_set_cstr(&vm, doc, "tls_https_available", val_bool(ssl_ok));
-        pb_map_set_cstr(&vm, doc, "sqlite3_available", val_bool(sql_ok));
-        pb_map_set_cstr(&vm, doc, "hardware", hw);
-        pb_map_set_cstr(&vm, doc, "gfx", gfxp);
-
-        PbMap *caps = pb_map_new_raw(&vm, 12);
-        vm_push_root(&vm, val_obj(caps));
-        pb_map_set_cstr(&vm, caps, "fs", val_bool(vm.caps.allow_fs));
-        pb_map_set_cstr(&vm, caps, "net", val_bool(vm.caps.allow_net));
-        pb_map_set_cstr(&vm, caps, "http", val_bool(vm.caps.allow_http));
-        pb_map_set_cstr(&vm, caps, "sqlite", val_bool(vm.caps.allow_sqlite));
-        pb_map_set_cstr(&vm, caps, "ffi", val_bool(vm.caps.allow_ffi));
-        pb_map_set_cstr(&vm, caps, "exec", val_bool(vm.caps.allow_exec));
-        pb_map_set_cstr(&vm, caps, "gfx", val_bool(vm.caps.allow_gfx));
-        pb_map_set_cstr(&vm, caps, "spawn", val_bool(vm.caps.allow_spawn));
-        pb_map_set_cstr(&vm, caps, "env", val_bool(vm.caps.allow_env));
-        pb_map_set_cstr(&vm, doc, "capabilities", val_obj(caps));
-
-        PbValue doc_v = val_obj(doc);
-        PbValue jstr = val_nil();
-        if (bi_json_stringify(&vm, 1, &doc_v, &jstr) && is_obj_type(jstr, OBJ_STR)) {
-            printf("%s\n", AS_STR(jstr)->chars);
-        }
-        vm_pop_roots(&vm, 4);
-        vm_free(&vm);
-        return 0;
+    char doc_path[4160];
+    if (zr_find_pure_tool(self_exe, stdlib_ov, "tools/pbdoctor.sapp", doc_path)) {
+        ZrCaps dcaps; zr_caps_allow_all(&dcaps);
+        return zr_cmd_run_file(self_exe, doc_path, &dcaps, stdlib_ov, argc, argv);
     }
-
-    printf("%s\n", PBLANG_ZR_VERSION_STR);
-    printf("  executable      : %s\n", self_exe ? self_exe : "(unknown)");
-    printf("  stdlib_root     : %s\n", vm.stdlib_root ? vm.stdlib_root : "(not found)");
-    printf("  pbck_disk_cache : %s\n", cache_dir[0] ? cache_dir : "(disabled)");
-    printf("  builtins_count  : %u\n", (unsigned)vm.builtin_count);
-    printf("  jit_engine      : %s\n", jit_desc);
-#ifdef _WIN32
-    printf("  tls_https_stack : WinHTTP HTTPS + OpenSSL dynamic (%s)\n", ssl_ok ? "loaded" : "winhttp-primary");
-#else
-    printf("  tls_https_stack : OpenSSL dynamic (%s)\n", ssl_ok ? "available" : "not found");
-#endif
-    printf("  sqlite3_engine  : %s\n", sql_ok ? "available (dynamic)" : "not found");
-    if (is_obj_type(hw, OBJ_MAP)) {
-        PbValue os_v = val_nil(), arch_v = val_nil(), cores_v = val_nil(), ram_v = val_nil();
-        PbValue simd_v = val_nil(), cls_v = val_nil();
-        pb_map_get_cstr(AS_MAP(hw), "os", &os_v);
-        pb_map_get_cstr(AS_MAP(hw), "arch", &arch_v);
-        pb_map_get_cstr(AS_MAP(hw), "cpu_cores", &cores_v);
-        pb_map_get_cstr(AS_MAP(hw), "ram_total_mb", &ram_v);
-        pb_map_get_cstr(AS_MAP(hw), "simd_isa", &simd_v);
-        pb_map_get_cstr(AS_MAP(hw), "device_class", &cls_v);
-        printf("  host_platform   : %s/%s (%d cores, %.0f MiB RAM, simd=%s, class=%s)\n",
-               is_obj_type(os_v, OBJ_STR) ? AS_STR(os_v)->chars : "unknown",
-               is_obj_type(arch_v, OBJ_STR) ? AS_STR(arch_v)->chars : "unknown",
-               cores_v.tag == VAL_NUM ? (int)cores_v.as.num : 1,
-               ram_v.tag == VAL_NUM ? ram_v.as.num : 0.0,
-               is_obj_type(simd_v, OBJ_STR) ? AS_STR(simd_v)->chars : "scalar",
-               is_obj_type(cls_v, OBJ_STR) ? AS_STR(cls_v)->chars : "DESKTOP_STANDARD");
-    }
-    if (is_obj_type(gfxp, OBJ_MAP)) {
-        PbValue b_v = val_nil();
-        pb_map_get_cstr(AS_MAP(gfxp), "backend", &b_v);
-        printf("  gfx_backend     : %s\n", is_obj_type(b_v, OBJ_STR) ? AS_STR(b_v)->chars : "headless");
-    }
-
-    vm_pop_roots(&vm, 2);
-    vm_free(&vm);
+    if (json_mode) printf("{\"version\":\"%s\",\"banner\":\"%s\",\"pure_pblang_tools\":false}\n", PBLANG_ZR_VERSION, PBLANG_ZR_VERSION_STR);
+    else printf("%s (offline fallback: tools/pbdoctor.sapp not found)\n", PBLANG_ZR_VERSION_STR);
     return 0;
 }
 
@@ -2947,7 +2871,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (strcmp(sub, "doctor") == 0 || strcmp(sub, "hardware") == 0) {
-        int rc = zr_cmd_doctor(self_exe, argc - 2, argv + 2);
+        int rc = zr_cmd_doctor(self_exe, argc - 1, argv + 1);
         free(self_exe);
         return rc;
     }
@@ -3116,15 +3040,17 @@ int main(int argc, char **argv) {
         return rc;
     }
     if (strcmp(sub, "lint") == 0) {
-        int n_extra = argc - 2;
-        char **largs = (char **)zr_xmalloc((size_t)(n_extra + 2) * sizeof(char *));
-        int ln = 0;
-        largs[ln++] = (char *)"--strict";
-        for (int i = 0; i < n_extra; i++) {
-            if (strcmp(argv[2 + i], "--strict") != 0) largs[ln++] = argv[2 + i];
+        const char *stdlib_ov = NULL;
+        for (int i = 2; i + 1 < argc && strcmp(argv[i], "--") != 0; i++)
+            if (strcmp(argv[i], "--stdlib") == 0) { stdlib_ov = argv[i + 1]; break; }
+        char lint_path[4160];
+        int rc = 0;
+        if (zr_find_pure_tool(self_exe, stdlib_ov, "tools/pblint.sapp", lint_path)) {
+            ZrCaps lcaps; zr_caps_allow_all(&lcaps);
+            rc = zr_cmd_run_file(self_exe, lint_path, &lcaps, stdlib_ov, argc - 1, argv + 1);
+        } else {
+            rc = zr_cmd_check_passthrough(self_exe, argc - 2, argv + 2);
         }
-        int rc = zr_cmd_check_passthrough(self_exe, ln, largs);
-        free(largs);
         free(self_exe);
         return rc;
     }

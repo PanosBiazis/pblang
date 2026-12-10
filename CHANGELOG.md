@@ -2,6 +2,21 @@
 
 All notable changes to **PBLang** are documented in this file.
 
+## [`5.9.0`] — 2026-12-10 (100% Pure-`PBLang` Embedded Omni-Polyglot Upgrade, C-to-Pure-`PBLang` CLI Tools & Stage-4 Zero-C Runtime, Sovereign BitNet/Tensor & Collections Stdlib, Prelude v5.9 & `7×8` Cross-OS/Device Adapter)
+
+- **Embedded 100% Pure-`PBLang` Omni-Polyglot Upgrade (`stdlib/polyglot_universal.sapp`, `stdlib/polyglot.sapp`, `tests/v590_polyglot_universal_upgrade_test.sapp` — `28/28 PASS`)**:
+  - Expanded catalog to **146 canonical language families / 490 IDs (1945–2026)** and **71 zero-subprocess native Pure-`PBLang` engines** (`list_native_engines()`, including new `bitnet_dsl`).
+  - Added genuine zero-subprocess, step-bounded (`<= 10,000`) native evaluators in `eval_native`: **Mini-Python**, **Mini-JS/TypeScript**, **Mini-C/Rust/Go/Zig**, **Mini-Bash** (strict Fail-Closed command allowlist blocking destructive/network commands), **5-field Cron** parser & explainer, real structural AST/token validators (**XML/SVG**, **CSS**, **GraphQL**, **Mermaid**, **WGSL**, **Protobuf**), and **BitNet b1.58 Tensor DSL** (`mul_ops == 0`).
+  - Added **Real Transpiler-to-Pure-`PBLang`** (`transpile_to_pblang`) converting Python, JS/TS, C/C++, Rust, Go, Zig, Bash, Pascal/Delphi, Java/C#, and SQL into runnable `.sapp` code, plus **Universal Language Auto-Detector (`detect_language`)** and **Pure-`PBLang` Compliance Auditor (`audit_pure_pblang`)**.
+- **C-to-Pure-`PBLang` Migration (`-74` Net C Lines) & Enhanced Stage-4 Zero-C Runtime (`tests/v590_pure_pblang_cli_and_stage4_test.sapp` — `20/20 PASS`, `tests/stage4_pure_selfhost_runtime_test.sapp` — `9/9 PASS`)**:
+  - Migrated `pblang doctor --json` and `pblang lint` out of `runtime_stage3/pblang_zero_rust_vm.c` into 100% Pure-`PBLang` CLI tools (`tools/pbdoctor.sapp`, `tools/pblint.sapp`, plus new `tools/pbbench.sapp`), leaving only thin forwarders in the bootstrap runtime.
+  - Added `stdlib/runtime/pure_pblang_builtins.sapp` (`0` external imports, `0` C) providing standalone Pure-`PBLang` implementations of strings/maps/arrays/math/hex/FNV-1a64/path/Levenshtein *"did you mean"* and BitNet CSR (`mul=0`) for Stage-4 Zero-C and bare-metal targets.
+  - Upgraded **Stage-4 Zero-C / Zero-GLIBC** `stdlib/devtools/sovereign_pure_runtime.sapp` (`v5.9.0-stage4-pure`, `134,415 B` static ELF64) with `lint`, `doctor --json`, Levenshtein hints, and Pure-`PBLang` string/array helpers.
+- **New Pure-`PBLang` Unified Stdlib Pillars (`0` External Imports, `tests/v590_stdlib_ai_collections_test.sapp` — `24/24 PASS`)**:
+  - **`stdlib/ai/sovereign_bitnet_tensor.sapp`**: BitNet b1.58 packed + CSR (`mul=0`), INT8 symmetric quantization (`4.0×`), `f64buf_*` Softmax/RMSNorm/LayerNorm/SiLU/GELU/ReLU², Cosine/Poincaré distance, Sparse Top-K MoE gate, and ring-bounded Zero-OOM INT8 KV-Cache Attention.
+  - **`stdlib/collections/sovereign_collections.sapp`**: O(1) bounded LRU Cache (TTL + secret guard), RingBuffer, Min-Heap PriorityQueue, UTF-8/Greek Trie autocomplete, Set operations, Directed Graph with Fail-Closed cycle-detecting Kahn Topological Sort & Dijkstra shortest path.
+  - **`stdlib/prelude.sapp` (`v5.9.0`) & `stdlib/os/universal_device_adapter.sapp` (`v5.9.0`)**: Added `arr_unique/chunk/zip/flatten/range`, `s_format/split_ws`, `m_pick/omit`, `fmt_pct`, plus **8th Device Class (`MOBILE_ANDROID_IOS`)** and full **`7 OS × 8 Device = 56/56`** Zero-OOM matrix with SIMD/KV/energy budgets.
+
 ## [`5.8.0`] — 2026-12-10 (Universal Language Ergonomics, Native Zero-Copy Vector & BitNet b1.58 `mul=0` Kernels, 100% Builtin-Table Sync, Levenshtein Diagnostics, `pblang lint` / `doctor --json`, Pure-`PBLang` `stdlib/prelude.sapp` & `7×7` Cross-OS/Device Adapter)
 
 - **60+ New Native Runtime Builtins (`runtime_stage3/zr_builtins_core.h`, `zr_fs_os.h`, `zr_buffers_taint_replay.h`)**:

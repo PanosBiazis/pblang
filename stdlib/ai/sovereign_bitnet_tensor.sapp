@@ -1,0 +1,560 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/ai/sovereign_bitnet_tensor.sapp — PBLang v5.9.0 Sovereign BitNet b1.58 & Quantized Tensor Toolkit
+//
+// High-performance, Zero-OOM, 100% Pure-PBLang AI/ML & Quantized Tensor pillar usable by
+// pbAI, Noophyon, Entelechon OS, aipy, and any user AI application.
+//
+// Zero external `stdlib:` imports — works in full runtime, bare-metal, initrd, WASI,
+// and zero-stdlib environments. Leverages native `bitnet_*` and `f64buf_*` zero-copy primitives.
+
+let SBT_VERSION = "5.9.0";
+
+// ============================================================================
+// Internal Zero-Dependency Helpers
+// ============================================================================
+
+fn _sbt_to_arr(v) {
+    if is_f64buf(v) {
+        return f64buf_to_array(v);
+    }
+    if is_array(v) {
+        return v;
+    }
+    return [];
+}
+
+fn _sbt_to_buf(v) {
+    if is_f64buf(v) {
+        return v;
+    }
+    if is_array(v) {
+        return f64buf_from_array(v);
+    }
+    return f64buf_new(0);
+}
+
+fn _sbt_tanh(z) {
+    if z >= 0.0 {
+        let e = num_exp(-2.0 * z);
+        return (1.0 - e) / (1.0 + e);
+    }
+    let e = num_exp(2.0 * z);
+    return (e - 1.0) / (e + 1.0);
+}
+
+fn _sbt_sigmoid(z) {
+    if z >= 0.0 {
+        return 1.0 / (1.0 + num_exp(0.0 - z));
+    }
+    let ez = num_exp(z);
+    return ez / (1.0 + ez);
+}
+
+fn _sbt_acosh(y) {
+    if y <= 1.0 {
+        return 0.0;
+    }
+    let disc = (y * y) - 1.0;
+    if disc < 0.0 {
+        disc = 0.0;
+    }
+    return num_ln(y + num_sqrt(disc));
+}
+
+// ============================================================================
+// 1. BitNet b1.58 Ternary Layer & Native Zero-Multiply MatVec
+// ============================================================================
+
+fn sbt_pack_bitnet_layer(weights_2d, bias = nil) {
+    if not is_array(weights_2d) or len(weights_2d) == 0 {
+        return map{ ok: false, error: "weights_2d must be a non-empty 2D array" };
+    }
+    let rows = len(weights_2d);
+    if not is_array(weights_2d[0]) or len(weights_2d[0]) == 0 {
+        return map{ ok: false, error: "weights_2d rows must be non-empty arrays" };
+    }
+    let cols = len(weights_2d[0]);
+    let ri = 0;
+    while ri < rows {
+        if not is_array(weights_2d[ri]) or len(weights_2d[ri]) != cols {
+            return map{ ok: false, error: "weights_2d must have uniform row lengths" };
+        }
+        ri = ri + 1;
+    }
+
+    let clean_bias = nil;
+    if bias != nil {
+        let b_arr = _sbt_to_arr(bias);
+        if len(b_arr) != rows {
+            return map{ ok: false, error: "bias length must match weights_2d row count" };
+        }
+        clean_bias = b_arr;
+    }
+
+    // Native 2-bit ternary packing (zero-multiply bitnet_matvec backend)
+    let packed = bitnet_pack_ternary(weights_2d);
+    let gamma = packed["gamma"];
+
+    // Build sparse CSR index lists (pos_idx: +1 weights, neg_idx: -1 weights)
+    let pos_idx = [];
+    let neg_idx = [];
+    let r = 0;
+    while r < rows {
+        let row_w = weights_2d[r];
+        let p_row = [];
+        let n_row = [];
+        let c = 0;
+        while c < cols {
+            let q = 0;
+            if gamma > 0.0 {
+                q = num_clamp(num_round(row_w[c] / gamma), -1, 1);
+            }
+            if q > 0 {
+                push(p_row, c);
+            } else if q < 0 {
+                push(n_row, c);
+            }
+            c = c + 1;
+        }
+        push(pos_idx, p_row);
+        push(neg_idx, n_row);
+        r = r + 1;
+    }
+
+    return map{
+        ok: true,
+        version: SBT_VERSION,
+        rows: rows,
+        cols: cols,
+        gamma: gamma,
+        nnz: packed["nnz"],
+        sparsity: packed["sparsity"],
+        packed: packed,
+        pos_idx: pos_idx,
+        neg_idx: neg_idx,
+        bias: clean_bias
+    };
+}
+
+fn sbt_bitnet_forward(layer, x_arr) {
+    if not is_map(layer) or not map_has(layer, "packed") or layer["ok"] != true {
+        return map{ ok: false, error: "invalid BitNet layer object" };
+    }
+    let x_vec = _sbt_to_arr(x_arr);
+    if len(x_vec) != layer["cols"] {
+        return map{ ok: false, error: "input vector length does not match layer cols" };
+    }
+
+    // Native zero-multiply BitNet b1.58 matrix-vector product (mul_ops == 0)
+    let mv = bitnet_matvec(layer["packed"], x_vec);
+    let raw_out = mv["out"];
+    let out = [];
+    let bias = layer["bias"];
+    let has_bias = is_array(bias) and len(bias) == len(raw_out);
+
+    let i = 0;
+    while i < len(raw_out) {
+        let val = raw_out[i];
+        if has_bias {
+            val = val + bias[i];
+        }
+        push(out, val);
+        i = i + 1;
+    }
+
+    return map{
+        ok: true,
+        out: out,
+        add_ops: mv["add_ops"],
+        sub_ops: mv["sub_ops"],
+        mul_ops: mv["mul_ops"],
+        gamma: layer["gamma"]
+    };
+}
+
+// ============================================================================
+// 2. INT8 Symmetric Quantization (4.0x vs FP32)
+// ============================================================================
+
+fn sbt_quantize_int8(vec) {
+    let arr = _sbt_to_arr(vec);
+    let n = len(arr);
+    if n == 0 {
+        return map{
+            ok: true,
+            q: [],
+            scale: 1.0,
+            len: 0,
+            max_abs: 0.0,
+            bits: 8,
+            compression_ratio: 4.0
+        };
+    }
+
+    let max_abs = 0.0;
+    let i = 0;
+    while i < n {
+        let av = num_abs(arr[i]);
+        if av > max_abs {
+            max_abs = av;
+        }
+        i = i + 1;
+    }
+
+    let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
+    let inv_scale = 1.0 / scale;
+    let q_arr = [];
+    let j = 0;
+    while j < n {
+        let qv = num_clamp(num_round(arr[j] * inv_scale), -127, 127);
+        push(q_arr, qv);
+        j = j + 1;
+    }
+
+    return map{
+        ok: true,
+        q: q_arr,
+        scale: scale,
+        len: n,
+        max_abs: max_abs,
+        bits: 8,
+        compression_ratio: 4.0
+    };
+}
+
+fn sbt_dequantize_int8(q_obj) {
+    if not is_map(q_obj) or not map_has(q_obj, "q") or not map_has(q_obj, "scale") {
+        return [];
+    }
+    let q_arr = q_obj["q"];
+    let scale = q_obj["scale"];
+    if not is_array(q_arr) or not is_number(scale) {
+        return [];
+    }
+    let out = [];
+    let i = 0;
+    while i < len(q_arr) {
+        push(out, q_arr[i] * scale);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ============================================================================
+// 3. Core Neural & Post-Transformer Activations, Norms & Metrics (f64buf-backed)
+// ============================================================================
+
+fn sbt_softmax(logits, temp = 1.0) {
+    let buf = _sbt_to_buf(logits);
+    if len(buf) == 0 {
+        return [];
+    }
+    let eff_temp = if is_number(temp) and temp > 0.0 { temp } else { 1.0 };
+    let scaled = if eff_temp != 1.0 { f64buf_scale(buf, 1.0 / eff_temp) } else { buf };
+    let probs = f64buf_softmax(scaled);
+    return f64buf_to_array(probs);
+}
+
+fn sbt_rms_norm(vec, eps = 0.000001) {
+    let buf = _sbt_to_buf(vec);
+    if len(buf) == 0 {
+        return [];
+    }
+    let safe_eps = if is_number(eps) and eps > 0.0 { eps } else { 0.000001 };
+    let normed = f64buf_rms_norm(buf, safe_eps);
+    return f64buf_to_array(normed);
+}
+
+fn sbt_layer_norm(vec, eps = 0.000001) {
+    let buf = _sbt_to_buf(vec);
+    let n = len(buf);
+    if n == 0 {
+        return [];
+    }
+    let safe_eps = if is_number(eps) and eps > 0.0 { eps } else { 0.000001 };
+    let mean = f64buf_sum(buf) / n;
+    let var_sum = 0.0;
+    let i = 0;
+    while i < n {
+        let d = f64buf_get(buf, i) - mean;
+        var_sum = var_sum + (d * d);
+        i = i + 1;
+    }
+    let inv_std = 1.0 / num_sqrt((var_sum / n) + safe_eps);
+    let out = [];
+    let j = 0;
+    while j < n {
+        push(out, (f64buf_get(buf, j) - mean) * inv_std);
+        j = j + 1;
+    }
+    return out;
+}
+
+fn sbt_silu(vec) {
+    let arr = _sbt_to_arr(vec);
+    let out = [];
+    let i = 0;
+    while i < len(arr) {
+        let x = arr[i];
+        push(out, x * _sbt_sigmoid(x));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sbt_gelu(vec) {
+    // Hendrycks GELU approximation: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
+    let arr = _sbt_to_arr(vec);
+    let c_sqrt_2_pi = 0.7978845608028654;
+    let out = [];
+    let i = 0;
+    while i < len(arr) {
+        let x = arr[i];
+        let inner = c_sqrt_2_pi * (x + (0.044715 * x * x * x));
+        push(out, 0.5 * x * (1.0 + _sbt_tanh(inner)));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sbt_relu_sq(vec) {
+    let arr = _sbt_to_arr(vec);
+    let out = [];
+    let i = 0;
+    while i < len(arr) {
+        let x = arr[i];
+        if x > 0.0 {
+            push(out, x * x);
+        } else {
+            push(out, 0.0);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sbt_cosine_sim(a, b) {
+    let ba = _sbt_to_buf(a);
+    let bb = _sbt_to_buf(b);
+    let na = len(ba);
+    if na == 0 or na != len(bb) {
+        return 0.0;
+    }
+    let norm_a = f64buf_norm(ba);
+    let norm_b = f64buf_norm(bb);
+    if norm_a == 0.0 or norm_b == 0.0 {
+        return 0.0;
+    }
+    return f64buf_cosine(ba, bb);
+}
+
+fn sbt_poincare_dist(u, v) {
+    let bu = _sbt_to_buf(u);
+    let bv = _sbt_to_buf(v);
+    let n = len(bu);
+    if n == 0 or n != len(bv) {
+        return 0.0;
+    }
+    // Enforce strict Poincaré unit-ball bound ||x|| <= 0.99 for numerical stability
+    let max_r = 0.99;
+    let nu = f64buf_norm(bu);
+    if nu > max_r {
+        bu = f64buf_scale(bu, max_r / nu);
+    }
+    let nv = f64buf_norm(bv);
+    if nv > max_r {
+        bv = f64buf_scale(bv, max_r / nv);
+    }
+
+    let diff = f64buf_sub(bu, bv);
+    let diff_sq = f64buf_dot(diff, diff);
+    if diff_sq <= 0.0 {
+        return 0.0;
+    }
+    let u_sq = f64buf_dot(bu, bu);
+    let v_sq = f64buf_dot(bv, bv);
+    let denom = (1.0 - u_sq) * (1.0 - v_sq);
+    if denom <= 0.000000000001 {
+        denom = 0.000000000001;
+    }
+    let arg = 1.0 + ((2.0 * diff_sq) / denom);
+    return _sbt_acosh(arg);
+}
+
+// ============================================================================
+// 4. Sparse Top-K MoE Router Gate
+// ============================================================================
+
+fn sbt_top_k_gate(logits, k = 2) {
+    let arr = _sbt_to_arr(logits);
+    let n = len(arr);
+    if n == 0 {
+        return map{ ok: false, k: 0, indices: [], weights: [], weight_sum: 0.0, error: "empty logits" };
+    }
+    let eff_k = num_floor(k);
+    if eff_k < 1 { eff_k = 1; }
+    if eff_k > n { eff_k = n; }
+
+    let picked = map{};
+    let top_indices = [];
+    let top_logits = [];
+    let step = 0;
+    while step < eff_k {
+        let best_idx = -1;
+        let best_val = 0.0;
+        let j = 0;
+        while j < n {
+            let jk = str(j);
+            if not map_has(picked, jk) {
+                let v = arr[j];
+                if best_idx == -1 or v > best_val {
+                    best_idx = j;
+                    best_val = v;
+                }
+            }
+            j = j + 1;
+        }
+        picked[str(best_idx)] = true;
+        push(top_indices, best_idx);
+        push(top_logits, best_val);
+        step = step + 1;
+    }
+
+    let weights = sbt_softmax(top_logits, 1.0);
+    let w_sum = f64buf_sum(f64buf_from_array(weights));
+    return map{
+        ok: true,
+        k: eff_k,
+        indices: top_indices,
+        weights: weights,
+        weight_sum: w_sum
+    };
+}
+
+// ============================================================================
+// 5. Ring-Bounded Zero-OOM INT8 KV-Cache & Scaled Dot-Product Attention
+// ============================================================================
+
+fn sbt_kv_cache_new(max_tokens, head_dim) {
+    let cap = num_floor(max_tokens);
+    let dim = num_floor(head_dim);
+    if cap < 1 { cap = 1; }
+    if dim < 1 { dim = 1; }
+    return map{
+        ok: true,
+        version: SBT_VERSION,
+        max_tokens: cap,
+        head_dim: dim,
+        keys: [],
+        vals: [],
+        head: 0,
+        count: 0,
+        total_appended: 0,
+        evicted: 0,
+        quantization: "INT8"
+    };
+}
+
+fn sbt_kv_cache_append(cache, key_vec, val_vec) {
+    if not is_map(cache) or not map_has(cache, "max_tokens") {
+        return map{ ok: false, error: "invalid KV-cache object" };
+    }
+    let k_arr = _sbt_to_arr(key_vec);
+    let v_arr = _sbt_to_arr(val_vec);
+    let dim = cache["head_dim"];
+    if len(k_arr) != dim or len(v_arr) != dim {
+        return map{ ok: false, error: "key/value dimension mismatch with head_dim" };
+    }
+
+    let qk = sbt_quantize_int8(k_arr);
+    let qv = sbt_quantize_int8(v_arr);
+    let cap = cache["max_tokens"];
+    let ks = cache["keys"];
+    let vs = cache["vals"];
+
+    if cache["count"] < cap {
+        push(ks, qk);
+        push(vs, qv);
+        cache["count"] = cache["count"] + 1;
+    } else {
+        let slot = cache["head"];
+        ks[slot] = qk;
+        vs[slot] = qv;
+        cache["head"] = (slot + 1) % cap;
+        cache["evicted"] = cache["evicted"] + 1;
+    }
+    cache["keys"] = ks;
+    cache["vals"] = vs;
+    cache["total_appended"] = cache["total_appended"] + 1;
+
+    return map{
+        ok: true,
+        count: cache["count"],
+        evicted: cache["evicted"],
+        total_appended: cache["total_appended"]
+    };
+}
+
+fn sbt_kv_cache_attend(cache, query_vec) {
+    if not is_map(cache) or not map_has(cache, "count") {
+        return map{ ok: false, error: "invalid KV-cache object" };
+    }
+    let cnt = cache["count"];
+    let dim = cache["head_dim"];
+    if cnt <= 0 {
+        return map{ ok: false, error: "KV-cache is empty", out: [], weights: [], tokens_attended: 0 };
+    }
+    let q_buf = _sbt_to_buf(query_vec);
+    if len(q_buf) != dim {
+        return map{ ok: false, error: "query vector dimension mismatch with head_dim" };
+    }
+
+    let cap = cache["max_tokens"];
+    let head = cache["head"];
+    let ks = cache["keys"];
+    let vs = cache["vals"];
+    let inv_sqrt_d = 1.0 / num_sqrt(dim);
+
+    let scores = [];
+    let i = 0;
+    while i < cnt {
+        let slot = (head + i) % cap;
+        let k_deq = sbt_dequantize_int8(ks[slot]);
+        let k_buf = f64buf_from_array(k_deq);
+        push(scores, f64buf_dot(q_buf, k_buf) * inv_sqrt_d);
+        i = i + 1;
+    }
+
+    let attn_w = sbt_softmax(scores, 1.0);
+    let acc_buf = f64buf_new(dim);
+    let j = 0;
+    while j < cnt {
+        let slot = (head + j) % cap;
+        let v_deq = sbt_dequantize_int8(vs[slot]);
+        let v_buf = f64buf_from_array(v_deq);
+        acc_buf = f64buf_axpy(acc_buf, v_buf, attn_w[j]);
+        j = j + 1;
+    }
+
+    return map{
+        ok: true,
+        out: f64buf_to_array(acc_buf),
+        weights: attn_w,
+        scores: scores,
+        tokens_attended: cnt
+    };
+}
+
+// ============================================================================
+// Exports
+// ============================================================================
+
+export SBT_VERSION;
+export sbt_pack_bitnet_layer, sbt_bitnet_forward;
+export sbt_quantize_int8, sbt_dequantize_int8;
+export sbt_softmax, sbt_rms_norm, sbt_layer_norm;
+export sbt_silu, sbt_gelu, sbt_relu_sq;
+export sbt_cosine_sim, sbt_poincare_dist;
+export sbt_top_k_gate;
+export sbt_kv_cache_new, sbt_kv_cache_append, sbt_kv_cache_attend;

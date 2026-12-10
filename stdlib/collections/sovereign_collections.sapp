@@ -1,0 +1,784 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/collections/sovereign_collections.sapp — PBLang v5.9.0 Sovereign Zero-OOM Collections & Graph DSA
+//
+// Industrial-grade, crash-proof, Zero-OOM data structures for every PBLang app & OS subsystem:
+//   1. Bounded O(1) LRU Cache with TTL & Optional Taint Secret Guard
+//   2. Fixed-Capacity FIFO Ring Buffer
+//   3. Stable Binary Min-Heap Priority Queue
+//   4. UTF-8 / Greek-Safe Trie Prefix Autocomplete
+//   5. Type-Safe Set Operations (union / intersect / diff / contains)
+//   6. Directed Graph + Cycle-Detecting Fail-Closed Topological Sort + Min-Heap Dijkstra
+//
+// Zero external `stdlib:` imports. 100% pure PBLang (.sapp).
+
+let SCOL_VERSION = "5.9.0";
+
+// ============================================================================
+// 1. Bounded O(1) LRU Cache with TTL & Optional Secret Guard
+// ============================================================================
+
+fn lru_new(max_entries, ttl_ms = 0, secret_guard = false) {
+    let cap = num_floor(max_entries);
+    if cap < 1 { cap = 1; }
+    let ttl = num_floor(ttl_ms);
+    if ttl < 0 { ttl = 0; }
+    return map{
+        version: SCOL_VERSION,
+        max_entries: cap,
+        ttl_ms: ttl,
+        secret_guard: secret_guard == true,
+        nodes: map{},
+        head: nil,
+        tail: nil,
+        size: 0,
+        hits: 0,
+        misses: 0,
+        evictions: 0,
+        expired: 0,
+        blocked_secrets: 0
+    };
+}
+
+fn _lru_unlink(c, key) {
+    let nodes = c["nodes"];
+    if not map_has(nodes, key) {
+        return false;
+    }
+    let node = nodes[key];
+    let prev_k = node["prev"];
+    let next_k = node["next"];
+
+    if prev_k != nil and map_has(nodes, prev_k) {
+        let pn = nodes[prev_k];
+        pn["next"] = next_k;
+        nodes[prev_k] = pn;
+    } else {
+        c["head"] = next_k;
+    }
+
+    if next_k != nil and map_has(nodes, next_k) {
+        let nn = nodes[next_k];
+        nn["prev"] = prev_k;
+        nodes[next_k] = nn;
+    } else {
+        c["tail"] = prev_k;
+    }
+
+    node["prev"] = nil;
+    node["next"] = nil;
+    nodes[key] = node;
+    c["nodes"] = nodes;
+    return true;
+}
+
+fn _lru_push_front(c, key) {
+    let nodes = c["nodes"];
+    let node = nodes[key];
+    let old_head = c["head"];
+    node["prev"] = nil;
+    node["next"] = old_head;
+    nodes[key] = node;
+
+    if old_head != nil and map_has(nodes, old_head) {
+        let hn = nodes[old_head];
+        hn["prev"] = key;
+        nodes[old_head] = hn;
+    } else {
+        c["tail"] = key;
+    }
+
+    c["head"] = key;
+    c["nodes"] = nodes;
+    return true;
+}
+
+fn _lru_remove_key(c, key) {
+    let nodes = c["nodes"];
+    if not map_has(nodes, key) {
+        return false;
+    }
+    _lru_unlink(c, key);
+    nodes = c["nodes"];
+    map_remove(nodes, key);
+    c["nodes"] = nodes;
+    c["size"] = c["size"] - 1;
+    if c["size"] < 0 { c["size"] = 0; }
+    return true;
+}
+
+fn lru_get(c, key) {
+    let k = str(key);
+    let nodes = c["nodes"];
+    if not map_has(nodes, k) {
+        c["misses"] = c["misses"] + 1;
+        return nil;
+    }
+    let node = nodes[k];
+    let exp = node["expires_at"];
+    if exp > 0 and now_ms() >= exp {
+        _lru_remove_key(c, k);
+        c["expired"] = c["expired"] + 1;
+        c["misses"] = c["misses"] + 1;
+        return nil;
+    }
+    if c["head"] != k {
+        _lru_unlink(c, k);
+        _lru_push_front(c, k);
+    }
+    c["hits"] = c["hits"] + 1;
+    return node["value"];
+}
+
+fn lru_put(c, key, val) {
+    if c["secret_guard"] == true {
+        let tainted = try is_tainted(val) catch false;
+        if tainted == true {
+            c["blocked_secrets"] = c["blocked_secrets"] + 1;
+            return false;
+        }
+    }
+
+    let k = str(key);
+    let ttl = c["ttl_ms"];
+    let exp = if ttl > 0 { now_ms() + ttl } else { 0 };
+    let nodes = c["nodes"];
+
+    if map_has(nodes, k) {
+        let node = nodes[k];
+        node["value"] = val;
+        node["expires_at"] = exp;
+        nodes[k] = node;
+        c["nodes"] = nodes;
+        if c["head"] != k {
+            _lru_unlink(c, k);
+            _lru_push_front(c, k);
+        }
+        return true;
+    }
+
+    if c["size"] >= c["max_entries"] {
+        let victim = c["tail"];
+        if victim != nil {
+            _lru_remove_key(c, victim);
+            c["evictions"] = c["evictions"] + 1;
+        }
+    }
+
+    nodes = c["nodes"];
+    nodes[k] = map{
+        value: val,
+        expires_at: exp,
+        prev: nil,
+        next: nil
+    };
+    c["nodes"] = nodes;
+    c["size"] = c["size"] + 1;
+    _lru_push_front(c, k);
+    return true;
+}
+
+fn lru_delete(c, key) {
+    return _lru_remove_key(c, str(key));
+}
+
+fn lru_clear(c) {
+    c["nodes"] = map{};
+    c["head"] = nil;
+    c["tail"] = nil;
+    c["size"] = 0;
+    return true;
+}
+
+fn lru_stats(c) {
+    let total_req = c["hits"] + c["misses"];
+    let rate = if total_req > 0 { c["hits"] / total_req } else { 0.0 };
+    return map{
+        size: c["size"],
+        max_entries: c["max_entries"],
+        ttl_ms: c["ttl_ms"],
+        secret_guard: c["secret_guard"],
+        hits: c["hits"],
+        misses: c["misses"],
+        evictions: c["evictions"],
+        expired: c["expired"],
+        blocked_secrets: c["blocked_secrets"],
+        hit_rate: rate
+    };
+}
+
+// ============================================================================
+// 2. Fixed-Capacity FIFO Ring Buffer (Zero-OOM)
+// ============================================================================
+
+fn ring_new(capacity) {
+    let cap = num_floor(capacity);
+    if cap < 1 { cap = 1; }
+    return map{
+        capacity: cap,
+        buf: [],
+        head: 0,
+        count: 0,
+        total_pushed: 0,
+        overwritten: 0
+    };
+}
+
+fn ring_push(r, val) {
+    let cap = r["capacity"];
+    let buf = r["buf"];
+    if r["count"] < cap {
+        push(buf, val);
+        r["count"] = r["count"] + 1;
+    } else {
+        let slot = r["head"];
+        buf[slot] = val;
+        r["head"] = (slot + 1) % cap;
+        r["overwritten"] = r["overwritten"] + 1;
+    }
+    r["buf"] = buf;
+    r["total_pushed"] = r["total_pushed"] + 1;
+    return r["count"];
+}
+
+fn ring_to_array(r) {
+    let out = [];
+    let cnt = r["count"];
+    let cap = r["capacity"];
+    let head = r["head"];
+    let buf = r["buf"];
+    let i = 0;
+    while i < cnt {
+        push(out, buf[(head + i) % cap]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ring_len(r) {
+    return r["count"];
+}
+
+fn ring_clear(r) {
+    r["buf"] = [];
+    r["head"] = 0;
+    r["count"] = 0;
+    return true;
+}
+
+// ============================================================================
+// 3. Stable Binary Min-Heap Priority Queue
+// ============================================================================
+
+fn heap_new() {
+    return map{
+        items: [],
+        seq: 0
+    };
+}
+
+fn _heap_less(a, b) {
+    if a["priority"] < b["priority"] {
+        return true;
+    }
+    if a["priority"] > b["priority"] {
+        return false;
+    }
+    return a["seq"] < b["seq"];
+}
+
+fn heap_push(h, priority, item) {
+    let arr = h["items"];
+    let seq = h["seq"];
+    h["seq"] = seq + 1;
+    push(arr, map{ priority: priority, seq: seq, item: item });
+
+    // Sift up
+    let idx = len(arr) - 1;
+    while idx > 0 {
+        let parent_i = num_floor((idx - 1) / 2);
+        if _heap_less(arr[idx], arr[parent_i]) {
+            let tmp = arr[parent_i];
+            arr[parent_i] = arr[idx];
+            arr[idx] = tmp;
+            idx = parent_i;
+        } else {
+            break;
+        }
+    }
+    h["items"] = arr;
+    return len(arr);
+}
+
+fn heap_peek(h) {
+    let arr = h["items"];
+    if len(arr) == 0 {
+        return nil;
+    }
+    return map{ priority: arr[0]["priority"], item: arr[0]["item"] };
+}
+
+fn heap_pop(h) {
+    let arr = h["items"];
+    let n = len(arr);
+    if n == 0 {
+        return nil;
+    }
+    let root = arr[0];
+    let last = pop(arr);
+    n = len(arr);
+    if n > 0 {
+        arr[0] = last;
+        // Sift down
+        let idx = 0;
+        while true {
+            let left_i = (2 * idx) + 1;
+            let right_i = left_i + 1;
+            let smallest = idx;
+            if left_i < n and _heap_less(arr[left_i], arr[smallest]) {
+                smallest = left_i;
+            }
+            if right_i < n and _heap_less(arr[right_i], arr[smallest]) {
+                smallest = right_i;
+            }
+            if smallest != idx {
+                let tmp = arr[idx];
+                arr[idx] = arr[smallest];
+                arr[smallest] = tmp;
+                idx = smallest;
+            } else {
+                break;
+            }
+        }
+    }
+    h["items"] = arr;
+    return map{ priority: root["priority"], item: root["item"] };
+}
+
+fn heap_len(h) {
+    return len(h["items"]);
+}
+
+// ============================================================================
+// 4. UTF-8 / Greek-Safe Trie Prefix Autocomplete
+// ============================================================================
+
+fn _trie_node_new() {
+    return map{
+        children: map{},
+        is_end: false,
+        payload: nil
+    };
+}
+
+fn trie_new() {
+    return map{
+        root: _trie_node_new(),
+        size: 0
+    };
+}
+
+fn trie_insert(t, word, payload = true) {
+    let w = str(word);
+    let node = t["root"];
+    let i = 0;
+    let wlen = len(w);
+    while i < wlen {
+        let ch = str_slice(w, i, i + 1);
+        let kids = node["children"];
+        if not map_has(kids, ch) {
+            kids[ch] = _trie_node_new();
+            node["children"] = kids;
+        }
+        node = kids[ch];
+        i = i + 1;
+    }
+    if node["is_end"] != true {
+        t["size"] = t["size"] + 1;
+    }
+    node["is_end"] = true;
+    node["payload"] = payload;
+    return true;
+}
+
+fn trie_has(t, word) {
+    let w = str(word);
+    let node = t["root"];
+    let i = 0;
+    let wlen = len(w);
+    while i < wlen {
+        let ch = str_slice(w, i, i + 1);
+        let kids = node["children"];
+        if not map_has(kids, ch) {
+            return false;
+        }
+        node = kids[ch];
+        i = i + 1;
+    }
+    return node["is_end"] == true;
+}
+
+fn _trie_dfs(node, prefix_str, limit, results) {
+    if len(results) >= limit {
+        return nil;
+    }
+    if node["is_end"] == true {
+        push(results, map{ word: prefix_str, payload: node["payload"] });
+        if len(results) >= limit {
+            return nil;
+        }
+    }
+    let kids = node["children"];
+    let ks = array_sort(map_keys(kids));
+    let i = 0;
+    while i < len(ks) and len(results) < limit {
+        let ch = ks[i];
+        _trie_dfs(kids[ch], prefix_str + ch, limit, results);
+        i = i + 1;
+    }
+    return nil;
+}
+
+fn trie_prefix_search(t, prefix, limit = 10) {
+    let lim = num_floor(limit);
+    if lim <= 0 {
+        return [];
+    }
+    let p = str(prefix);
+    let node = t["root"];
+    let i = 0;
+    let plen = len(p);
+    while i < plen {
+        let ch = str_slice(p, i, i + 1);
+        let kids = node["children"];
+        if not map_has(kids, ch) {
+            return [];
+        }
+        node = kids[ch];
+        i = i + 1;
+    }
+    let results = [];
+    _trie_dfs(node, p, lim, results);
+    return results;
+}
+
+// ============================================================================
+// 5. Type-Safe Set Operations
+// ============================================================================
+
+fn _set_key(v) {
+    return type(v) + ":" + str(v);
+}
+
+fn set_from_array(arr) {
+    let entries = map{};
+    let vals = map{};
+    let order = [];
+    if is_array(arr) {
+        let i = 0;
+        while i < len(arr) {
+            let item = arr[i];
+            let ek = _set_key(item);
+            if not map_has(entries, ek) {
+                entries[ek] = true;
+                vals[ek] = item;
+                push(order, ek);
+            }
+            i = i + 1;
+        }
+    }
+    return map{
+        entries: entries,
+        values: vals,
+        order: order
+    };
+}
+
+fn set_contains(s, key) {
+    if not is_map(s) or not map_has(s, "entries") {
+        return false;
+    }
+    return map_has(s["entries"], _set_key(key));
+}
+
+fn set_to_array(s) {
+    let out = [];
+    if not is_map(s) or not map_has(s, "order") {
+        return out;
+    }
+    let ord_arr = s["order"];
+    let vals = s["values"];
+    let i = 0;
+    while i < len(ord_arr) {
+        push(out, vals[ord_arr[i]]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn set_len(s) {
+    if not is_map(s) or not map_has(s, "order") {
+        return 0;
+    }
+    return len(s["order"]);
+}
+
+fn set_union(a, b) {
+    let combined = [];
+    let arr_a = set_to_array(a);
+    let arr_b = set_to_array(b);
+    let i = 0;
+    while i < len(arr_a) {
+        push(combined, arr_a[i]);
+        i = i + 1;
+    }
+    let j = 0;
+    while j < len(arr_b) {
+        push(combined, arr_b[j]);
+        j = j + 1;
+    }
+    return set_from_array(combined);
+}
+
+fn set_intersect(a, b) {
+    let shared = [];
+    let arr_a = set_to_array(a);
+    let i = 0;
+    while i < len(arr_a) {
+        if set_contains(b, arr_a[i]) {
+            push(shared, arr_a[i]);
+        }
+        i = i + 1;
+    }
+    return set_from_array(shared);
+}
+
+fn set_diff(a, b) {
+    let diff = [];
+    let arr_a = set_to_array(a);
+    let i = 0;
+    while i < len(arr_a) {
+        if not set_contains(b, arr_a[i]) {
+            push(diff, arr_a[i]);
+        }
+        i = i + 1;
+    }
+    return set_from_array(diff);
+}
+
+// ============================================================================
+// 6. Directed Graph + Cycle-Detecting Fail-Closed Topo Sort + Min-Heap Dijkstra
+// ============================================================================
+
+fn graph_new() {
+    return map{
+        nodes: map{},
+        adj: map{}
+    };
+}
+
+fn _graph_ensure_node(g, name) {
+    let ns = g["nodes"];
+    let adj = g["adj"];
+    if not map_has(ns, name) {
+        ns[name] = true;
+        adj[name] = [];
+        g["nodes"] = ns;
+        g["adj"] = adj;
+    }
+    return nil;
+}
+
+fn graph_add_edge(g, u, v, weight = 1.0) {
+    let us = str(u);
+    let vs = str(v);
+    let w = if is_number(weight) { weight } else { 1.0 };
+    _graph_ensure_node(g, us);
+    _graph_ensure_node(g, vs);
+    let adj = g["adj"];
+    let edges = adj[us];
+    push(edges, map{ to: vs, weight: w });
+    adj[us] = edges;
+    g["adj"] = adj;
+    return true;
+}
+
+fn graph_topo_sort(g) {
+    let all_nodes = array_sort(map_keys(g["nodes"]));
+    let total = len(all_nodes);
+    let indeg = map{};
+    let i = 0;
+    while i < total {
+        indeg[all_nodes[i]] = 0;
+        i = i + 1;
+    }
+
+    let adj = g["adj"];
+    let ui = 0;
+    while ui < total {
+        let u = all_nodes[ui];
+        let edges = adj[u];
+        let ei = 0;
+        while ei < len(edges) {
+            let v = edges[ei]["to"];
+            indeg[v] = indeg[v] + 1;
+            ei = ei + 1;
+        }
+        ui = ui + 1;
+    }
+
+    // Deterministic lexicographic ready queue via min-heap on node key order
+    let ready = [];
+    let ri = 0;
+    while ri < total {
+        let nk = all_nodes[ri];
+        if indeg[nk] == 0 {
+            push(ready, nk);
+        }
+        ri = ri + 1;
+    }
+
+    let order = [];
+    while len(ready) > 0 {
+        ready = array_sort(ready);
+        let cur = ready[0];
+        ready = array_slice(ready, 1, len(ready));
+        push(order, cur);
+
+        let edges = adj[cur];
+        let ei = 0;
+        while ei < len(edges) {
+            let nxt = edges[ei]["to"];
+            indeg[nxt] = indeg[nxt] - 1;
+            if indeg[nxt] == 0 {
+                push(ready, nxt);
+            }
+            ei = ei + 1;
+        }
+    }
+
+    // Fail-Closed cycle detection
+    if len(order) < total {
+        return map{
+            ok: false,
+            order: [],
+            has_cycle: true,
+            processed: len(order),
+            total_nodes: total
+        };
+    }
+
+    return map{
+        ok: true,
+        order: order,
+        has_cycle: false,
+        processed: total,
+        total_nodes: total
+    };
+}
+
+fn graph_dijkstra(g, start, target) {
+    let s = str(start);
+    let t = str(target);
+    let ns = g["nodes"];
+    if not map_has(ns, s) or not map_has(ns, t) {
+        return map{ ok: false, distance: nil, path: [], error: "start or target node not found" };
+    }
+
+    // Fail-Closed negative edge weight guard
+    let adj = g["adj"];
+    let all_nodes = map_keys(ns);
+    let ni = 0;
+    while ni < len(all_nodes) {
+        let es = adj[all_nodes[ni]];
+        let ei = 0;
+        while ei < len(es) {
+            if es[ei]["weight"] < 0.0 {
+                return map{ ok: false, distance: nil, path: [], error: "negative edge weight rejected" };
+            }
+            ei = ei + 1;
+        }
+        ni = ni + 1;
+    }
+
+    if s == t {
+        return map{ ok: true, distance: 0.0, path: [s] };
+    }
+
+    let dist = map{};
+    let prev = map{};
+    let visited = map{};
+    dist[s] = 0.0;
+
+    let pq = heap_new();
+    heap_push(pq, 0.0, s);
+
+    while heap_len(pq) > 0 {
+        let top = heap_pop(pq);
+        let u = top["item"];
+        let d_u = top["priority"];
+
+        if map_has(visited, u) {
+            continue;
+        }
+        visited[u] = true;
+        if u == t {
+            break;
+        }
+
+        let edges = adj[u];
+        let ei = 0;
+        while ei < len(edges) {
+            let e = edges[ei];
+            let v = e["to"];
+            if not map_has(visited, v) {
+                let alt = d_u + e["weight"];
+                if not map_has(dist, v) or alt < dist[v] {
+                    dist[v] = alt;
+                    prev[v] = u;
+                    heap_push(pq, alt, v);
+                }
+            }
+            ei = ei + 1;
+        }
+    }
+
+    if not map_has(dist, t) {
+        return map{ ok: false, distance: nil, path: [], error: "target unreachable" };
+    }
+
+    // Reconstruct shortest path from target back to start
+    let rev_path = [];
+    let cur = t;
+    let has_cur = true;
+    while has_cur {
+        push(rev_path, cur);
+        if cur == s {
+            break;
+        }
+        if map_has(prev, cur) {
+            cur = prev[cur];
+        } else {
+            has_cur = false;
+        }
+    }
+    let path = array_reverse(rev_path);
+
+    return map{
+        ok: true,
+        distance: dist[t],
+        path: path
+    };
+}
+
+// ============================================================================
+// Exports
+// ============================================================================
+
+export SCOL_VERSION;
+export lru_new, lru_get, lru_put, lru_delete, lru_clear, lru_stats;
+export ring_new, ring_push, ring_to_array, ring_len, ring_clear;
+export heap_new, heap_push, heap_pop, heap_peek, heap_len;
+export trie_new, trie_insert, trie_has, trie_prefix_search;
+export set_from_array, set_union, set_intersect, set_diff, set_contains, set_to_array, set_len;
+export graph_new, graph_add_edge, graph_topo_sort, graph_dijkstra;

@@ -1,6 +1,6 @@
 # PBLang Cheat Sheet (for Humans & LLMs)
 
-> **Version:** `PBLang 5.8.0` · **File extension:** `.sapp` · **Zero external runtime dependencies**  
+> **Version:** `PBLang 5.9.0` · **File extension:** `.sapp` · **Zero external runtime dependencies**  
 > Designed as a single-page, high-signal reference so both **human developers** and **LLMs / AI coding agents** can write idiomatic, compile-clean `.sapp` code on the first try.
 
 ---
@@ -13,13 +13,14 @@ pblang run app.sapp --sandbox            # Execute in capability sandbox (stdlib
 pblang -e 'println(6 * 7);'              # Evaluate inline PBLang code
 pblang repl                              # Launch interactive REPL
 pblang check app.sapp                    # Static type, safety & @nogc check (0 errors = ready)
-pblang lint app.sapp                     # Strict static lint (alias for check --strict)
+pblang lint app.sapp                     # Pure-PBLang strict static lint + Levenshtein hints (tools/pblint.sapp)
 pblang test tests/                       # Run test suite (--coverage for HTML/JSON coverage)
 pblang fmt --write app.sapp              # Format .sapp source files
 pblang build app.sapp -o app --aot-native # Build standalone native executable
 pblang build app.sapp --target wasm      # Cross-compile (x64, pe64, arm64, wasm, android-apk, rv32, ...)
 pblang lsp                               # Start JSON-RPC 2.0 Language Server
-pblang doctor --json                     # Inspect runtime, SIMD, stdlib & hardware capabilities (JSON)
+pblang doctor --json                     # Pure-PBLang runtime/SIMD/hardware diagnostics (tools/pbdoctor.sapp)
+pblang run tools/pbbench.sapp -- --self  # Pure-PBLang micro-benchmark runner (min/avg/median/p95/ops_sec)
 ```
 
 ---
