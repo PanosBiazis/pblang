@@ -1,0 +1,793 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/ai/sovereign_probabilistic_bayes.sapp — PBLang v5.11.0 Reusable Probabilistic AI,
+// Bayesian Inference, Calibration & Information Theory Stdlib
+//
+// Zero external stdlib dependencies — works in full runtime, bare-metal, initrd, WASI,
+// and Entelechon OS zero-stdlib environments. 100% Pure PBLang (0 C, 0 Python).
+
+let SPB_VERSION = "5.11.0";
+
+// ============================================================================
+// Internal Zero-Dependency Helpers
+// ============================================================================
+
+fn _spb_to_arr(v) {
+    if is_f64buf(v) {
+        return f64buf_to_array(v);
+    }
+    if is_array(v) {
+        return v;
+    }
+    return [];
+}
+
+fn _spb_normalize_probs(probs) {
+    let arr = _spb_to_arr(probs);
+    let n = len(arr);
+    if n == 0 {
+        return [];
+    }
+    let clean = [];
+    let total = 0.0;
+    let i = 0;
+    while i < n {
+        let v = arr[i] * 1.0;
+        if v < 0.0 {
+            v = 0.0;
+        }
+        push(clean, v);
+        total = total + v;
+        i = i + 1;
+    }
+    let out = [];
+    if total <= 0.0 {
+        let u = 1.0 / (n * 1.0);
+        let j = 0;
+        while j < n {
+            push(out, u);
+            j = j + 1;
+        }
+        return out;
+    }
+    let inv = 1.0 / total;
+    let k = 0;
+    while k < n {
+        push(out, clean[k] * inv);
+        k = k + 1;
+    }
+    return out;
+}
+
+fn _spb_xorshift32(seed_val) {
+    let mask32 = 4294967295;
+    let x = bit_and(num_floor(num_abs(seed_val)), mask32);
+    if x == 0 {
+        x = 2463534242;
+    }
+    let s1 = bit_and(bit_shl(x, 13), mask32);
+    x = bit_and(bit_xor(x, s1), mask32);
+    let s2 = bit_shr(x, 17);
+    x = bit_and(bit_xor(x, s2), mask32);
+    let s3 = bit_and(bit_shl(x, 5), mask32);
+    x = bit_and(bit_xor(x, s3), mask32);
+    if x == 0 {
+        x = 1;
+    }
+    return x;
+}
+
+fn _spb_is_word_char(c) {
+    if c >= 48 and c <= 57 { return true; }
+    if c >= 65 and c <= 90 { return true; }
+    if c >= 97 and c <= 122 { return true; }
+    if c == 95 or c == 45 or c == 39 { return true; }
+    if c >= 128 { return true; }
+    return false;
+}
+
+fn _spb_tokenize(text) {
+    let s = str_lower(str(text));
+    let n = len(s);
+    let toks = [];
+    let i = 0;
+    while i < n {
+        while i < n and not _spb_is_word_char(strcharcodeat(s, i)) {
+            i = i + 1;
+        }
+        let st = i;
+        while i < n and _spb_is_word_char(strcharcodeat(s, i)) {
+            i = i + 1;
+        }
+        if i > st {
+            let tok = str_slice(s, st, i);
+            while len(tok) > 0 and (strcharcodeat(tok, 0) == 39 or strcharcodeat(tok, 0) == 45) {
+                tok = str_slice(tok, 1, len(tok));
+            }
+            while len(tok) > 0 and (strcharcodeat(tok, len(tok) - 1) == 39 or strcharcodeat(tok, len(tok) - 1) == 45) {
+                tok = str_slice(tok, 0, len(tok) - 1);
+            }
+            if len(tok) > 0 {
+                push(toks, tok);
+            }
+        }
+    }
+    return toks;
+}
+
+fn _spb_sort_str_keys(keys_arr) {
+    let out = [];
+    let i = 0;
+    while i < len(keys_arr) {
+        push(out, str(keys_arr[i]));
+        i = i + 1;
+    }
+    let j = 1;
+    while j < len(out) {
+        let cur = out[j];
+        let k = j - 1;
+        while k >= 0 and out[k] > cur {
+            out[k + 1] = out[k];
+            k = k - 1;
+        }
+        out[k + 1] = cur;
+        j = j + 1;
+    }
+    return out;
+}
+
+// ============================================================================
+// 1. Temperature-Scaled Numerically Stable Softmax & Exact MAP Limit
+// ============================================================================
+
+fn spb_softmax_temp(logits, temp = 1.0) {
+    let arr = _spb_to_arr(logits);
+    let n = len(arr);
+    if n == 0 {
+        return [];
+    }
+
+    let max_v = arr[0] * 1.0;
+    let argmax_idx = 0;
+    let i = 1;
+    while i < n {
+        let v = arr[i] * 1.0;
+        if v > max_v {
+            max_v = v;
+            argmax_idx = i;
+        }
+        i = i + 1;
+    }
+
+    // Exact MAP one-hot limit when temp <= 0.01
+    let t_val = if is_number(temp) { temp * 1.0 } else { 1.0 };
+    if t_val <= 0.01 {
+        let hot = [];
+        let hi = 0;
+        while hi < n {
+            if hi == argmax_idx {
+                push(hot, 1.0);
+            } else {
+                push(hot, 0.0);
+            }
+            hi = hi + 1;
+        }
+        return hot;
+    }
+
+    let inv_t = 1.0 / t_val;
+    let exps = [];
+    let sum_exp = 0.0;
+    let j = 0;
+    while j < n {
+        let z = ((arr[j] * 1.0) - max_v) * inv_t;
+        let ev = if z < -700.0 { 0.0 } else { num_exp(z) };
+        push(exps, ev);
+        sum_exp = sum_exp + ev;
+        j = j + 1;
+    }
+
+    let probs = [];
+    if sum_exp <= 0.0 {
+        let u = 1.0 / (n * 1.0);
+        let ui = 0;
+        while ui < n {
+            push(probs, u);
+            ui = ui + 1;
+        }
+        return probs;
+    }
+
+    let inv_sum = 1.0 / sum_exp;
+    let k = 0;
+    while k < n {
+        push(probs, exps[k] * inv_sum);
+        k = k + 1;
+    }
+    return probs;
+}
+
+// ============================================================================
+// 2. Information Theory: Shannon Entropy, KL Divergence & JS Divergence (bits)
+// ============================================================================
+
+fn spb_shannon_entropy(probs) {
+    let norm_p = _spb_normalize_probs(probs);
+    let n = len(norm_p);
+    if n == 0 {
+        return map{
+            ok: false,
+            entropy: 0.0,
+            normalized: 0.0,
+            max_entropy: 0.0,
+            perplexity: 1.0,
+            n: 0,
+            error: "empty distribution"
+        };
+    }
+
+    let h = 0.0;
+    let i = 0;
+    while i < n {
+        let pv = norm_p[i];
+        if pv > 0.0 {
+            h = h - (pv * num_log2(pv));
+        }
+        i = i + 1;
+    }
+    if h < 0.0 {
+        h = 0.0;
+    }
+
+    let max_h = if n > 1 { num_log2(n * 1.0) } else { 0.0 };
+    let norm_u = if max_h > 0.0 { num_clamp(h / max_h, 0.0, 1.0) } else { 0.0 };
+    let perp = num_pow(2.0, h);
+
+    return map{
+        ok: true,
+        entropy: h,
+        normalized: norm_u,
+        max_entropy: max_h,
+        perplexity: perp,
+        n: n
+    };
+}
+
+fn spb_kl_divergence(p, q) {
+    let pa = _spb_normalize_probs(p);
+    let qa = _spb_normalize_probs(q);
+    let n = len(pa);
+    if n == 0 or n != len(qa) {
+        return 0.0;
+    }
+
+    let eps = 0.000000000001;
+    let kl = 0.0;
+    let i = 0;
+    while i < n {
+        let pv = pa[i];
+        if pv > 0.0 {
+            let qv = qa[i];
+            if qv < eps {
+                qv = eps;
+            }
+            kl = kl + (pv * num_log2(pv / qv));
+        }
+        i = i + 1;
+    }
+    if kl < 0.0 {
+        kl = 0.0;
+    }
+    return kl;
+}
+
+fn spb_js_divergence(p, q) {
+    let pa = _spb_normalize_probs(p);
+    let qa = _spb_normalize_probs(q);
+    let n = len(pa);
+    if n == 0 or n != len(qa) {
+        return 0.0;
+    }
+
+    let mid = [];
+    let i = 0;
+    while i < n {
+        push(mid, 0.5 * (pa[i] + qa[i]));
+        i = i + 1;
+    }
+
+    let jsd = 0.5 * spb_kl_divergence(pa, mid) + 0.5 * spb_kl_divergence(qa, mid);
+    return num_clamp(jsd, 0.0, 1.0);
+}
+
+// ============================================================================
+// 3. Bayesian Dirichlet Uniform-Prior OOD Smoothing
+// ============================================================================
+
+fn spb_dirichlet_ood_smooth(probs, alpha = 0.72) {
+    let norm_p = _spb_normalize_probs(probs);
+    let n = len(norm_p);
+    if n == 0 {
+        return [];
+    }
+
+    let a_val = if is_number(alpha) { num_clamp(alpha * 1.0, 0.0, 1.0) } else { 0.72 };
+    let prior_term = (1.0 - a_val) / (n * 1.0);
+    let out = [];
+    let i = 0;
+    while i < n {
+        push(out, (a_val * norm_p[i]) + prior_term);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ============================================================================
+// 4. Exact Binary Bayes Theorem Posterior & Likelihood Ratios
+// ============================================================================
+
+fn spb_bayes_theorem(prior, sensitivity, specificity) {
+    if not is_number(prior) or not is_number(sensitivity) or not is_number(specificity) {
+        return map{ ok: false, error: "prior, sensitivity, and specificity must be numbers" };
+    }
+    let p_h = prior * 1.0;
+    let tpr = sensitivity * 1.0;
+    let tnr = specificity * 1.0;
+    if p_h < 0.0 or p_h > 1.0 or tpr < 0.0 or tpr > 1.0 or tnr < 0.0 or tnr > 1.0 {
+        return map{ ok: false, error: "probabilities must be within [0.0, 1.0]" };
+    }
+
+    let p_not_h = 1.0 - p_h;
+    let fnr = 1.0 - tpr;
+    let fpr = 1.0 - tnr;
+
+    let p_pos = (tpr * p_h) + (fpr * p_not_h);
+    let p_neg = (fnr * p_h) + (tnr * p_not_h);
+
+    let post_pos = if p_pos > 0.0 { (tpr * p_h) / p_pos } else { 0.0 };
+    let post_neg = if p_neg > 0.0 { (fnr * p_h) / p_neg } else { 0.0 };
+
+    let inf_cap = 1000000000000.0;
+    let lr_pos = if fpr > 0.0 { tpr / fpr } else { inf_cap };
+    let lr_neg = if tnr > 0.0 { fnr / tnr } else { inf_cap };
+
+    let prior_odds = if p_not_h > 0.0 { p_h / p_not_h } else { inf_cap };
+    let post_odds = if (1.0 - post_pos) > 0.0 { post_pos / (1.0 - post_pos) } else { inf_cap };
+
+    return map{
+        ok: true,
+        prior: p_h,
+        sensitivity: tpr,
+        specificity: tnr,
+        p_evidence: p_pos,
+        p_not_evidence: p_neg,
+        posterior_pos: post_pos,
+        posterior_neg: post_neg,
+        lr_pos: lr_pos,
+        lr_neg: lr_neg,
+        prior_odds: prior_odds,
+        posterior_odds: post_odds
+    };
+}
+
+// ============================================================================
+// 5. Authentic Top-P Nucleus Sampler (Deterministic Xorshift32 PRNG)
+// ============================================================================
+
+fn spb_nucleus_sample(probs, top_p = 0.90, seed = 42) {
+    let norm_p = _spb_normalize_probs(probs);
+    let n = len(norm_p);
+    if n == 0 {
+        return map{
+            ok: false,
+            index: -1,
+            prob: 0.0,
+            nucleus_prob: 0.0,
+            nucleus_size: 0,
+            nucleus_indices: [],
+            next_seed: seed,
+            u: 0.0,
+            error: "empty distribution"
+        };
+    }
+
+    let p_cut = if is_number(top_p) { num_clamp(top_p * 1.0, 0.000001, 1.0) } else { 0.90 };
+
+    // Deterministic descending insertion sort of token indices by probability
+    let order = [];
+    let i = 0;
+    while i < n {
+        push(order, i);
+        i = i + 1;
+    }
+    let j = 1;
+    while j < n {
+        let cur_idx = order[j];
+        let cur_p = norm_p[cur_idx];
+        let k = j - 1;
+        while k >= 0 and (norm_p[order[k]] < cur_p or (norm_p[order[k]] == cur_p and order[k] > cur_idx)) {
+            order[k + 1] = order[k];
+            k = k - 1;
+        }
+        order[k + 1] = cur_idx;
+        j = j + 1;
+    }
+
+    // Build minimal nucleus subset covering >= top_p mass (always at least top-1)
+    let nuc_indices = [];
+    let nuc_raw = [];
+    let cum_mass = 0.0;
+    let m = 0;
+    while m < n {
+        let idx = order[m];
+        let pv = norm_p[idx];
+        push(nuc_indices, idx);
+        push(nuc_raw, pv);
+        cum_mass = cum_mass + pv;
+        m = m + 1;
+        if cum_mass >= p_cut {
+            m = n;
+        }
+    }
+
+    let next_seed = _spb_xorshift32(seed);
+    let u = (next_seed * 1.0) / 4294967296.0;
+
+    let chosen_pos = len(nuc_indices) - 1;
+    let acc = 0.0;
+    let inv_mass = if cum_mass > 0.0 { 1.0 / cum_mass } else { 1.0 / (len(nuc_indices) * 1.0) };
+    let c = 0;
+    while c < len(nuc_indices) {
+        acc = acc + (nuc_raw[c] * inv_mass);
+        if u <= acc {
+            chosen_pos = c;
+            c = len(nuc_indices);
+        } else {
+            c = c + 1;
+        }
+    }
+
+    let chosen_idx = nuc_indices[chosen_pos];
+    return map{
+        ok: true,
+        index: chosen_idx,
+        prob: norm_p[chosen_idx],
+        nucleus_prob: nuc_raw[chosen_pos] * inv_mass,
+        nucleus_size: len(nuc_indices),
+        nucleus_indices: nuc_indices,
+        next_seed: next_seed,
+        u: u
+    };
+}
+
+// ============================================================================
+// 6. Calibration Scoring: Expected Calibration Error (ECE) & Brier Score
+// ============================================================================
+
+fn spb_ece_score(confidences, correct_flags, n_bins = 10) {
+    let confs = _spb_to_arr(confidences);
+    let flags = _spb_to_arr(correct_flags);
+    let n = len(confs);
+    if n == 0 or n != len(flags) {
+        return map{
+            ok: false,
+            ece: 0.0,
+            mce: 0.0,
+            n: 0,
+            n_bins: 0,
+            avg_confidence: 0.0,
+            avg_accuracy: 0.0,
+            bins: [],
+            error: "confidences and correct_flags must be non-empty arrays of equal length"
+        };
+    }
+
+    let bins = num_floor(if is_number(n_bins) { n_bins } else { 10 });
+    if bins < 1 {
+        bins = 1;
+    }
+
+    let b_counts = [];
+    let b_conf_sum = [];
+    let b_acc_sum = [];
+    let bi = 0;
+    while bi < bins {
+        push(b_counts, 0);
+        push(b_conf_sum, 0.0);
+        push(b_acc_sum, 0.0);
+        bi = bi + 1;
+    }
+
+    let total_conf = 0.0;
+    let total_acc = 0.0;
+    let i = 0;
+    while i < n {
+        let c = num_clamp(confs[i] * 1.0, 0.0, 1.0);
+        let y = 0.0;
+        let fv = flags[i];
+        if is_bool(fv) {
+            if fv { y = 1.0; }
+        } elif is_number(fv) {
+            if fv > 0.5 { y = 1.0; }
+        }
+        let b_idx = num_floor(c * bins);
+        if b_idx >= bins {
+            b_idx = bins - 1;
+        }
+        if b_idx < 0 {
+            b_idx = 0;
+        }
+        b_counts[b_idx] = b_counts[b_idx] + 1;
+        b_conf_sum[b_idx] = b_conf_sum[b_idx] + c;
+        b_acc_sum[b_idx] = b_acc_sum[b_idx] + y;
+        total_conf = total_conf + c;
+        total_acc = total_acc + y;
+        i = i + 1;
+    }
+
+    let ece = 0.0;
+    let mce = 0.0;
+    let bin_reports = [];
+    let j = 0;
+    while j < bins {
+        let cnt = b_counts[j];
+        let avg_c = if cnt > 0 { b_conf_sum[j] / (cnt * 1.0) } else { 0.0 };
+        let avg_a = if cnt > 0 { b_acc_sum[j] / (cnt * 1.0) } else { 0.0 };
+        let gap = num_abs(avg_a - avg_c);
+        if cnt > 0 {
+            ece = ece + (((cnt * 1.0) / (n * 1.0)) * gap);
+            if gap > mce {
+                mce = gap;
+            }
+        }
+        push(bin_reports, map{
+            bin: j,
+            count: cnt,
+            avg_confidence: avg_c,
+            avg_accuracy: avg_a,
+            gap: gap
+        });
+        j = j + 1;
+    }
+
+    return map{
+        ok: true,
+        ece: ece,
+        mce: mce,
+        n: n,
+        n_bins: bins,
+        avg_confidence: total_conf / (n * 1.0),
+        avg_accuracy: total_acc / (n * 1.0),
+        bins: bin_reports
+    };
+}
+
+fn spb_brier_score(probs_true, outcomes = nil) {
+    let arr = _spb_to_arr(probs_true);
+    let n = len(arr);
+    if n == 0 {
+        return 0.0;
+    }
+    let use_outcomes = is_array(outcomes) and len(outcomes) == n;
+    let sq_sum = 0.0;
+    let i = 0;
+    while i < n {
+        let p = num_clamp(arr[i] * 1.0, 0.0, 1.0);
+        let y = 1.0;
+        if use_outcomes {
+            let ov = outcomes[i];
+            if is_bool(ov) {
+                y = if ov { 1.0 } else { 0.0 };
+            } elif is_number(ov) {
+                y = num_clamp(ov * 1.0, 0.0, 1.0);
+            } else {
+                y = 0.0;
+            }
+        }
+        let d = p - y;
+        sq_sum = sq_sum + (d * d);
+        i = i + 1;
+    }
+    return sq_sum / (n * 1.0);
+}
+
+// ============================================================================
+// 7. Bounded Zero-OOM Bigram/Trigram Laplace-Smoothed Markov Generator
+// ============================================================================
+
+fn spb_markov_new(max_keys = 512) {
+    let cap = num_floor(if is_number(max_keys) { max_keys } else { 512 });
+    if cap < 1 {
+        cap = 1;
+    }
+    return map{
+        ok: true,
+        version: SPB_VERSION,
+        max_keys: cap,
+        bigrams: map{},
+        trigrams: map{},
+        vocab: map{},
+        vocab_list: [],
+        total_tokens: 0,
+        key_count: 0,
+        dropped_keys: 0
+    };
+}
+
+fn _spb_markov_inc_transition(lm, table_name, ctx_key, nxt_tok) {
+    let tbl = lm[table_name];
+    let has_ctx = map_has(tbl, ctx_key);
+    if not has_ctx {
+        if lm["key_count"] >= lm["max_keys"] {
+            lm["dropped_keys"] = lm["dropped_keys"] + 1;
+            return false;
+        }
+        tbl[ctx_key] = map{};
+        lm["key_count"] = lm["key_count"] + 1;
+    }
+    let nexts = tbl[ctx_key];
+    let prev_c = map_get(nexts, nxt_tok, 0);
+    nexts[nxt_tok] = prev_c + 1;
+    tbl[ctx_key] = nexts;
+    lm[table_name] = tbl;
+    return true;
+}
+
+fn spb_markov_train(lm, text) {
+    if not is_map(lm) or not map_has(lm, "max_keys") {
+        return map{ ok: false, error: "invalid markov model object" };
+    }
+    let toks = _spb_tokenize(text);
+    let n = len(toks);
+    if n == 0 {
+        return map{
+            ok: true,
+            tokens_added: 0,
+            total_tokens: lm["total_tokens"],
+            key_count: lm["key_count"],
+            max_keys: lm["max_keys"],
+            vocab_size: len(lm["vocab_list"])
+        };
+    }
+
+    let vocab = lm["vocab"];
+    let vlist = lm["vocab_list"];
+    let i = 0;
+    while i < n {
+        let w = toks[i];
+        if not map_has(vocab, w) {
+            vocab[w] = 1;
+            push(vlist, w);
+        } else {
+            vocab[w] = vocab[w] + 1;
+        }
+        i = i + 1;
+    }
+    lm["vocab"] = vocab;
+    lm["vocab_list"] = vlist;
+
+    let bi = 0;
+    while bi + 1 < n {
+        _spb_markov_inc_transition(lm, "bigrams", toks[bi], toks[bi + 1]);
+        bi = bi + 1;
+    }
+
+    let ti = 0;
+    while ti + 2 < n {
+        let tri_key = toks[ti] + " " + toks[ti + 1];
+        _spb_markov_inc_transition(lm, "trigrams", tri_key, toks[ti + 2]);
+        ti = ti + 1;
+    }
+
+    lm["total_tokens"] = lm["total_tokens"] + n;
+    return map{
+        ok: true,
+        tokens_added: n,
+        total_tokens: lm["total_tokens"],
+        key_count: lm["key_count"],
+        max_keys: lm["max_keys"],
+        dropped_keys: lm["dropped_keys"],
+        vocab_size: len(lm["vocab_list"])
+    };
+}
+
+fn spb_markov_generate(lm, start_tok, max_words = 14, temp = 0.7, seed = 42) {
+    if not is_map(lm) or not map_has(lm, "vocab_list") {
+        return map{ ok: false, text: "", tokens: [], count: 0, final_seed: seed, error: "invalid markov model" };
+    }
+    let vlist = lm["vocab_list"];
+    let v_size = len(vlist);
+    if v_size == 0 {
+        return map{ ok: false, text: "", tokens: [], count: 0, final_seed: seed, error: "untrained markov model" };
+    }
+
+    let target_len = num_floor(if is_number(max_words) { max_words } else { 14 });
+    if target_len < 1 {
+        target_len = 1;
+    }
+
+    let start_toks = _spb_tokenize(start_tok);
+    let cur = if len(start_toks) > 0 { start_toks[len(start_toks) - 1] } else { vlist[0] };
+    let prev = if len(start_toks) > 1 { start_toks[len(start_toks) - 2] } else { "" };
+
+    let out_words = [];
+    if len(start_toks) > 0 {
+        let si = 0;
+        while si < len(start_toks) and len(out_words) < target_len {
+            push(out_words, start_toks[si]);
+            si = si + 1;
+        }
+    } else {
+        push(out_words, cur);
+    }
+
+    let bigrams = lm["bigrams"];
+    let trigrams = lm["trigrams"];
+    let vocab = lm["vocab"];
+    let cur_seed = seed;
+
+    while len(out_words) < target_len {
+        let dist_map = nil;
+        if len(prev) > 0 {
+            let tkey = prev + " " + cur;
+            if map_has(trigrams, tkey) {
+                dist_map = trigrams[tkey];
+            }
+        }
+        if dist_map == nil and map_has(bigrams, cur) {
+            dist_map = bigrams[cur];
+        }
+        if dist_map == nil {
+            dist_map = vocab;
+        }
+
+        let cand_keys = _spb_sort_str_keys(map_keys(dist_map));
+        if len(cand_keys) == 0 {
+            break;
+        }
+
+        // Compute Laplace add-1 smoothed log-probabilities over candidates
+        let total_cnt = 0.0;
+        let ci = 0;
+        while ci < len(cand_keys) {
+            total_cnt = total_cnt + (dist_map[cand_keys[ci]] * 1.0);
+            ci = ci + 1;
+        }
+        let denom = total_cnt + (v_size * 1.0);
+        let log_scores = [];
+        let li = 0;
+        while li < len(cand_keys) {
+            let cnt = dist_map[cand_keys[li]] * 1.0;
+            let lap_p = (cnt + 1.0) / denom;
+            push(log_scores, num_ln(lap_p));
+            li = li + 1;
+        }
+
+        let probs = spb_softmax_temp(log_scores, temp);
+        let samp = spb_nucleus_sample(probs, 0.92, cur_seed);
+        cur_seed = samp["next_seed"];
+        let nxt_word = cand_keys[samp["index"]];
+        push(out_words, nxt_word);
+        prev = cur;
+        cur = nxt_word;
+    }
+
+    return map{
+        ok: true,
+        text: str_join(out_words, " "),
+        tokens: out_words,
+        count: len(out_words),
+        final_seed: cur_seed
+    };
+}
+
+// ============================================================================
+// Exports
+// ============================================================================
+
+export SPB_VERSION;
+export spb_softmax_temp, spb_shannon_entropy;
+export spb_kl_divergence, spb_js_divergence;
+export spb_dirichlet_ood_smooth, spb_bayes_theorem;
+export spb_nucleus_sample, spb_ece_score, spb_brier_score;
+export spb_markov_new, spb_markov_train, spb_markov_generate;

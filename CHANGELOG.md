@@ -2,6 +2,19 @@
 
 All notable changes to **PBLang** are documented in this file.
 
+## [`5.11.0`] — 2026-12-10 (100% Pure-`PBLang` Omni-Category Expansion: Embedded Omni-Polyglot v3 (`150` Families / `86` Zero-Subprocess Native Engines / 20+ Transpiler), 7 New Zero-Import Stdlib Pillars Across AI/Data/Testing/Web/Science/Security/Workflow, Prelude v5.11 & Stage-4 Zero-C `info`)
+
+- **Embedded 100% Pure-`PBLang` Omni-Polyglot v3 (`stdlib/polyglot_universal.sapp`, `stdlib/polyglot.sapp`, `tests/v5110_polyglot_v3_test.sapp` — `26/26 PASS`)**:
+  - Expanded catalog to **150 canonical language families / 499 IDs** and **86 zero-subprocess native Pure-`PBLang` engines** (`+r`, `+julia`, `+elixir`, `+perl` Fail-Closed security scanner, `+clojure`, `+ini`/`dotenv`, `+regex`/`glob`, `+csv_query`).
+  - Extended `transpile_to_pblang` to **20+ dedicated languages** (`+r`, `+julia`, `+perl`, `+elixir`, `+dart`, all live-executed via `pblang eval`) and added **`transpile_summary`** & **`transpile_and_verify_batch`**.
+- **7 New Zero-Import Pure-`PBLang` Stdlib Pillars & Prelude v5.11 (`0` External Imports, `82/82` New Checks PASS)**:
+  - **`stdlib/ai/sovereign_probabilistic_bayes.sapp`** (`tests/v5110_prob_data_stage4_test.sapp` — `26/26 PASS`): Temperature-scaled Softmax, Shannon entropy, KL & bounded Jensen-Shannon divergence, Dirichlet OOD smoothing, binary Bayes theorem, Top-P nucleus sampler, ECE/Brier calibration, and bounded bigram/trigram Markov LM.
+  - **`stdlib/data/sovereign_dataset_pipeline.sapp`**: RFC-4180 quote-safe CSV/TSV & JSONL codecs, normalized deduplication, deterministic stratified splitting with zero-leakage verifier, SHA-256 bundle manifest builder, and TF-IDF cosine search.
+  - **`stdlib/prelude.sapp` (`v5.11.0`)**, **`stdlib/testing/sovereign_test_suite.sapp`**, **`stdlib/net/sovereign_web_api_kit.sapp`** (`tests/v5110_ergonomics_testing_web_test.sapp` — `28/28 PASS`): Functional combinators (`arr_map`/`filter`/`reduce`/`sort_by_key`/`frequencies`), Unicode `fmt_table`/`fmt_box`/`fmt_progress_bar`/`fmt_sparkline`, bounded memo cache, zero-boilerplate testing/assertions/bench suite, Fail-Closed URL parser, `:param` HTTP router, security headers & token-bucket rate limiter.
+  - **`stdlib/science/sovereign_physics_units_chem.sapp`**, **`stdlib/security/sovereign_zero_trust_kit.sapp`**, **`stdlib/core/sovereign_datetime_workflow.sapp`** (`tests/v5110_science_security_workflow_test.sapp` — `28/28 PASS`): CODATA constants, SI unit converter, kinematics/Ohm/ideal-gas, periodic table + chemical molar mass parser; constant-time compare, password entropy audit, Base64URL, Fail-Closed JWT inspector (`alg:none` blocked), default-deny RBAC & 7-category DLP redactor; ISO-8601 civil calendar/weekday math, Pub/Sub EventBus, Fail-Closed FSM & Circuit Breaker/Backoff.
+- **Stage-4 Zero-C / Zero-GLIBC (`v5.11.0-stage4-pure`, `9/9 PASS`) & Zero New C Features**:
+  - Added `info [--json]` and `:info` REPL introspection to the static `152 KiB` Stage-4 Pure-`PBLang` ELF64 compiler/runtime (`stdlib/devtools/sovereign_pure_runtime.sapp`) and bumped `tools/pbdoctor.sapp` to `5.11.0`.
+
 ## [`5.10.0`] — 2026-12-10 (100% Pure-`PBLang` Embedded Omni-Polyglot v2, Batch Transpiler-to-Pure-`PBLang`, Zero-Import UI Icon/Theme Kit & Linear Algebra/DSP Stdlib, Built-In Emulated Universal Release Verifier & Stage-4 Zero-C `version`/`bench`)
 
 - **Embedded 100% Pure-`PBLang` Omni-Polyglot v2 (`stdlib/polyglot_universal.sapp`, `stdlib/polyglot.sapp`, `tests/v5100_polyglot_batch_and_engines_test.sapp` — `28/28 PASS`)**:

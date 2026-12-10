@@ -1,0 +1,739 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/net/sovereign_web_api_kit.sapp — PBLang v5.11.0 Pure Web, REST/JSON-RPC API & Security Kit
+//
+// Zero external `stdlib:` imports — works cleanly in full runtime, bare-metal,
+// initrd, WASI, and zero-stdlib environments. 100% pure PBLang (.sapp).
+
+let WAK_VERSION = "5.11.0";
+
+// ============================================================================
+// Internal Security, Byte & Encoding Helpers (Zero External Dependencies)
+// ============================================================================
+
+fn _wak_has_control_chars(s) {
+    let bs = str_to_bytes(s);
+    let i = 0;
+    while i < len(bs) {
+        let b = bs[i];
+        if b < 32 or b == 127 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn _wak_find_char(s, ch) {
+    let sl = len(s);
+    let i = 0;
+    while i < sl {
+        if str_slice(s, i, i + 1) == ch {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn _wak_find_substr(s, sub) {
+    let sl = len(s);
+    let subl = len(sub);
+    if subl == 0 or subl > sl {
+        return -1;
+    }
+    let i = 0;
+    while i <= sl - subl {
+        if str_slice(s, i, i + subl) == sub {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn _wak_is_unreserved_byte(b) {
+    if b >= 65 and b <= 90 { return true; }
+    if b >= 97 and b <= 122 { return true; }
+    if b >= 48 and b <= 57 { return true; }
+    if b == 45 or b == 95 or b == 46 or b == 126 { return true; }
+    return false;
+}
+
+fn _wak_hex_nibble(n) {
+    let hex_chars = "0123456789ABCDEF";
+    return str_slice(hex_chars, n, n + 1);
+}
+
+fn _wak_hex_val(b) {
+    if b >= 48 and b <= 57 { return b - 48; }
+    if b >= 65 and b <= 70 { return (b - 65) + 10; }
+    if b >= 97 and b <= 102 { return (b - 97) + 10; }
+    return -1;
+}
+
+fn _wak_percent_encode(s) {
+    let bs = str_to_bytes(str(s));
+    let parts = [];
+    let i = 0;
+    while i < len(bs) {
+        let b = bs[i];
+        if _wak_is_unreserved_byte(b) {
+            push(parts, bytes_to_str([b]));
+        } else {
+            let hi = num_floor(b / 16);
+            let lo = b - (hi * 16);
+            push(parts, "%" + _wak_hex_nibble(hi) + _wak_hex_nibble(lo));
+        }
+        i = i + 1;
+    }
+    return str_join(parts, "");
+}
+
+fn _wak_percent_decode(s) {
+    let bs = str_to_bytes(str(s));
+    let out_bytes = [];
+    let i = 0;
+    let blen = len(bs);
+    while i < blen {
+        let b = bs[i];
+        if b == 43 {
+            // '+' -> space in query strings
+            push(out_bytes, 32);
+            i = i + 1;
+        } else if b == 37 and (i + 2) < blen {
+            let h1 = _wak_hex_val(bs[i + 1]);
+            let h2 = _wak_hex_val(bs[i + 2]);
+            if h1 >= 0 and h2 >= 0 {
+                push(out_bytes, (h1 * 16) + h2);
+                i = i + 3;
+            } else {
+                push(out_bytes, b);
+                i = i + 1;
+            }
+        } else {
+            push(out_bytes, b);
+            i = i + 1;
+        }
+    }
+    return bytes_to_str(out_bytes);
+}
+
+fn _wak_sort_strings(arr) {
+    let out = [];
+    let i = 0;
+    while i < len(arr) {
+        push(out, str(arr[i]));
+        i = i + 1;
+    }
+    let n = len(out);
+    let idx = 1;
+    while idx < n {
+        let key_s = out[idx];
+        let j = idx - 1;
+        while j >= 0 and out[j] > key_s {
+            out[j + 1] = out[j];
+            j = j - 1;
+        }
+        out[j + 1] = key_s;
+        idx = idx + 1;
+    }
+    return out;
+}
+
+fn _wak_parse_port_str(pstr) {
+    if len(pstr) == 0 or len(pstr) > 5 {
+        return -1;
+    }
+    let bs = str_to_bytes(pstr);
+    let acc = 0.0;
+    let i = 0;
+    while i < len(bs) {
+        let b = bs[i];
+        if b < 48 or b > 57 {
+            return -1;
+        }
+        acc = (acc * 10.0) + (b - 48);
+        i = i + 1;
+    }
+    if acc < 1.0 or acc > 65535.0 {
+        return -1;
+    }
+    return to_int(acc);
+}
+
+fn _wak_url_fail(code, msg) {
+    return map{
+        ok: false,
+        scheme: "",
+        host: "",
+        port: nil,
+        path: "",
+        query_raw: "",
+        query: map{},
+        fragment: "",
+        error: str(msg),
+        code: str(code)
+    };
+}
+
+fn _wak_is_allowed_scheme(scheme_lo) {
+    return scheme_lo == "http" or scheme_lo == "https" or scheme_lo == "ws" or scheme_lo == "wss";
+}
+
+// ============================================================================
+// 1. Query Encoding / Decoding & Fail-Closed URL Parser / Builder
+// ============================================================================
+
+fn query_encode(params_map) {
+    if not is_map(params_map) {
+        return "";
+    }
+    let ks = _wak_sort_strings(map_keys(params_map));
+    let pairs = [];
+    let i = 0;
+    while i < len(ks) {
+        let k = ks[i];
+        let v = params_map[k];
+        if v != nil {
+            push(pairs, _wak_percent_encode(k) + "=" + _wak_percent_encode(str(v)));
+        }
+        i = i + 1;
+    }
+    return str_join(pairs, "&");
+}
+
+fn query_decode(qs) {
+    let out = map{};
+    if not is_string(qs) {
+        return out;
+    }
+    let raw = str(qs);
+    if str_starts_with(raw, "?") {
+        raw = str_slice(raw, 1, len(raw));
+    }
+    if len(raw) == 0 {
+        return out;
+    }
+    let segs = str_split(raw, "&");
+    let i = 0;
+    while i < len(segs) {
+        let seg = segs[i];
+        if len(seg) > 0 {
+            let eq = _wak_find_char(seg, "=");
+            if eq < 0 {
+                let k_only = _wak_percent_decode(seg);
+                if len(k_only) > 0 {
+                    out[k_only] = "";
+                }
+            } else {
+                let k_part = _wak_percent_decode(str_slice(seg, 0, eq));
+                let v_part = _wak_percent_decode(str_slice(seg, eq + 1, len(seg)));
+                if len(k_part) > 0 {
+                    out[k_part] = v_part;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn url_parse(url_str) {
+    if not is_string(url_str) {
+        return _wak_url_fail("E_INVALID_URL", "URL must be a string");
+    }
+    if _wak_has_control_chars(url_str) {
+        return _wak_url_fail("E_CONTROL_CHAR", "URL contains forbidden control or CRLF characters");
+    }
+    let trimmed = str_trim(url_str);
+    if len(trimmed) == 0 {
+        return _wak_url_fail("E_INVALID_URL", "URL must not be empty");
+    }
+
+    // Fail-Closed check on dangerous schemes regardless of case or whitespace
+    let lower_trim = str_lower(trimmed);
+    if str_starts_with(lower_trim, "javascript:")
+        or str_starts_with(lower_trim, "data:")
+        or str_starts_with(lower_trim, "vbscript:")
+        or str_starts_with(lower_trim, "file:") {
+        return _wak_url_fail("E_UNSAFE_SCHEME", "URL uses a forbidden unsafe scheme");
+    }
+
+    // Extract fragment (#...)
+    let work = trimmed;
+    let fragment = "";
+    let hash_idx = _wak_find_char(work, "#");
+    if hash_idx >= 0 {
+        fragment = str_slice(work, hash_idx + 1, len(work));
+        work = str_slice(work, 0, hash_idx);
+    }
+
+    // Extract query (?...)
+    let query_raw = "";
+    let q_idx = _wak_find_char(work, "?");
+    if q_idx >= 0 {
+        query_raw = str_slice(work, q_idx + 1, len(work));
+        work = str_slice(work, 0, q_idx);
+    }
+    let query_map = query_decode(query_raw);
+
+    // Relative path URL (starts with single '/')
+    if str_starts_with(work, "/") {
+        if str_starts_with(work, "//") {
+            return _wak_url_fail("E_AMBIGUOUS_URL", "Protocol-relative URLs are rejected Fail-Closed");
+        }
+        return map{
+            ok: true,
+            scheme: "",
+            host: "",
+            port: nil,
+            path: work,
+            query_raw: query_raw,
+            query: query_map,
+            fragment: fragment,
+            error: nil,
+            code: "OK"
+        };
+    }
+
+    // Absolute URL requires "scheme://"
+    let sep_idx = _wak_find_substr(work, "://");
+    if sep_idx <= 0 {
+        let colon_idx = _wak_find_char(work, ":");
+        if colon_idx > 0 {
+            return _wak_url_fail("E_UNSAFE_SCHEME", "Unsupported or non-network URL scheme");
+        }
+        return _wak_url_fail("E_INVALID_URL", "URL must be absolute (http/https/ws/wss) or root-relative (/...)");
+    }
+
+    let scheme = str_lower(str_slice(work, 0, sep_idx));
+    if not _wak_is_allowed_scheme(scheme) {
+        return _wak_url_fail("E_UNSAFE_SCHEME", "Disallowed URL scheme: " + scheme);
+    }
+
+    let rest = str_slice(work, sep_idx + 3, len(work));
+    let slash_idx = _wak_find_char(rest, "/");
+    let authority = if slash_idx >= 0 { str_slice(rest, 0, slash_idx) } else { rest };
+    let path_str = if slash_idx >= 0 { str_slice(rest, slash_idx, len(rest)) } else { "/" };
+
+    if len(authority) == 0 {
+        return _wak_url_fail("E_MISSING_HOST", "URL authority/host must not be empty");
+    }
+    if str_contains(authority, " ") or str_contains(authority, "@") or str_contains(authority, "\\") {
+        return _wak_url_fail("E_INVALID_HOST", "URL authority contains forbidden characters");
+    }
+
+    let host = "";
+    let port_val = nil;
+    if str_starts_with(authority, "[") {
+        // IPv6 literal host e.g. [::1]:8080
+        let close_b = _wak_find_char(authority, "]");
+        if close_b <= 1 {
+            return _wak_url_fail("E_INVALID_HOST", "Malformed IPv6 bracketed host");
+        }
+        host = str_slice(authority, 0, close_b + 1);
+        if close_b + 1 < len(authority) {
+            if str_slice(authority, close_b + 1, close_b + 2) != ":" {
+                return _wak_url_fail("E_INVALID_PORT", "Unexpected characters after IPv6 host");
+            }
+            let p_raw = str_slice(authority, close_b + 2, len(authority));
+            let parsed_p = _wak_parse_port_str(p_raw);
+            if parsed_p < 0 {
+                return _wak_url_fail("E_INVALID_PORT", "Invalid port number");
+            }
+            port_val = parsed_p;
+        }
+    } else {
+        let colon_p = _wak_find_char(authority, ":");
+        if colon_p >= 0 {
+            host = str_lower(str_slice(authority, 0, colon_p));
+            let p_raw = str_slice(authority, colon_p + 1, len(authority));
+            let parsed_p = _wak_parse_port_str(p_raw);
+            if parsed_p < 0 {
+                return _wak_url_fail("E_INVALID_PORT", "Invalid port number");
+            }
+            port_val = parsed_p;
+        } else {
+            host = str_lower(authority);
+        }
+    }
+
+    if len(host) == 0 {
+        return _wak_url_fail("E_MISSING_HOST", "URL host must not be empty");
+    }
+
+    return map{
+        ok: true,
+        scheme: scheme,
+        host: host,
+        port: port_val,
+        path: path_str,
+        query_raw: query_raw,
+        query: query_map,
+        fragment: fragment,
+        error: nil,
+        code: "OK"
+    };
+}
+
+fn url_build(parts_map) {
+    if not is_map(parts_map) {
+        return "";
+    }
+    let scheme = if map_has(parts_map, "scheme") and parts_map["scheme"] != nil { str_lower(str(parts_map["scheme"])) } else { "" };
+    let host = if map_has(parts_map, "host") and parts_map["host"] != nil { str(parts_map["host"]) } else { "" };
+    let path_str = if map_has(parts_map, "path") and parts_map["path"] != nil { str(parts_map["path"]) } else { "/" };
+    let frag = if map_has(parts_map, "fragment") and parts_map["fragment"] != nil { str(parts_map["fragment"]) } else { "" };
+
+    if _wak_has_control_chars(scheme) or _wak_has_control_chars(host) or _wak_has_control_chars(path_str) or _wak_has_control_chars(frag) {
+        return "";
+    }
+
+    let out = "";
+    if len(scheme) > 0 {
+        if not _wak_is_allowed_scheme(scheme) or len(host) == 0 {
+            return "";
+        }
+        out = scheme + "://" + host;
+        if map_has(parts_map, "port") and parts_map["port"] != nil {
+            let pv = parts_map["port"];
+            if is_number(pv) {
+                let pi = num_floor(pv);
+                if pi >= 1 and pi <= 65535 {
+                    out = out + ":" + str(pi);
+                }
+            }
+        }
+    }
+
+    if len(path_str) == 0 {
+        path_str = "/";
+    } else if len(out) > 0 and not str_starts_with(path_str, "/") {
+        path_str = "/" + path_str;
+    }
+    out = out + path_str;
+
+    let q_str = "";
+    if map_has(parts_map, "query") and is_map(parts_map["query"]) {
+        q_str = query_encode(parts_map["query"]);
+    } else if map_has(parts_map, "query_raw") and parts_map["query_raw"] != nil {
+        q_str = str(parts_map["query_raw"]);
+    }
+    if _wak_has_control_chars(q_str) {
+        return "";
+    }
+    if len(q_str) > 0 {
+        out = out + "?" + q_str;
+    }
+    if len(frag) > 0 {
+        out = out + "#" + frag;
+    }
+    return out;
+}
+
+// ============================================================================
+// 2. Dynamic Pattern HTTP Router (:param Support)
+// ============================================================================
+
+fn _wak_split_path_segments(path_str) {
+    let raw = str(path_str);
+    let q_idx = _wak_find_char(raw, "?");
+    if q_idx >= 0 {
+        raw = str_slice(raw, 0, q_idx);
+    }
+    let h_idx = _wak_find_char(raw, "#");
+    if h_idx >= 0 {
+        raw = str_slice(raw, 0, h_idx);
+    }
+    let parts = str_split(raw, "/");
+    let segs = [];
+    let i = 0;
+    while i < len(parts) {
+        if len(parts[i]) > 0 {
+            push(segs, parts[i]);
+        }
+        i = i + 1;
+    }
+    return segs;
+}
+
+fn router_new() {
+    return map{
+        version: WAK_VERSION,
+        routes: []
+    };
+}
+
+fn router_add(r, method, pattern, handler_name) {
+    let m_up = str_upper(str_trim(str(method)));
+    let pat = str_trim(str(pattern));
+    let segs = _wak_split_path_segments(pat);
+    let routes = r["routes"];
+    push(routes, map{
+        method: m_up,
+        pattern: pat,
+        segments: segs,
+        handler: str(handler_name)
+    });
+    r["routes"] = routes;
+    return r;
+}
+
+fn router_match(r, method, path) {
+    let m_up = str_upper(str_trim(str(method)));
+    let req_segs = _wak_split_path_segments(path);
+    let routes = r["routes"];
+    let i = 0;
+    while i < len(routes) {
+        let rt = routes[i];
+        let method_ok = rt["method"] == m_up or rt["method"] == "*";
+        let pat_segs = rt["segments"];
+        if method_ok and len(pat_segs) == len(req_segs) {
+            let params = map{};
+            let all_ok = true;
+            let j = 0;
+            while j < len(pat_segs) {
+                let ps = pat_segs[j];
+                let rs = req_segs[j];
+                if str_starts_with(ps, ":") and len(ps) > 1 {
+                    let pname = str_slice(ps, 1, len(ps));
+                    params[pname] = _wak_percent_decode(rs);
+                } else if ps != rs {
+                    all_ok = false;
+                    break;
+                }
+                j = j + 1;
+            }
+            if all_ok {
+                return map{
+                    matched: true,
+                    handler: rt["handler"],
+                    method: m_up,
+                    pattern: rt["pattern"],
+                    params: params
+                };
+            }
+        }
+        i = i + 1;
+    }
+    return map{
+        matched: false,
+        handler: nil,
+        method: m_up,
+        pattern: nil,
+        params: map{}
+    };
+}
+
+// ============================================================================
+// 3. Hardened HTTP Security Headers & JSON API Responses
+// ============================================================================
+
+fn _wak_status_reason(code) {
+    if code == 200 { return "OK"; }
+    if code == 201 { return "Created"; }
+    if code == 202 { return "Accepted"; }
+    if code == 204 { return "No Content"; }
+    if code == 301 { return "Moved Permanently"; }
+    if code == 302 { return "Found"; }
+    if code == 304 { return "Not Modified"; }
+    if code == 400 { return "Bad Request"; }
+    if code == 401 { return "Unauthorized"; }
+    if code == 403 { return "Forbidden"; }
+    if code == 404 { return "Not Found"; }
+    if code == 405 { return "Method Not Allowed"; }
+    if code == 409 { return "Conflict"; }
+    if code == 422 { return "Unprocessable Entity"; }
+    if code == 429 { return "Too Many Requests"; }
+    if code == 500 { return "Internal Server Error"; }
+    if code == 502 { return "Bad Gateway"; }
+    if code == 503 { return "Service Unavailable"; }
+    return "HTTP Status";
+}
+
+fn http_security_headers() {
+    return map{
+        "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "no-referrer",
+        "Strict-Transport-Security": "max-age=63072000; includeSubDomains; preload",
+        "Permissions-Policy": "geolocation=(), microphone=(), camera=()",
+        "Cross-Origin-Opener-Policy": "same-origin"
+    };
+}
+
+fn http_response_json(status, body_map, extra_headers = nil) {
+    let status_i = if is_number(status) { num_floor(status) } else { 200 };
+    if status_i < 100 or status_i > 599 {
+        status_i = 500;
+    }
+    let body_json = json_stringify(body_map);
+    let body_len = len(str_to_bytes(body_json));
+
+    let hdrs = http_security_headers();
+    hdrs["Content-Type"] = "application/json; charset=utf-8";
+    hdrs["Content-Length"] = str(body_len);
+    hdrs["Cache-Control"] = "no-store";
+
+    if is_map(extra_headers) {
+        let ks = map_keys(extra_headers);
+        let i = 0;
+        while i < len(ks) {
+            let hk = str(ks[i]);
+            let hv = str(extra_headers[ks[i]]);
+            // Fail-Closed header-injection guard: reject CR/LF/NUL headers
+            if len(hk) > 0 and not _wak_has_control_chars(hk) and not _wak_has_control_chars(hv) {
+                hdrs[hk] = hv;
+            }
+            i = i + 1;
+        }
+    }
+
+    return map{
+        ok: status_i >= 200 and status_i < 400,
+        status: status_i,
+        reason: _wak_status_reason(status_i),
+        headers: hdrs,
+        body: body_json,
+        body_bytes: body_len
+    };
+}
+
+// ============================================================================
+// 4. MIME Type Registry
+// ============================================================================
+
+fn mime_for_ext(filename) {
+    let clean = str(filename);
+    let q_idx = _wak_find_char(clean, "?");
+    if q_idx >= 0 { clean = str_slice(clean, 0, q_idx); }
+    let h_idx = _wak_find_char(clean, "#");
+    if h_idx >= 0 { clean = str_slice(clean, 0, h_idx); }
+
+    let dot_idx = -1;
+    let i = len(clean) - 1;
+    while i >= 0 {
+        let ch = str_slice(clean, i, i + 1);
+        if ch == "/" or ch == "\\" {
+            break;
+        }
+        if ch == "." {
+            dot_idx = i;
+            break;
+        }
+        i = i - 1;
+    }
+    if dot_idx < 0 or dot_idx == len(clean) - 1 {
+        return "application/octet-stream";
+    }
+    let ext = str_lower(str_slice(clean, dot_idx, len(clean)));
+    if ext == ".sapp" { return "text/x-pblang; charset=utf-8"; }
+    if ext == ".json" { return "application/json; charset=utf-8"; }
+    if ext == ".html" or ext == ".htm" { return "text/html; charset=utf-8"; }
+    if ext == ".css" { return "text/css; charset=utf-8"; }
+    if ext == ".js" or ext == ".mjs" { return "application/javascript; charset=utf-8"; }
+    if ext == ".svg" { return "image/svg+xml"; }
+    if ext == ".png" { return "image/png"; }
+    if ext == ".jpg" or ext == ".jpeg" { return "image/jpeg"; }
+    if ext == ".webp" { return "image/webp"; }
+    if ext == ".wasm" { return "application/wasm"; }
+    if ext == ".pdf" { return "application/pdf"; }
+    if ext == ".pbicon" { return "application/x-pbicon"; }
+    if ext == ".csv" { return "text/csv; charset=utf-8"; }
+    if ext == ".toml" { return "application/toml; charset=utf-8"; }
+    if ext == ".yaml" or ext == ".yml" { return "application/yaml; charset=utf-8"; }
+    if ext == ".md" { return "text/markdown; charset=utf-8"; }
+    if ext == ".txt" { return "text/plain; charset=utf-8"; }
+    if ext == ".xml" { return "application/xml; charset=utf-8"; }
+    return "application/octet-stream";
+}
+
+// ============================================================================
+// 5. Authentic Token-Bucket Per-Key Rate Limiter
+// ============================================================================
+
+fn rate_limiter_new(capacity, refill_per_sec) {
+    let cap = if is_number(capacity) and capacity > 0 { capacity * 1.0 } else { 1.0 };
+    let rate = if is_number(refill_per_sec) and refill_per_sec >= 0 { refill_per_sec * 1.0 } else { 0.0 };
+    return map{
+        version: WAK_VERSION,
+        capacity: cap,
+        refill_per_sec: rate,
+        buckets: map{},
+        total_allowed: 0,
+        total_denied: 0
+    };
+}
+
+fn rate_limiter_allow(rl, key, now_ts_ms) {
+    let k = str(key);
+    let t_now = if is_number(now_ts_ms) { now_ts_ms * 1.0 } else { now_ms() * 1.0 };
+    let cap = rl["capacity"];
+    let rate = rl["refill_per_sec"];
+    let buckets = rl["buckets"];
+
+    let bucket = nil;
+    if map_has(buckets, k) {
+        bucket = buckets[k];
+        let elapsed_ms = t_now - bucket["last_ms"];
+        if elapsed_ms > 0.0 {
+            let added = (elapsed_ms / 1000.0) * rate;
+            let next_tokens = bucket["tokens"] + added;
+            if next_tokens > cap {
+                next_tokens = cap;
+            }
+            bucket["tokens"] = next_tokens;
+            bucket["last_ms"] = t_now;
+        }
+    } else {
+        bucket = map{
+            tokens: cap,
+            last_ms: t_now
+        };
+    }
+
+    if bucket["tokens"] >= 1.0 {
+        bucket["tokens"] = bucket["tokens"] - 1.0;
+        buckets[k] = bucket;
+        rl["buckets"] = buckets;
+        rl["total_allowed"] = rl["total_allowed"] + 1;
+        return map{
+            allowed: true,
+            remaining: bucket["tokens"],
+            retry_after_ms: 0.0,
+            capacity: cap
+        };
+    }
+
+    buckets[k] = bucket;
+    rl["buckets"] = buckets;
+    rl["total_denied"] = rl["total_denied"] + 1;
+    let deficit = 1.0 - bucket["tokens"];
+    let retry_ms = if rate > 0.0 { (deficit / rate) * 1000.0 } else { -1.0 };
+    return map{
+        allowed: false,
+        remaining: bucket["tokens"],
+        retry_after_ms: retry_ms,
+        capacity: cap
+    };
+}
+
+// ============================================================================
+// Exports
+// ============================================================================
+
+export WAK_VERSION;
+export url_parse;
+export url_build;
+export query_encode;
+export query_decode;
+export router_new;
+export router_add;
+export router_match;
+export http_security_headers;
+export http_response_json;
+export mime_for_ext;
+export rate_limiter_new;
+export rate_limiter_allow;

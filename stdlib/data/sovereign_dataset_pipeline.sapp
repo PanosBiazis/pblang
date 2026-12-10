@@ -1,0 +1,732 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/data/sovereign_dataset_pipeline.sapp — PBLang v5.11.0 Reusable Multi-Format
+// Dataset Engineering, Deduplication, Stratified Splitting, Integrity & TF-IDF Pipeline
+//
+// Zero external stdlib dependencies — works in full runtime, bare-metal, initrd, WASI,
+// and Entelechon OS zero-stdlib environments. 100% Pure PBLang (0 C, 0 Python).
+
+let SDP_VERSION = "5.11.0";
+
+// ============================================================================
+// Internal Zero-Dependency Helpers
+// ============================================================================
+
+fn _sdp_is_ws(c) {
+    return c == 32 or c == 9 or c == 10 or c == 13;
+}
+
+fn _sdp_norm_key(raw) {
+    let s = str_lower(str_trim(str(raw)));
+    let n = len(s);
+    let out = "";
+    let prev_ws = false;
+    let i = 0;
+    while i < n {
+        let c = strcharcodeat(s, i);
+        if _sdp_is_ws(c) {
+            if not prev_ws {
+                out = out + " ";
+                prev_ws = true;
+            }
+        } else {
+            out = out + str_slice(s, i, i + 1);
+            prev_ws = false;
+        }
+        i = i + 1;
+    }
+    return str_trim(out);
+}
+
+fn _sdp_extract_field(row, field_name) {
+    if is_map(row) and map_has(row, field_name) {
+        let v = row[field_name];
+        if v == nil {
+            return "";
+        }
+        return str(v);
+    }
+    if is_string(row) {
+        return row;
+    }
+    return json_stringify(row);
+}
+
+fn _sdp_sort_strings(arr) {
+    let out = [];
+    let i = 0;
+    while i < len(arr) {
+        push(out, str(arr[i]));
+        i = i + 1;
+    }
+    let j = 1;
+    while j < len(out) {
+        let cur = out[j];
+        let k = j - 1;
+        while k >= 0 and out[k] > cur {
+            out[k + 1] = out[k];
+            k = k - 1;
+        }
+        out[k + 1] = cur;
+        j = j + 1;
+    }
+    return out;
+}
+
+fn _sdp_is_tok_char(c) {
+    if c >= 48 and c <= 57 { return true; }
+    if c >= 65 and c <= 90 { return true; }
+    if c >= 97 and c <= 122 { return true; }
+    if c == 95 { return true; }
+    if c >= 128 { return true; }
+    return false;
+}
+
+fn _sdp_tokenize(text) {
+    let s = str_lower(str(text));
+    let n = len(s);
+    let toks = [];
+    let i = 0;
+    while i < n {
+        while i < n and not _sdp_is_tok_char(strcharcodeat(s, i)) {
+            i = i + 1;
+        }
+        let st = i;
+        while i < n and _sdp_is_tok_char(strcharcodeat(s, i)) {
+            i = i + 1;
+        }
+        if i > st {
+            push(toks, str_slice(s, st, i));
+        }
+    }
+    return toks;
+}
+
+// ============================================================================
+// 1. RFC-4180 Quote-Safe CSV / TSV Parser & Serializer
+// ============================================================================
+
+fn sdp_parse_csv(text, delim = ",") {
+    let s = str(text);
+    let d_str = if is_string(delim) and len(delim) > 0 { str_slice(delim, 0, 1) } else { "," };
+    let d_code = strcharcodeat(d_str, 0);
+    let n = len(s);
+
+    let records = [];
+    let cur_row = [];
+    let cur_field = "";
+    let in_quotes = false;
+    let field_started = false;
+    let i = 0;
+
+    while i < n {
+        let c = strcharcodeat(s, i);
+        if in_quotes {
+            if c == 34 {
+                if i + 1 < n and strcharcodeat(s, i + 1) == 34 {
+                    cur_field = cur_field + "\"";
+                    i = i + 2;
+                } else {
+                    in_quotes = false;
+                    i = i + 1;
+                }
+            } else {
+                cur_field = cur_field + str_slice(s, i, i + 1);
+                i = i + 1;
+            }
+        } else {
+            if c == 34 and not field_started {
+                in_quotes = true;
+                field_started = true;
+                i = i + 1;
+            } elif c == d_code {
+                push(cur_row, cur_field);
+                cur_field = "";
+                field_started = false;
+                i = i + 1;
+            } elif c == 13 or c == 10 {
+                push(cur_row, cur_field);
+                cur_field = "";
+                field_started = false;
+                if not (len(cur_row) == 1 and cur_row[0] == "") {
+                    push(records, cur_row);
+                }
+                cur_row = [];
+                if c == 13 and i + 1 < n and strcharcodeat(s, i + 1) == 10 {
+                    i = i + 2;
+                } else {
+                    i = i + 1;
+                }
+            } else {
+                cur_field = cur_field + str_slice(s, i, i + 1);
+                field_started = true;
+                i = i + 1;
+            }
+        }
+    }
+
+    if len(cur_row) > 0 or len(cur_field) > 0 or field_started {
+        push(cur_row, cur_field);
+        if not (len(cur_row) == 1 and cur_row[0] == "") {
+            push(records, cur_row);
+        }
+    }
+
+    if len(records) == 0 {
+        return map{ ok: true, headers: [], rows: [], count: 0, raw_records: [] };
+    }
+
+    let headers = records[0];
+    let rows = [];
+    let ri = 1;
+    while ri < len(records) {
+        let rec = records[ri];
+        let obj = map{};
+        let ci = 0;
+        while ci < len(headers) {
+            let h = headers[ci];
+            let cell = if ci < len(rec) { rec[ci] } else { "" };
+            obj[h] = cell;
+            ci = ci + 1;
+        }
+        push(rows, obj);
+        ri = ri + 1;
+    }
+
+    return map{
+        ok: true,
+        headers: headers,
+        rows: rows,
+        count: len(rows),
+        raw_records: records
+    };
+}
+
+fn _sdp_csv_escape_cell(val, d_str) {
+    let s = if val == nil { "" } else { str(val) };
+    let needs_quote = str_contains(s, d_str)
+        or str_contains(s, "\"")
+        or str_contains(s, "\n")
+        or str_contains(s, "\r");
+    if not needs_quote {
+        return s;
+    }
+    let escaped = str_replace_all(s, "\"", "\"\"");
+    return "\"" + escaped + "\"";
+}
+
+fn sdp_to_csv(headers, rows, delim = ",") {
+    let d_str = if is_string(delim) and len(delim) > 0 { str_slice(delim, 0, 1) } else { "," };
+    let lines = [];
+
+    if is_array(headers) and len(headers) > 0 {
+        let h_cells = [];
+        let hi = 0;
+        while hi < len(headers) {
+            push(h_cells, _sdp_csv_escape_cell(headers[hi], d_str));
+            hi = hi + 1;
+        }
+        push(lines, str_join(h_cells, d_str));
+    }
+
+    if is_array(rows) {
+        let ri = 0;
+        while ri < len(rows) {
+            let row = rows[ri];
+            let cells = [];
+            if is_map(row) and is_array(headers) {
+                let ci = 0;
+                while ci < len(headers) {
+                    let h = str(headers[ci]);
+                    let val = map_get(row, h, "");
+                    push(cells, _sdp_csv_escape_cell(val, d_str));
+                    ci = ci + 1;
+                }
+            } elif is_array(row) {
+                let ai = 0;
+                while ai < len(row) {
+                    push(cells, _sdp_csv_escape_cell(row[ai], d_str));
+                    ai = ai + 1;
+                }
+            }
+            push(lines, str_join(cells, d_str));
+            ri = ri + 1;
+        }
+    }
+
+    return str_join(lines, "\n");
+}
+
+// ============================================================================
+// 2. Streaming JSONL Parser & Serializer
+// ============================================================================
+
+fn sdp_parse_jsonl(text) {
+    let s = str_replace_all(str(text), "\r\n", "\n");
+    let raw_lines = str_split(s, "\n");
+    let rows = [];
+    let errs = [];
+    let i = 0;
+    while i < len(raw_lines) {
+        let ln = str_trim(raw_lines[i]);
+        if len(ln) > 0 {
+            let parsed_ok = true;
+            let parsed_val = nil;
+            let err_msg = "";
+            try {
+                parsed_val = json_parse(ln);
+            } catch e {
+                parsed_ok = false;
+                err_msg = str(e);
+            }
+            if parsed_ok {
+                push(rows, parsed_val);
+            } else {
+                push(errs, map{ line: i + 1, error: err_msg });
+            }
+        }
+        i = i + 1;
+    }
+    return map{
+        ok: len(errs) == 0,
+        rows: rows,
+        count: len(rows),
+        error_count: len(errs),
+        errors: errs
+    };
+}
+
+fn sdp_to_jsonl(rows) {
+    if not is_array(rows) or len(rows) == 0 {
+        return "";
+    }
+    let lines = [];
+    let i = 0;
+    while i < len(rows) {
+        push(lines, json_stringify(rows[i]));
+        i = i + 1;
+    }
+    return str_join(lines, "\n");
+}
+
+// ============================================================================
+// 3. Normalized Case-Insensitive Deduplicator
+// ============================================================================
+
+fn sdp_deduplicate(rows, key_field = "text") {
+    if not is_array(rows) {
+        return map{ ok: false, unique_rows: [], removed_count: 0, original_count: 0, unique_count: 0, error: "rows must be an array" };
+    }
+    let seen = map{};
+    let unique_rows = [];
+    let removed = 0;
+    let i = 0;
+    while i < len(rows) {
+        let row = rows[i];
+        let k = _sdp_norm_key(_sdp_extract_field(row, key_field));
+        if map_has(seen, k) {
+            removed = removed + 1;
+        } else {
+            seen[k] = true;
+            push(unique_rows, row);
+        }
+        i = i + 1;
+    }
+    return map{
+        ok: true,
+        unique_rows: unique_rows,
+        removed_count: removed,
+        original_count: len(rows),
+        unique_count: len(unique_rows)
+    };
+}
+
+// ============================================================================
+// 4. Deterministic Stratified Split & Zero-Leakage Verifier
+// ============================================================================
+
+fn _sdp_sort_scored_items(items) {
+    let out = [];
+    let i = 0;
+    while i < len(items) {
+        push(out, items[i]);
+        i = i + 1;
+    }
+    let j = 1;
+    while j < len(out) {
+        let cur = out[j];
+        let k = j - 1;
+        while k >= 0 and out[k]["rank"] > cur["rank"] {
+            out[k + 1] = out[k];
+            k = k - 1;
+        }
+        out[k + 1] = cur;
+        j = j + 1;
+    }
+    return out;
+}
+
+fn sdp_stratified_split(rows, label_field = "domain", train_pct = 0.8, val_pct = 0.1) {
+    if not is_array(rows) {
+        return map{ ok: false, train: [], val: [], test: [], counts: map{ total: 0, train: 0, val: 0, test: 0 }, strata: map{}, error: "rows must be an array" };
+    }
+    let tr_p = if is_number(train_pct) { num_clamp(train_pct * 1.0, 0.0, 1.0) } else { 0.8 };
+    let va_p = if is_number(val_pct) { num_clamp(val_pct * 1.0, 0.0, 1.0 - tr_p) } else { 0.1 };
+    let te_p = num_clamp(1.0 - tr_p - va_p, 0.0, 1.0);
+
+    // Group rows deterministically by label
+    let groups = map{};
+    let i = 0;
+    while i < len(rows) {
+        let row = rows[i];
+        let lbl = _sdp_extract_field(row, label_field);
+        if not map_has(groups, lbl) {
+            groups[lbl] = [];
+        }
+        let rank_key = sha256(lbl + "|" + str(i) + "|" + json_stringify(row));
+        push(groups[lbl], map{ rank: rank_key, row: row });
+        i = i + 1;
+    }
+
+    let sorted_labels = _sdp_sort_strings(map_keys(groups));
+    let train_rows = [];
+    let val_rows = [];
+    let test_rows = [];
+    let strata_info = map{};
+
+    let li = 0;
+    while li < len(sorted_labels) {
+        let lbl = sorted_labels[li];
+        let ordered = _sdp_sort_scored_items(groups[lbl]);
+        let g_len = len(ordered);
+
+        let n_train = num_floor((g_len * tr_p) + 0.0000001);
+        let n_val = num_floor((g_len * va_p) + 0.0000001);
+        let n_test = g_len - n_train - n_val;
+
+        if g_len >= 3 and tr_p > 0.0 and va_p > 0.0 and te_p > 0.0 {
+            if n_val == 0 {
+                n_val = 1;
+                if n_train > 1 {
+                    n_train = n_train - 1;
+                } elif n_test > 1 {
+                    n_test = n_test - 1;
+                }
+            }
+            if n_test == 0 {
+                n_test = 1;
+                if n_train > 1 {
+                    n_train = n_train - 1;
+                } elif n_val > 1 {
+                    n_val = n_val - 1;
+                }
+            }
+            if n_train == 0 {
+                n_train = 1;
+                if n_test > 1 {
+                    n_test = n_test - 1;
+                } elif n_val > 1 {
+                    n_val = n_val - 1;
+                }
+            }
+        } elif g_len == 1 {
+            n_train = 1;
+            n_val = 0;
+            n_test = 0;
+        }
+
+        let gi = 0;
+        while gi < g_len {
+            let r_item = ordered[gi]["row"];
+            if gi < n_train {
+                push(train_rows, r_item);
+            } elif gi < n_train + n_val {
+                push(val_rows, r_item);
+            } else {
+                push(test_rows, r_item);
+            }
+            gi = gi + 1;
+        }
+
+        strata_info[lbl] = map{
+            total: g_len,
+            train: n_train,
+            val: n_val,
+            test: g_len - n_train - n_val
+        };
+        li = li + 1;
+    }
+
+    return map{
+        ok: true,
+        train: train_rows,
+        val: val_rows,
+        test: test_rows,
+        counts: map{
+            total: len(rows),
+            train: len(train_rows),
+            val: len(val_rows),
+            test: len(test_rows)
+        },
+        strata: strata_info
+    };
+}
+
+fn sdp_verify_no_leakage(train, val, test, key_field = "text") {
+    let tr_set = map{};
+    let va_set = map{};
+
+    let i = 0;
+    while is_array(train) and i < len(train) {
+        let k = _sdp_norm_key(_sdp_extract_field(train[i], key_field));
+        tr_set[k] = true;
+        i = i + 1;
+    }
+
+    let tv_leaks = 0;
+    let tt_leaks = 0;
+    let vt_leaks = 0;
+    let leaked_keys = [];
+    let leaked_seen = map{};
+
+    let j = 0;
+    while is_array(val) and j < len(val) {
+        let k = _sdp_norm_key(_sdp_extract_field(val[j], key_field));
+        va_set[k] = true;
+        if map_has(tr_set, k) {
+            tv_leaks = tv_leaks + 1;
+            if not map_has(leaked_seen, k) {
+                leaked_seen[k] = true;
+                push(leaked_keys, k);
+            }
+        }
+        j = j + 1;
+    }
+
+    let m = 0;
+    while is_array(test) and m < len(test) {
+        let k = _sdp_norm_key(_sdp_extract_field(test[m], key_field));
+        if map_has(tr_set, k) {
+            tt_leaks = tt_leaks + 1;
+            if not map_has(leaked_seen, k) {
+                leaked_seen[k] = true;
+                push(leaked_keys, k);
+            }
+        }
+        if map_has(va_set, k) {
+            vt_leaks = vt_leaks + 1;
+            if not map_has(leaked_seen, k) {
+                leaked_seen[k] = true;
+                push(leaked_keys, k);
+            }
+        }
+        m = m + 1;
+    }
+
+    let total_leaks = tv_leaks + tt_leaks + vt_leaks;
+    return map{
+        ok: total_leaks == 0,
+        clean: total_leaks == 0,
+        leak_count: total_leaks,
+        train_val_leaks: tv_leaks,
+        train_test_leaks: tt_leaks,
+        val_test_leaks: vt_leaks,
+        leaked_keys: leaked_keys
+    };
+}
+
+// ============================================================================
+// 5. Cryptographic SHA-256 Dataset Manifest & Bundle Root Builder
+// ============================================================================
+
+fn sdp_build_manifest(dataset_name, files_map) {
+    if not is_map(files_map) {
+        return map{ ok: false, error: "files_map must be a map of filename -> content" };
+    }
+    let dname = str(dataset_name);
+    let names = _sdp_sort_strings(map_keys(files_map));
+    let entries = [];
+    let file_hashes = map{};
+    let canonical_lines = [];
+    let total_bytes = 0;
+
+    let i = 0;
+    while i < len(names) {
+        let fname = names[i];
+        let content = str(files_map[fname]);
+        let h = sha256(content);
+        let b_len = len(content);
+        total_bytes = total_bytes + b_len;
+        file_hashes[fname] = h;
+        push(entries, map{
+            path: fname,
+            bytes: b_len,
+            sha256: h
+        });
+        push(canonical_lines, fname + ":" + h + ":" + str(b_len));
+        i = i + 1;
+    }
+
+    let root_payload = "sdp-manifest-v1\n" + dname + "\n" + str_join(canonical_lines, "\n");
+    let bundle_root = sha256(root_payload);
+
+    return map{
+        ok: true,
+        version: SDP_VERSION,
+        dataset_name: dname,
+        file_count: len(entries),
+        total_bytes: total_bytes,
+        files: entries,
+        file_hashes: file_hashes,
+        bundle_root_sha256: bundle_root
+    };
+}
+
+// ============================================================================
+// 6. Pure-PBLang TF-IDF Cosine Retrieval Engine
+// ============================================================================
+
+fn sdp_tfidf_search(rows, query, text_field = "text", top_k = 5) {
+    if not is_array(rows) or len(rows) == 0 {
+        return map{ ok: true, query: str(query), total_docs: 0, match_count: 0, results: [] };
+    }
+    let q_toks = _sdp_tokenize(query);
+    if len(q_toks) == 0 {
+        return map{ ok: true, query: str(query), total_docs: len(rows), match_count: 0, results: [] };
+    }
+
+    let n_docs = len(rows);
+    let k_lim = num_floor(if is_number(top_k) { top_k } else { 5 });
+    if k_lim < 1 {
+        k_lim = 1;
+    }
+
+    // Build per-document term frequencies & corpus document frequencies
+    let doc_tfs = [];
+    let doc_lens = [];
+    let df = map{};
+    let di = 0;
+    while di < n_docs {
+        let txt = _sdp_extract_field(rows[di], text_field);
+        let toks = _sdp_tokenize(txt);
+        let tf_m = map{};
+        let seen_d = map{};
+        let ti = 0;
+        while ti < len(toks) {
+            let tk = toks[ti];
+            tf_m[tk] = map_get(tf_m, tk, 0) + 1;
+            if not map_has(seen_d, tk) {
+                seen_d[tk] = true;
+                df[tk] = map_get(df, tk, 0) + 1;
+            }
+            ti = ti + 1;
+        }
+        push(doc_tfs, tf_m);
+        push(doc_lens, len(toks));
+        di = di + 1;
+    }
+
+    // Build query TF-IDF vector & L2 norm
+    let q_tf = map{};
+    let qi = 0;
+    while qi < len(q_toks) {
+        let qt = q_toks[qi];
+        q_tf[qt] = map_get(q_tf, qt, 0) + 1;
+        qi = qi + 1;
+    }
+
+    let q_keys = map_keys(q_tf);
+    let q_vec = map{};
+    let q_norm_sq = 0.0;
+    let q_len_f = len(q_toks) * 1.0;
+    let qk = 0;
+    while qk < len(q_keys) {
+        let term = q_keys[qk];
+        let tf_val = (q_tf[term] * 1.0) / q_len_f;
+        let df_val = map_get(df, term, 0) * 1.0;
+        let idf_val = num_ln(((n_docs * 1.0) + 1.0) / (df_val + 1.0)) + 1.0;
+        let w = tf_val * idf_val;
+        q_vec[term] = w;
+        q_norm_sq = q_norm_sq + (w * w);
+        qk = qk + 1;
+    }
+    let q_norm = num_sqrt(q_norm_sq);
+    if q_norm <= 0.0 {
+        return map{ ok: true, query: str(query), total_docs: n_docs, match_count: 0, results: [] };
+    }
+
+    // Score each document via exact TF-IDF cosine similarity
+    let scored = [];
+    let si = 0;
+    while si < n_docs {
+        let d_tf = doc_tfs[si];
+        let d_len = doc_lens[si];
+        if d_len > 0 {
+            let d_len_f = d_len * 1.0;
+            let dot_v = 0.0;
+            let d_norm_sq = 0.0;
+            let d_keys = map_keys(d_tf);
+            let dk = 0;
+            while dk < len(d_keys) {
+                let term = d_keys[dk];
+                let tf_val = (d_tf[term] * 1.0) / d_len_f;
+                let df_val = map_get(df, term, 0) * 1.0;
+                let idf_val = num_ln(((n_docs * 1.0) + 1.0) / (df_val + 1.0)) + 1.0;
+                let dw = tf_val * idf_val;
+                d_norm_sq = d_norm_sq + (dw * dw);
+                if map_has(q_vec, term) {
+                    dot_v = dot_v + (q_vec[term] * dw);
+                }
+                dk = dk + 1;
+            }
+            if dot_v > 0.0 and d_norm_sq > 0.0 {
+                let cos_sim = dot_v / (q_norm * num_sqrt(d_norm_sq));
+                push(scored, map{
+                    index: si,
+                    score: cos_sim,
+                    row: rows[si]
+                });
+            }
+        }
+        si = si + 1;
+    }
+
+    // Deterministic descending sort by score (tie-break by index ascending)
+    let j = 1;
+    while j < len(scored) {
+        let cur = scored[j];
+        let k = j - 1;
+        while k >= 0 and (scored[k]["score"] < cur["score"] or (scored[k]["score"] == cur["score"] and scored[k]["index"] > cur["index"])) {
+            scored[k + 1] = scored[k];
+            k = k - 1;
+        }
+        scored[k + 1] = cur;
+        j = j + 1;
+    }
+
+    let top_res = [];
+    let r = 0;
+    while r < len(scored) and r < k_lim {
+        push(top_res, scored[r]);
+        r = r + 1;
+    }
+
+    return map{
+        ok: true,
+        query: str(query),
+        total_docs: n_docs,
+        match_count: len(top_res),
+        results: top_res
+    };
+}
+
+// ============================================================================
+// Exports
+// ============================================================================
+
+export SDP_VERSION;
+export sdp_parse_csv, sdp_to_csv;
+export sdp_parse_jsonl, sdp_to_jsonl;
+export sdp_deduplicate;
+export sdp_stratified_split, sdp_verify_no_leakage;
+export sdp_build_manifest, sdp_tfidf_search;
