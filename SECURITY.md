@@ -1,33 +1,34 @@
-# Security & Privacy Policy (`PBLang 5.14.0`)
+# Security & Privacy Policy (`PBLang 5.15.0`)
 
 ## Supported Versions
 
 | Version | Channel | Supported | Security Updates |
 | :--- | :--- | :--- | :--- |
-| **`5.14.x`** | **`stable`** | ✅ **Yes** | Active support — **Non-Blocking Scoped TTL/Audited Security Lab Overrides (`stdlib/security/sovereign_human_guardrails.sapp` v5.14.0: `authorized_lab` profile, per-instance `guard_grant_scoped_override` with mandatory `confirm_ack`, bounded `target_scope`, auto-expiring `ttl_ms`, tamper-evident SHA-256 hash-chained `audit_log`, zero cross-profile bleed, non-overridable cloud IMDS & `/etc/shadow`)**, **64-Language / 28-Script / 12-Modality Synthetic Data Generator (`stdlib/data/sovereign_synthetic_data_generator.sapp`)**, `tools/pbflow.sapp` (`override-demo` & `lab_audit`), plus all `5.13` Visual Design/Speed/Guardrails/PQC protections |
-| `5.13.x` | `maintenance` | ✅ Yes | Previous `5.13` Human-First Easy/Flow, Visual Design System & HW-Peak Speed series; upgrade to `5.14.0` recommended |
-| `5.12.x` | `maintenance` | ✅ Yes | Previous `5.12` BM25/RAG, Formats Codec & Omni-Polyglot v4 series; upgrade to `5.14.0` recommended |
-| `5.11.x` | `maintenance` | ✅ Yes | Previous `5.11` Omni-Polyglot v3 & 7 Stdlib Pillars series; upgrade to `5.14.0` recommended |
-| `5.10.x` | `maintenance` | ✅ Yes | Previous `5.10` Omni-Polyglot v2, UI Kit & Linear Algebra/DSP series; upgrade to `5.14.0` recommended |
-| `5.9.x` | `maintenance` | ✅ Yes | Previous `5.9` Omni-Polyglot & Pure CLI Tools series; upgrade to `5.14.0` recommended |
-| `5.8.x` | `maintenance` | ✅ Yes | Previous `5.8` Ergonomics, BitNet & Prelude series; upgrade to `5.14.0` recommended |
-| `5.7.x` | `maintenance` | ✅ Yes | Previous `5.7` Quantum Perception & Synthetic Data series; upgrade to `5.14.0` recommended |
-| `5.6.x` | `maintenance` | ✅ Yes | Previous `5.6` High-Performance Perception & Weights series; upgrade to `5.14.0` recommended |
-| `5.5.x` | `maintenance` | ✅ Yes | Previous `5.5` Multimodal Perception & Weights series; upgrade to `5.14.0` recommended |
-| `5.4.x` | `maintenance` | ✅ Yes | Previous `5.4` Universal RAM Governor & Stage-4 Pure Runtime series; upgrade to `5.14.0` recommended |
-| `5.3.x` | `maintenance` | ✅ Yes | Previous `5.3` Quantum-Native `Q-MORPH` & Physics-Bound Crypto release; upgrade to `5.14.0` recommended |
-| `5.2.x` | `maintenance` | ✅ Yes | Previous `5.2` Post-Transformer release; upgrade to `5.14.0` recommended |
-| `5.1.x` | `maintenance` | ✅ Yes | Previous `5.1` pure-microkernel release; upgrade to `5.14.0` recommended |
-| `5.0.x` | `maintenance` | ✅ Yes | Sovereign `5.0` series; upgrade to `5.14.0` recommended |
-| `4.0.x – 4.2.x` | `maintenance` | ⚠️ Security fixes only | `4.x` Dual-Lock / Closed-Shield series; upgrade to `5.14.0` recommended |
-| `2.0.x – 3.0.x` | `legacy` | ❌ No | Superseded by `5.14.0` |
+| **`5.15.x`** | **`stable`** | ✅ **Yes** | Active support — **Offline IPv4/CIDR/IMDS Classifier & Fail-Closed HTTP Request-Smuggling (`CL.CL`/`CL.TE`/CRLF/obs-fold) Guard (`stdlib/net/sovereign_net_cidr_dns_kit.sapp`)**, **Zero-Import Graph/A\*/MST/DP Algorithms Kit (`stdlib/algorithms/sovereign_graph_algo_kit.sapp`)**, **16-Shard Instant Cold-Start BM25 (`stdlib/search/sovereign_bm25_rag_index.sapp`)**, plus all `5.14` Scoped TTL/Audited Lab Overrides, 64-Lang Synthetic DataGen, Visual Design, HW-Peak Speed & PQC protections |
+| `5.14.x` | `maintenance` | ✅ Yes | Previous `5.14` Scoped Audited Lab Overrides & 64-Lang Synthetic DataGen series; upgrade to `5.15.0` recommended |
+| `5.13.x` | `maintenance` | ✅ Yes | Previous `5.13` Human-First Easy/Flow, Visual Design System & HW-Peak Speed series; upgrade to `5.15.0` recommended |
+| `5.12.x` | `maintenance` | ✅ Yes | Previous `5.12` BM25/RAG, Formats Codec & Omni-Polyglot v4 series; upgrade to `5.15.0` recommended |
+| `5.11.x` | `maintenance` | ✅ Yes | Previous `5.11` Omni-Polyglot v3 & 7 Stdlib Pillars series; upgrade to `5.15.0` recommended |
+| `5.10.x` | `maintenance` | ✅ Yes | Previous `5.10` Omni-Polyglot v2, UI Kit & Linear Algebra/DSP series; upgrade to `5.15.0` recommended |
+| `5.9.x` | `maintenance` | ✅ Yes | Previous `5.9` Omni-Polyglot & Pure CLI Tools series; upgrade to `5.15.0` recommended |
+| `5.8.x` | `maintenance` | ✅ Yes | Previous `5.8` Ergonomics, BitNet & Prelude series; upgrade to `5.15.0` recommended |
+| `5.7.x` | `maintenance` | ✅ Yes | Previous `5.7` Quantum Perception & Synthetic Data series; upgrade to `5.15.0` recommended |
+| `5.6.x` | `maintenance` | ✅ Yes | Previous `5.6` High-Performance Perception & Weights series; upgrade to `5.15.0` recommended |
+| `5.5.x` | `maintenance` | ✅ Yes | Previous `5.5` Multimodal Perception & Weights series; upgrade to `5.15.0` recommended |
+| `5.4.x` | `maintenance` | ✅ Yes | Previous `5.4` Universal RAM Governor & Stage-4 Pure Runtime series; upgrade to `5.15.0` recommended |
+| `5.3.x` | `maintenance` | ✅ Yes | Previous `5.3` Quantum-Native `Q-MORPH` & Physics-Bound Crypto release; upgrade to `5.15.0` recommended |
+| `5.2.x` | `maintenance` | ✅ Yes | Previous `5.2` Post-Transformer release; upgrade to `5.15.0` recommended |
+| `5.1.x` | `maintenance` | ✅ Yes | Previous `5.1` pure-microkernel release; upgrade to `5.15.0` recommended |
+| `5.0.x` | `maintenance` | ✅ Yes | Sovereign `5.0` series; upgrade to `5.15.0` recommended |
+| `4.0.x – 4.2.x` | `maintenance` | ⚠️ Security fixes only | `4.x` Dual-Lock / Closed-Shield series; upgrade to `5.15.0` recommended |
+| `2.0.x – 3.0.x` | `legacy` | ❌ No | Superseded by `5.15.0` |
 | `< 2.0.0` | `legacy` | ❌ No | Unsupported historical series |
 
 ---
 
-## Built-In Security Architecture (`PBLang 5.14.0`)
+## Built-In Security Architecture (`PBLang 5.15.0`)
 
-PBLang `5.14.0` is engineered around **100% Pure-PBLang Sovereign Auditable Subsystems**, **Non-Blocking Scoped TTL/Audited Security Guardrails**, **Zero-Trust Capability Isolation**, **Unprivileged OS Kernel Sandboxing**, **Constant-Time & Post-Quantum Cryptography**, and **By-Default Supply-Chain & Public Privacy Hardening**:
+PBLang `5.15.0` is engineered around **100% Pure-PBLang Sovereign Auditable Subsystems**, **Non-Blocking Scoped TTL/Audited Security Guardrails**, **Fail-Closed HTTP Smuggling & IPv4/IMDS Classifiers**, **Zero-Trust Capability Isolation**, **Unprivileged OS Kernel Sandboxing**, **Constant-Time & Post-Quantum Cryptography**, and **By-Default Supply-Chain & Public Privacy Hardening**:
 
 1. **Capability-Gated Execution & Unprivileged OS Kernel Sandbox (`--sandbox`, `stdlib/vm/sovereign_pure_microkernel.sapp`, `stdlib/concurrency/green_fibers_doh_sandbox.sapp`)**:
    - `pblang run script.sapp --sandbox` permits canonicalized, symlink-free `stdlib:...` imports while denying ambient file system (`--deny-fs`), network (`--deny-net`), HTTP (`--deny-http`), SQLite, subprocess (`--deny-exec`), environment, and native FFI (`--deny-ffi`) capabilities unless explicitly granted.

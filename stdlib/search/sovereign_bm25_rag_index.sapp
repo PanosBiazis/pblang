@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
 //
-// stdlib/search/sovereign_bm25_rag_index.sapp — PBLang v5.12.0 Sovereign BM25 / Hybrid RAG Search Engine
+// stdlib/search/sovereign_bm25_rag_index.sapp — PBLang v5.15.0 Sovereign BM25 / Sharded Hybrid RAG Search Engine
 //
 // Zero external stdlib dependencies — works in full runtime, bare-metal, initrd, WASI,
 // and Entelechon OS zero-stdlib environments. 100% Pure PBLang (0 C, 0 Python).
@@ -12,8 +12,9 @@
 //   - Typo-tolerant fuzzy prefix / edit-distance fallback + metadata filtering (`category`, `lang`)
 //   - Authentic Reciprocal Rank Fusion (`1 / (k + rank)`) for hybrid BM25 + semantic retrieval
 //   - Centered diacritic-aware snippet extraction & highlighting
+//   - Deterministic FNV-1a Sharded Fast Cold-Start BM25 Index (`meta.json` + `shard_00..NN.json`)
 
-let BM25_VERSION = "5.12.0";
+let BM25_VERSION = "5.15.0";
 
 // ============================================================================
 // Internal Bilingual (Latin + Greek) Folding & Stopword Helpers
@@ -817,6 +818,445 @@ fn bm25_snippet_highlight(text, query, max_len = 180) {
     return str_trim(str_join(out_parts, ""));
 }
 
+// ============================================================================
+// 6. Sharded Fast Cold-Start BM25 Index (Deterministic FNV-1a Partitioning)
+// ============================================================================
+
+fn _bm25_fnv1a32_mix_byte(h, b) {
+    let x = bit_xor(h, b % 256);
+    // Exact 32-bit unsigned product mod 2^32 using 16777619 = 2^24 + 403 (zero float64 precision loss)
+    return ((x * 403) + ((x % 256) * 16777216)) % 4294967296;
+}
+
+fn bm25_token_shard(tok, num_shards = 16) {
+    let n_shards = 16;
+    if is_number(num_shards) and num_shards >= 1 and num_shards <= 256 and num_shards == num_floor(num_shards) {
+        n_shards = num_floor(num_shards);
+    }
+    let s = if tok == nil { "" } else { str(tok) };
+    let h = 2166136261;
+    let i = 0;
+    let slen = len(s);
+    while i < slen {
+        let c = strcharcodeat(s, i);
+        if c < 128 {
+            h = _bm25_fnv1a32_mix_byte(h, c);
+        } elif c < 65536 {
+            h = _bm25_fnv1a32_mix_byte(h, c % 256);
+            h = _bm25_fnv1a32_mix_byte(h, num_floor(c / 256) % 256);
+        } else {
+            h = _bm25_fnv1a32_mix_byte(h, c % 256);
+            h = _bm25_fnv1a32_mix_byte(h, num_floor(c / 256) % 256);
+            h = _bm25_fnv1a32_mix_byte(h, num_floor(c / 65536) % 256);
+        }
+        i = i + 1;
+    }
+    return h % n_shards;
+}
+
+fn _bm25_shard_filename(sid) {
+    if sid < 10 {
+        return "shard_0" + str(sid) + ".json";
+    }
+    return "shard_" + str(sid) + ".json";
+}
+
+fn bm25_export_sharded_index(idx, out_dir, num_shards = 16) {
+    let t0 = time_ms();
+    if not is_map(idx) or not map_has(idx, "postings") or not map_has(idx, "docs") {
+        return map{ ok: false, error: "invalid BM25 index" };
+    }
+    if not is_string(out_dir) or str_trim(out_dir) == "" {
+        return map{ ok: false, error: "out_dir must be a non-empty directory path" };
+    }
+    if not is_number(num_shards) or num_shards < 1 or num_shards > 256 or num_shards != num_floor(num_shards) {
+        return map{ ok: false, error: "num_shards must be an integer between 1 and 256" };
+    }
+    let n_shards = num_floor(num_shards);
+
+    let mkdir_ok = true;
+    let mkdir_err = "";
+    try {
+        fs_mkdirs(out_dir);
+    } catch e {
+        mkdir_ok = false;
+        mkdir_err = str(e);
+    }
+    if not mkdir_ok {
+        return map{ ok: false, error: "failed to create out_dir: " + mkdir_err };
+    }
+
+    let meta_obj = map{
+        version: BM25_VERSION,
+        format: "pblang-bm25-sharded-v1",
+        num_shards: n_shards,
+        k1: idx["k1"],
+        b: idx["b"],
+        strip_stopwords: idx["strip_stopwords"],
+        doc_count: idx["doc_count"],
+        total_dl: idx["total_dl"],
+        avg_dl: idx["avg_dl"],
+        docs: idx["docs"]
+    };
+
+    let meta_path = path_join(out_dir, "meta.json");
+    let write_ok = true;
+    let write_err = "";
+    try {
+        fs_write(meta_path, json_stringify(meta_obj));
+    } catch e {
+        write_ok = false;
+        write_err = str(e);
+    }
+    if not write_ok {
+        return map{ ok: false, error: "failed to write meta.json: " + write_err };
+    }
+
+    let buckets = [];
+    let bi = 0;
+    while bi < n_shards {
+        push(buckets, map{});
+        bi = bi + 1;
+    }
+
+    let postings = idx["postings"];
+    let terms = map_keys(postings);
+    let ti = 0;
+    while ti < len(terms) {
+        let term = terms[ti];
+        let sid = bm25_token_shard(term, n_shards);
+        let bmap = buckets[sid];
+        bmap[term] = postings[term];
+        ti = ti + 1;
+    }
+
+    let shard_files = [];
+    let non_empty = 0;
+    bi = 0;
+    while bi < n_shards {
+        let fname = _bm25_shard_filename(bi);
+        let spath = path_join(out_dir, fname);
+        let bmap2 = buckets[bi];
+        if len(map_keys(bmap2)) > 0 {
+            non_empty = non_empty + 1;
+        }
+        let s_ok = true;
+        let s_err = "";
+        try {
+            fs_write(spath, json_stringify(bmap2));
+        } catch e {
+            s_ok = false;
+            s_err = str(e);
+        }
+        if not s_ok {
+            return map{ ok: false, error: "failed to write " + fname + ": " + s_err };
+        }
+        push(shard_files, spath);
+        bi = bi + 1;
+    }
+
+    let elapsed = time_ms() - t0;
+    if elapsed < 0 { elapsed = 0; }
+    return map{
+        ok: true,
+        version: BM25_VERSION,
+        out_dir: out_dir,
+        num_shards: n_shards,
+        doc_count: idx["doc_count"],
+        vocab_size: len(terms),
+        meta_file: meta_path,
+        shard_files: shard_files,
+        non_empty_shards: non_empty,
+        elapsed_ms: elapsed
+    };
+}
+
+fn bm25_query_sharded_index(out_dir, query, top_k = 5, opts = nil) {
+    let t0 = time_ms();
+    if not is_string(out_dir) or str_trim(out_dir) == "" {
+        return map{ ok: false, error: "out_dir must be a non-empty string", results: [], match_count: 0 };
+    }
+    let meta_path = path_join(out_dir, "meta.json");
+    if not fs_exists(meta_path) {
+        return map{ ok: false, error: "sharded index meta.json not found in " + out_dir, results: [], match_count: 0 };
+    }
+
+    let meta = nil;
+    let meta_ok = false;
+    let meta_err = "";
+    try {
+        let raw_meta = fs_read(meta_path);
+        meta = json_parse(raw_meta);
+        if is_map(meta) and map_has(meta, "docs") and map_has(meta, "num_shards") {
+            meta_ok = true;
+        }
+    } catch e {
+        meta_err = str(e);
+    }
+    if not meta_ok {
+        return map{ ok: false, error: "corrupt sharded meta.json: " + meta_err, results: [], match_count: 0 };
+    }
+
+    let n_docs = meta["doc_count"];
+    let num_shards = num_floor(meta["num_shards"]);
+    if num_shards < 1 or num_shards > 256 {
+        return map{ ok: false, error: "invalid num_shards in meta.json", results: [], match_count: 0 };
+    }
+
+    let k_limit = 5;
+    if is_number(top_k) and top_k > 0 { k_limit = num_floor(top_k); }
+
+    let use_sw = meta["strip_stopwords"] == true;
+    let fuzzy_on = true;
+    let fuzzy_w = 0.65;
+    let snip_len = 180;
+    if is_map(opts) {
+        if map_has(opts, "strip_stopwords") { use_sw = opts["strip_stopwords"] == true; }
+        if map_has(opts, "fuzzy") { fuzzy_on = opts["fuzzy"] == true; }
+        if map_has(opts, "fuzzy_weight") and is_number(opts["fuzzy_weight"]) { fuzzy_w = opts["fuzzy_weight"]; }
+        if map_has(opts, "snippet_len") and is_number(opts["snippet_len"]) { snip_len = num_floor(opts["snippet_len"]); }
+    }
+
+    let raw_qtoks = bm25_normalize_greek_latin(query, use_sw);
+    let qtoks = [];
+    let qseen = map{};
+    let qi = 0;
+    while qi < len(raw_qtoks) {
+        let qt = raw_qtoks[qi];
+        if not map_has(qseen, qt) {
+            qseen[qt] = true;
+            push(qtoks, qt);
+        }
+        qi = qi + 1;
+    }
+
+    if n_docs == 0 or len(qtoks) == 0 {
+        return map{
+            ok: true,
+            sharded: true,
+            query: if query == nil { "" } else { str(query) },
+            query_tokens: qtoks,
+            total_docs: n_docs,
+            num_shards: num_shards,
+            shards_loaded: 0,
+            shards_skipped: num_shards,
+            loaded_shard_ids: [],
+            candidates_evaluated: 0,
+            match_count: 0,
+            elapsed_ms: time_ms() - t0,
+            results: []
+        };
+    }
+
+    let avg_dl = meta["avg_dl"];
+    if avg_dl <= 0.0 { avg_dl = 1.0; }
+    let k1 = meta["k1"];
+    let b = meta["b"];
+    let docs = meta["docs"];
+
+    // Lazy shard cache: read ONLY the unique shards required by query tokens
+    let shard_cache = map{};
+    let loaded_ids = [];
+
+    let score_map = map{};
+    let term_map = map{};
+    let missed_fuzzy = [];
+
+    qi = 0;
+    while qi < len(qtoks) {
+        let term = qtoks[qi];
+        let sid = bm25_token_shard(term, num_shards);
+        let skey = str(sid);
+        if not map_has(shard_cache, skey) {
+            let spath = path_join(out_dir, _bm25_shard_filename(sid));
+            let sdata = map{};
+            let s_ok = false;
+            let s_err = "";
+            if fs_exists(spath) {
+                try {
+                    let sraw = fs_read(spath);
+                    let sp = json_parse(sraw);
+                    if is_map(sp) {
+                        sdata = sp;
+                        s_ok = true;
+                    }
+                } catch e {
+                    s_err = str(e);
+                }
+            } else {
+                s_err = "missing shard file " + spath;
+            }
+            if not s_ok {
+                return map{ ok: false, error: "failed to load shard " + skey + ": " + s_err, results: [], match_count: 0 };
+            }
+            shard_cache[skey] = sdata;
+            push(loaded_ids, sid);
+        }
+
+        let sp_map = shard_cache[skey];
+        if map_has(sp_map, term) {
+            _bm25_score_posting_list(sp_map[term], 1.0, n_docs, avg_dl, k1, b, docs, score_map, term_map, term);
+        } elif fuzzy_on and len(term) >= 3 {
+            push(missed_fuzzy, term);
+        }
+        qi = qi + 1;
+    }
+
+    // Only if fuzzy is enabled AND an exact term missed its shard, scan remaining shards for exact parity
+    if len(missed_fuzzy) > 0 {
+        let fsi = 0;
+        while fsi < num_shards {
+            let fskey = str(fsi);
+            if not map_has(shard_cache, fskey) {
+                let fspath = path_join(out_dir, _bm25_shard_filename(fsi));
+                if fs_exists(fspath) {
+                    try {
+                        let fsraw = fs_read(fspath);
+                        let fsp = json_parse(fsraw);
+                        if is_map(fsp) {
+                            shard_cache[fskey] = fsp;
+                            push(loaded_ids, fsi);
+                        }
+                    } catch e {
+                        // skip unreadable shard in fuzzy fallback
+                    }
+                }
+            }
+            fsi = fsi + 1;
+        }
+        let all_skeys = map_keys(shard_cache);
+        let mi = 0;
+        while mi < len(missed_fuzzy) {
+            let term = missed_fuzzy[mi];
+            let tlen = len(term);
+            let max_ed = 1;
+            if tlen >= 7 { max_ed = 2; }
+            let pref3 = str_slice(term, 0, 3);
+            let first_ch = strcharcodeat(term, 0);
+            let ski = 0;
+            while ski < len(all_skeys) {
+                let sbucket = shard_cache[all_skeys[ski]];
+                let vkeys = map_keys(sbucket);
+                let vi = 0;
+                while vi < len(vkeys) {
+                    let vk = vkeys[vi];
+                    let vlen = len(vk);
+                    let matched_fz = false;
+                    let w_eff = fuzzy_w;
+                    if vlen >= 3 and (str_starts_with(vk, term) or (vlen >= 4 and str_starts_with(term, vk))) {
+                        matched_fz = true;
+                        w_eff = fuzzy_w * 0.95;
+                    } elif vlen >= 3 and str_starts_with(vk, pref3) {
+                        let ed = _bm25_edit_dist_bounded(term, vk, max_ed);
+                        if ed <= max_ed {
+                            matched_fz = true;
+                            w_eff = fuzzy_w / (1.0 + (ed * 0.5));
+                        }
+                    } elif vlen >= 3 and strcharcodeat(vk, 0) == first_ch {
+                        let ed2 = _bm25_edit_dist_bounded(term, vk, max_ed);
+                        if ed2 <= max_ed {
+                            matched_fz = true;
+                            w_eff = fuzzy_w / (1.0 + (ed2 * 0.75));
+                        }
+                    }
+                    if matched_fz {
+                        _bm25_score_posting_list(sbucket[vk], w_eff, n_docs, avg_dl, k1, b, docs, score_map, term_map, vk);
+                    }
+                    vi = vi + 1;
+                }
+                ski = ski + 1;
+            }
+            mi = mi + 1;
+        }
+    }
+
+    let cand_keys = map_keys(score_map);
+    let cand_count = len(cand_keys);
+    let hits = [];
+    let ci = 0;
+    while ci < cand_count {
+        let dk = cand_keys[ci];
+        let didx = num_floor(parse_number(dk));
+        let doc = docs[didx];
+        if _bm25_meta_matches(doc["meta"], opts) {
+            push(hits, map{
+                doc_idx: didx,
+                score: score_map[dk],
+                matched_terms: term_map[dk]
+            });
+        }
+        ci = ci + 1;
+    }
+
+    let results = [];
+    let n_hits = len(hits);
+    let want = k_limit;
+    if want > n_hits { want = n_hits; }
+
+    let selected = map{};
+    let ri = 0;
+    while ri < want {
+        let best_i = -1;
+        let best_sc = -1.0;
+        let best_didx = 2147483647;
+        let hi = 0;
+        while hi < n_hits {
+            if not map_has(selected, str(hi)) {
+                let h = hits[hi];
+                let hsc = h["score"];
+                let hd = h["doc_idx"];
+                if best_i < 0 or hsc > best_sc or (hsc == best_sc and hd < best_didx) {
+                    best_i = hi;
+                    best_sc = hsc;
+                    best_didx = hd;
+                }
+            }
+            hi = hi + 1;
+        }
+        if best_i >= 0 {
+            selected[str(best_i)] = true;
+            let chosen = hits[best_i];
+            let doc = docs[chosen["doc_idx"]];
+            let snip = "";
+            if snip_len > 0 {
+                snip = bm25_snippet_highlight(doc["text"], query, snip_len);
+            }
+            push(results, map{
+                id: doc["id"],
+                doc_idx: chosen["doc_idx"],
+                score: chosen["score"],
+                text: doc["text"],
+                meta: doc["meta"],
+                matched_terms: chosen["matched_terms"],
+                snippet: snip
+            });
+        }
+        ri = ri + 1;
+    }
+
+    let elapsed = time_ms() - t0;
+    if elapsed < 0 { elapsed = 0; }
+    let loaded_cnt = len(loaded_ids);
+    let skipped_cnt = num_shards - loaded_cnt;
+    if skipped_cnt < 0 { skipped_cnt = 0; }
+
+    return map{
+        ok: true,
+        sharded: true,
+        query: if query == nil { "" } else { str(query) },
+        query_tokens: qtoks,
+        total_docs: n_docs,
+        num_shards: num_shards,
+        shards_loaded: loaded_cnt,
+        shards_skipped: skipped_cnt,
+        loaded_shard_ids: loaded_ids,
+        candidates_evaluated: cand_count,
+        match_count: len(results),
+        elapsed_ms: elapsed,
+        results: results
+    };
+}
+
 export BM25_VERSION;
 export bm25_fold_text;
 export bm25_normalize_greek_latin;
@@ -826,3 +1266,6 @@ export bm25_index_stats;
 export bm25_index_search;
 export bm25_rrf_fuse;
 export bm25_snippet_highlight;
+export bm25_token_shard;
+export bm25_export_sharded_index;
+export bm25_query_sharded_index;

@@ -1,0 +1,826 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/net/sovereign_net_cidr_dns_kit.sapp — PBLang v5.15.0 Offline Network, CIDR, HTTP/Cron & Log Kit
+//
+// Zero external stdlib dependencies, zero live sockets — deterministic SysAdmin/DevOps/Blue-Team
+// toolkit usable in full runtime, bare-metal, initrd, WASI, and Entelechon OS. 100% Pure PBLang.
+//
+// Capabilities:
+//   - net_ipv4_parse(ip_str) & net_ipv4_to_str(u32_int)  : Strict Fail-Closed IPv4 parsing/formatting
+//   - net_ipv4_classify(ip_str)                          : loopback, rfc1918_private, cgnat_shared, link_local_imds (169.254.169.254), multicast, public
+//   - net_cidr_info(cidr_str)                            : Exact network/broadcast/netmask/wildcard/hosts (/0../32 incl. RFC 3021 /31 & /32)
+//   - net_cidr_contains / net_cidr_overlaps / net_cidr_split (Fail-Closed <= 256 subnets cap)
+//   - net_parse_http_headers(raw_text)                   : Case-insensitive HTTP headers + Fail-Closed CRLF injection & CL smuggling guard
+//   - net_cron_matches(expr_5field, dt_map)              : 5-field cron evaluator (*, */n, a-b, a-b/n, a,b,c)
+//   - net_parse_log_line(line)                           : Auto-detecting JSONL, Common/Combined Log Format (CLF), and Syslog parser
+
+let NET_CIDR_VERSION = "5.15.0";
+
+// ============================================================================
+// Internal Strict Integer & Token Helpers
+// ============================================================================
+
+fn _nc_is_digit(c) {
+    return c >= 48 and c <= 57;
+}
+
+fn _nc_parse_strict_uint(s, allow_leading_zero) {
+    if not is_string(s) { return map{ ok: false, val: 0 }; }
+    let n = len(s);
+    if n == 0 or n > 12 { return map{ ok: false, val: 0 }; }
+    if not allow_leading_zero and n > 1 and str_char_code_at(s, 0) == 48 {
+        return map{ ok: false, val: 0 };
+    }
+    let acc = 0;
+    let i = 0;
+    while i < n {
+        let c = str_char_code_at(s, i);
+        if not _nc_is_digit(c) {
+            return map{ ok: false, val: 0 };
+        }
+        acc = num_floor(acc * 10 + (c - 48));
+        i = i + 1;
+    }
+    return map{ ok: true, val: acc };
+}
+
+fn _nc_is_http_tchar(c) {
+    // RFC 7230 token characters: ! # $ % & ' * + - . ^ _ ` | ~ DIGIT ALPHA
+    if (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) { return true; }
+    if c == 33 or c == 35 or c == 36 or c == 37 or c == 38 or c == 39 or c == 42 or c == 43 { return true; }
+    if c == 45 or c == 46 or c == 94 or c == 95 or c == 96 or c == 124 or c == 126 { return true; }
+    return false;
+}
+
+fn _nc_split_ws(s) {
+    let out = [];
+    let n = len(s);
+    let i = 0;
+    while i < n {
+        while i < n and (str_char_code_at(s, i) == 32 or str_char_code_at(s, i) == 9) {
+            i = i + 1;
+        }
+        if i < n {
+            let st = i;
+            while i < n and str_char_code_at(s, i) != 32 and str_char_code_at(s, i) != 9 {
+                i = i + 1;
+            }
+            push(out, str_slice(s, st, i));
+        }
+    }
+    return out;
+}
+
+// ============================================================================
+// 1. Strict Fail-Closed IPv4 Parsing, Formatting & Classification
+// ============================================================================
+
+fn net_ipv4_parse(ip_str) {
+    if not is_string(ip_str) or len(ip_str) < 7 or len(ip_str) > 15 {
+        return map{ ok: false, error: "invalid IPv4 string length", u32: nil, octets: [] };
+    }
+    let parts = str_split(ip_str, ".");
+    if len(parts) != 4 {
+        return map{ ok: false, error: "IPv4 must have exactly 4 dot-separated octets", u32: nil, octets: [] };
+    }
+    let octs = [];
+    let i = 0;
+    while i < 4 {
+        let p = _nc_parse_strict_uint(parts[i], false);
+        if not p["ok"] or p["val"] > 255 {
+            return map{
+                ok: false,
+                error: "invalid IPv4 octet #" + str(i) + ": '" + parts[i] + "'",
+                u32: nil,
+                octets: []
+            };
+        }
+        push(octs, p["val"]);
+        i = i + 1;
+    }
+    let u32 = (((octs[0] * 256) + octs[1]) * 256 + octs[2]) * 256 + octs[3];
+    return map{
+        ok: true,
+        ip: ip_str,
+        u32: u32,
+        octets: octs
+    };
+}
+
+fn net_ipv4_to_str(u32_int) {
+    if not is_number(u32_int) or num_isnan(u32_int) or not num_isfinite(u32_int) {
+        return "";
+    }
+    if u32_int < 0 or u32_int > 4294967295 or u32_int != num_floor(u32_int) {
+        return "";
+    }
+    let u = num_floor(u32_int);
+    let o0 = num_floor(u / 16777216) % 256;
+    let o1 = num_floor(u / 65536) % 256;
+    let o2 = num_floor(u / 256) % 256;
+    let o3 = u % 256;
+    return str(o0) + "." + str(o1) + "." + str(o2) + "." + str(o3);
+}
+
+fn net_ipv4_classify(ip_str) {
+    let p = net_ipv4_parse(ip_str);
+    if not p["ok"] {
+        return map{
+            ok: false,
+            error: p["error"],
+            ip: if is_string(ip_str) { ip_str } else { "" },
+            class: "invalid",
+            is_private: false,
+            is_imds: false,
+            is_public: false
+        };
+    }
+    let o = p["octets"];
+    let o0 = o[0];
+    let o1 = o[1];
+    let o2 = o[2];
+    let o3 = o[3];
+
+    let cls = "public";
+    let is_priv = false;
+    let is_imds = false;
+
+    if o0 == 127 {
+        cls = "loopback";
+        is_priv = true;
+    } elif o0 == 10 or (o0 == 172 and o1 >= 16 and o1 <= 31) or (o0 == 192 and o1 == 168) {
+        cls = "rfc1918_private";
+        is_priv = true;
+    } elif o0 == 100 and o1 >= 64 and o1 <= 127 {
+        cls = "cgnat_shared";
+        is_priv = true;
+    } elif o0 == 169 and o1 == 254 {
+        cls = "link_local_imds";
+        is_priv = true;
+        if o2 == 169 and o3 == 254 {
+            is_imds = true;
+        }
+    } elif o0 >= 224 and o0 <= 239 {
+        cls = "multicast";
+    } elif o0 == 0 {
+        cls = "unspecified";
+        is_priv = true;
+    } elif o0 >= 240 {
+        cls = "reserved";
+        is_priv = true;
+    }
+
+    return map{
+        ok: true,
+        ip: p["ip"],
+        u32: p["u32"],
+        class: cls,
+        is_private: is_priv,
+        is_imds: is_imds,
+        is_public: cls == "public"
+    };
+}
+
+// ============================================================================
+// 2. Exact IPv4 CIDR Math (Info, Contains, Overlaps & Fail-Closed Split)
+// ============================================================================
+
+fn net_cidr_info(cidr_str) {
+    if not is_string(cidr_str) or len(cidr_str) < 9 {
+        return map{ ok: false, error: "invalid CIDR string" };
+    }
+    let parts = str_split(cidr_str, "/");
+    if len(parts) != 2 {
+        return map{ ok: false, error: "CIDR must have format 'a.b.c.d/prefix'" };
+    }
+    let ip_p = net_ipv4_parse(parts[0]);
+    if not ip_p["ok"] {
+        return map{ ok: false, error: "invalid CIDR IP: " + ip_p["error"] };
+    }
+    let pref_p = _nc_parse_strict_uint(parts[1], false);
+    if not pref_p["ok"] or pref_p["val"] > 32 {
+        return map{ ok: false, error: "CIDR prefix must be integer 0..32" };
+    }
+
+    let prefix = pref_p["val"];
+    let total_addrs = num_floor(num_pow(2, 32 - prefix));
+    let wildcard_u32 = total_addrs - 1;
+    let netmask_u32 = 4294967295 - wildcard_u32;
+    let network_u32 = num_floor(ip_p["u32"] / total_addrs) * total_addrs;
+    let broadcast_u32 = network_u32 + wildcard_u32;
+
+    let usable_hosts = 0;
+    let first_u32 = network_u32;
+    let last_u32 = broadcast_u32;
+    if prefix == 32 {
+        usable_hosts = 1;
+        first_u32 = network_u32;
+        last_u32 = network_u32;
+    } elif prefix == 31 {
+        // RFC 3021 point-to-point link: both addresses are usable hosts
+        usable_hosts = 2;
+        first_u32 = network_u32;
+        last_u32 = broadcast_u32;
+    } else {
+        usable_hosts = total_addrs - 2;
+        first_u32 = network_u32 + 1;
+        last_u32 = broadcast_u32 - 1;
+    }
+
+    let net_str = net_ipv4_to_str(network_u32);
+    return map{
+        ok: true,
+        cidr: net_str + "/" + str(prefix),
+        prefix: prefix,
+        network: net_str,
+        broadcast: net_ipv4_to_str(broadcast_u32),
+        netmask: net_ipv4_to_str(netmask_u32),
+        wildcard: net_ipv4_to_str(wildcard_u32),
+        first_host: net_ipv4_to_str(first_u32),
+        last_host: net_ipv4_to_str(last_u32),
+        total_addrs: total_addrs,
+        usable_hosts: usable_hosts,
+        network_u32: network_u32,
+        broadcast_u32: broadcast_u32,
+        netmask_u32: netmask_u32
+    };
+}
+
+fn net_cidr_contains(cidr_str, ip_str) {
+    let ci = net_cidr_info(cidr_str);
+    if not ci["ok"] {
+        return map{ ok: false, contains: false, error: ci["error"] };
+    }
+    let ip_p = net_ipv4_parse(ip_str);
+    if not ip_p["ok"] {
+        return map{ ok: false, contains: false, error: ip_p["error"] };
+    }
+    let u = ip_p["u32"];
+    let inside = u >= ci["network_u32"] and u <= ci["broadcast_u32"];
+    return map{
+        ok: true,
+        contains: inside,
+        cidr: ci["cidr"],
+        ip: ip_p["ip"]
+    };
+}
+
+fn net_cidr_overlaps(cidr_a, cidr_b) {
+    let ca = net_cidr_info(cidr_a);
+    if not ca["ok"] {
+        return map{ ok: false, overlaps: false, error: "cidr_a: " + ca["error"] };
+    }
+    let cb = net_cidr_info(cidr_b);
+    if not cb["ok"] {
+        return map{ ok: false, overlaps: false, error: "cidr_b: " + cb["error"] };
+    }
+    let ov = ca["network_u32"] <= cb["broadcast_u32"] and cb["network_u32"] <= ca["broadcast_u32"];
+    return map{
+        ok: true,
+        overlaps: ov,
+        cidr_a: ca["cidr"],
+        cidr_b: cb["cidr"]
+    };
+}
+
+fn net_cidr_split(cidr_str, new_prefix) {
+    let ci = net_cidr_info(cidr_str);
+    if not ci["ok"] {
+        return map{ ok: false, error: ci["error"], subnets: [], count: 0 };
+    }
+    if not is_number(new_prefix) or num_isnan(new_prefix) or not num_isfinite(new_prefix) or new_prefix != num_floor(new_prefix) {
+        return map{ ok: false, error: "new_prefix must be an integer", subnets: [], count: 0 };
+    }
+    let np = num_floor(new_prefix);
+    let old_p = ci["prefix"];
+    if np < old_p or np > 32 {
+        return map{ ok: false, error: "new_prefix must satisfy " + str(old_p) + " <= new_prefix <= 32", subnets: [], count: 0 };
+    }
+    let diff = np - old_p;
+    if diff > 8 {
+        return map{ ok: false, error: "Fail-Closed subnet split cap exceeded (max 256 subnets, requested 2^" + str(diff) + ")", subnets: [], count: 0 };
+    }
+
+    let count = num_floor(num_pow(2, diff));
+    let step = num_floor(num_pow(2, 32 - np));
+    let base = ci["network_u32"];
+    let subnets = [];
+    let i = 0;
+    while i < count {
+        push(subnets, net_ipv4_to_str(base + (i * step)) + "/" + str(np));
+        i = i + 1;
+    }
+
+    return map{
+        ok: true,
+        parent: ci["cidr"],
+        new_prefix: np,
+        count: count,
+        subnets: subnets
+    };
+}
+
+// ============================================================================
+// 3. Fail-Closed HTTP Header Parser (CRLF Injection & Smuggling Guard)
+// ============================================================================
+
+fn net_parse_http_headers(raw_text) {
+    if not is_string(raw_text) {
+        return map{ ok: false, security_blocked: false, error: "raw_text must be a string", headers: map{} };
+    }
+
+    // Scan raw characters for NUL, bare CR, control bytes, or mixed CRLF/LF smuggling
+    let n = len(raw_text);
+    let has_crlf = false;
+    let has_bare_lf = false;
+    let i = 0;
+    while i < n {
+        let c = str_char_code_at(raw_text, i);
+        if c == 0 {
+            return map{ ok: false, security_blocked: true, error: "NUL byte rejected in HTTP headers (Fail-Closed)", headers: map{} };
+        }
+        if c == 13 {
+            if i + 1 < n and str_char_code_at(raw_text, i + 1) == 10 {
+                has_crlf = true;
+                i = i + 2;
+            } else {
+                return map{ ok: false, security_blocked: true, error: "bare CR detected (CRLF injection smuggling rejected)", headers: map{} };
+            }
+        } elif c == 10 {
+            has_bare_lf = true;
+            i = i + 1;
+        } elif (c < 32 and c != 9) or c == 127 {
+            return map{ ok: false, security_blocked: true, error: "illegal control character in HTTP headers (Fail-Closed)", headers: map{} };
+        } else {
+            i = i + 1;
+        }
+    }
+
+    if has_crlf and has_bare_lf {
+        return map{ ok: false, security_blocked: true, error: "mixed CRLF and bare LF line endings (HTTP smuggling rejected)", headers: map{} };
+    }
+
+    let delim = if has_crlf { "\r\n" } else { "\n" };
+    let lines = str_split(raw_text, delim);
+    let headers = map{};
+    let multi = map{};
+    let start_line = "";
+    let count = 0;
+    let seen_blank = false;
+    let cl_count = 0;
+    let has_te = false;
+
+    let li = 0;
+    while li < len(lines) {
+        let line = lines[li];
+        if len(line) == 0 {
+            if count > 0 or len(start_line) > 0 {
+                seen_blank = true;
+            }
+            li = li + 1;
+        } elif seen_blank {
+            // Non-empty header-like or HTTP/ line after blank separator = HTTP response splitting / smuggling
+            let trimmed_after = str_trim(line);
+            if len(trimmed_after) > 0 {
+                return map{
+                    ok: false,
+                    security_blocked: true,
+                    error: "CRLF response splitting / smuggled payload after blank header terminator rejected",
+                    headers: map{}
+                };
+            }
+            li = li + 1;
+        } else {
+            // Optional start line (request line or HTTP status line) on line 0
+            let first_ch = str_char_code_at(line, 0);
+            if first_ch == 32 or first_ch == 9 {
+                return map{ ok: false, security_blocked: true, error: "obsolete obs-fold continuation line rejected (RFC 7230 smuggling guard)", headers: map{} };
+            }
+
+            let colon = str_index_of(line, ":");
+            if li == 0 and (str_starts_with(line, "HTTP/") or (colon < 0 and str_contains(line, " HTTP/"))) {
+                start_line = line;
+                li = li + 1;
+            } else {
+                if colon <= 0 {
+                    return map{ ok: false, security_blocked: true, error: "malformed header line missing colon: '" + line + "'", headers: map{} };
+                }
+                let raw_name = str_slice(line, 0, colon);
+                // RFC 7230: NO whitespace allowed between header field-name and colon
+                let ni = 0;
+                while ni < len(raw_name) {
+                    if not _nc_is_http_tchar(str_char_code_at(raw_name, ni)) {
+                        return map{
+                            ok: false,
+                            security_blocked: true,
+                            error: "invalid header name character / whitespace before colon (smuggling rejected): '" + raw_name + "'",
+                            headers: map{}
+                        };
+                    }
+                    ni = ni + 1;
+                }
+
+                let name_lo = str_lower(raw_name);
+                let raw_val = str_trim(str_slice(line, colon + 1, len(line)));
+                // Guard against encoded CRLF smuggling markers inside header values if raw CR/LF somehow slipped
+                if str_contains(raw_val, "\r") or str_contains(raw_val, "\n") {
+                    return map{ ok: false, security_blocked: true, error: "CRLF injection inside header value rejected", headers: map{} };
+                }
+
+                if name_lo == "content-length" {
+                    cl_count = cl_count + 1;
+                    if cl_count > 1 {
+                        return map{ ok: false, security_blocked: true, error: "duplicate Content-Length header rejected (CL.CL smuggling guard)", headers: map{} };
+                    }
+                    let cl_p = _nc_parse_strict_uint(raw_val, true);
+                    if not cl_p["ok"] {
+                        return map{ ok: false, security_blocked: true, error: "malformed Content-Length value rejected: '" + raw_val + "'", headers: map{} };
+                    }
+                } elif name_lo == "transfer-encoding" {
+                    has_te = true;
+                }
+
+                if cl_count > 0 and has_te {
+                    return map{ ok: false, security_blocked: true, error: "conflicting Content-Length and Transfer-Encoding headers rejected (CL.TE smuggling guard)", headers: map{} };
+                }
+
+                if map_has(multi, name_lo) {
+                    push(multi[name_lo], raw_val);
+                } else {
+                    multi[name_lo] = [raw_val];
+                }
+                headers[name_lo] = raw_val;
+                count = count + 1;
+                li = li + 1;
+            }
+        }
+    }
+
+    return map{
+        ok: true,
+        security_blocked: false,
+        start_line: start_line,
+        count: count,
+        headers: headers,
+        multi_headers: multi
+    };
+}
+
+// ============================================================================
+// 4. Deterministic 5-Field Cron Expression Evaluator
+// ============================================================================
+
+fn _nc_cron_field_match(field_str, val, min_v, max_v, is_dow) {
+    if not is_string(field_str) or len(field_str) == 0 {
+        return map{ ok: false, matched: false, error: "empty cron field" };
+    }
+    let eff_val = val;
+    if is_dow and eff_val == 7 { eff_val = 0; }
+
+    let items = str_split(field_str, ",");
+    let any_matched = false;
+    let ii = 0;
+    while ii < len(items) {
+        let part = items[ii];
+        if len(part) == 0 {
+            return map{ ok: false, matched: false, error: "empty comma entry in cron field: '" + field_str + "'" };
+        }
+        let step = 1;
+        let base_part = part;
+        let slash = str_index_of(part, "/");
+        if slash >= 0 {
+            // Ensure only one slash
+            let rest = str_slice(part, slash + 1, len(part));
+            if str_contains(rest, "/") {
+                return map{ ok: false, matched: false, error: "multiple slashes in cron field: '" + part + "'" };
+            }
+            let sp = _nc_parse_strict_uint(rest, true);
+            if not sp["ok"] or sp["val"] <= 0 {
+                return map{ ok: false, matched: false, error: "invalid cron step (must be > 0): '" + part + "'" };
+            }
+            step = sp["val"];
+            base_part = str_slice(part, 0, slash);
+        }
+
+        let lo = min_v;
+        let hi = max_v;
+        if base_part == "*" {
+            lo = min_v;
+            hi = max_v;
+        } elif str_contains(base_part, "-") {
+            let rparts = str_split(base_part, "-");
+            if len(rparts) != 2 {
+                return map{ ok: false, matched: false, error: "invalid cron range: '" + part + "'" };
+            }
+            let lp = _nc_parse_strict_uint(rparts[0], true);
+            let hp = _nc_parse_strict_uint(rparts[1], true);
+            if not lp["ok"] or not hp["ok"] {
+                return map{ ok: false, matched: false, error: "non-numeric cron range: '" + part + "'" };
+            }
+            lo = lp["val"];
+            hi = hp["val"];
+            if is_dow and lo == 7 { lo = 0; }
+            if is_dow and hi == 7 { hi = 7; }
+            let eff_max = if is_dow { 7 } else { max_v };
+            if lo < min_v or hi > eff_max or lo > hi {
+                return map{ ok: false, matched: false, error: "cron range out of bounds: '" + part + "'" };
+            }
+        } else {
+            let vp = _nc_parse_strict_uint(base_part, true);
+            if not vp["ok"] {
+                return map{ ok: false, matched: false, error: "invalid cron token: '" + part + "'" };
+            }
+            let single = vp["val"];
+            let eff_max2 = if is_dow { 7 } else { max_v };
+            if single < min_v or single > eff_max2 {
+                return map{ ok: false, matched: false, error: "cron value out of bounds: '" + part + "'" };
+            }
+            if is_dow and single == 7 { single = 0; }
+            lo = single;
+            if slash >= 0 {
+                hi = max_v;
+            } else {
+                hi = single;
+            }
+        }
+
+        if eff_val >= lo and eff_val <= hi and ((eff_val - lo) % step == 0) {
+            any_matched = true;
+        }
+        // Handle Sunday=7 inside a range like 5-7 when eff_val == 0
+        if is_dow and eff_val == 0 and hi == 7 and 7 >= lo and ((7 - lo) % step == 0) {
+            any_matched = true;
+        }
+        ii = ii + 1;
+    }
+
+    return map{ ok: true, matched: any_matched };
+}
+
+fn net_cron_matches(expr_5field, dt_map) {
+    if not is_string(expr_5field) {
+        return map{ ok: false, matches: false, error: "cron expression must be a string" };
+    }
+    if not is_map(dt_map) {
+        return map{ ok: false, matches: false, error: "dt_map must be a map{ min, hour, dom, month, dow }" };
+    }
+    let fields = _nc_split_ws(str_trim(expr_5field));
+    if len(fields) != 5 {
+        return map{ ok: false, matches: false, error: "cron expression must have exactly 5 fields (min hour dom month dow)" };
+    }
+
+    let req_keys = ["min", "hour", "dom", "month", "dow"];
+    let ki = 0;
+    while ki < 5 {
+        let rk = req_keys[ki];
+        if not map_has(dt_map, rk) or not is_number(dt_map[rk]) or dt_map[rk] != num_floor(dt_map[rk]) {
+            return map{ ok: false, matches: false, error: "dt_map missing integer field '" + rk + "'" };
+        }
+        ki = ki + 1;
+    }
+
+    let min_v = num_floor(dt_map["min"]);
+    let hour_v = num_floor(dt_map["hour"]);
+    let dom_v = num_floor(dt_map["dom"]);
+    let mon_v = num_floor(dt_map["month"]);
+    let dow_v = num_floor(dt_map["dow"]);
+
+    if min_v < 0 or min_v > 59 { return map{ ok: false, matches: false, error: "dt_map.min out of 0..59" }; }
+    if hour_v < 0 or hour_v > 23 { return map{ ok: false, matches: false, error: "dt_map.hour out of 0..23" }; }
+    if dom_v < 1 or dom_v > 31 { return map{ ok: false, matches: false, error: "dt_map.dom out of 1..31" }; }
+    if mon_v < 1 or mon_v > 12 { return map{ ok: false, matches: false, error: "dt_map.month out of 1..12" }; }
+    if dow_v < 0 or dow_v > 7 { return map{ ok: false, matches: false, error: "dt_map.dow out of 0..7" }; }
+
+    let r_min = _nc_cron_field_match(fields[0], min_v, 0, 59, false);
+    if not r_min["ok"] { return map{ ok: false, matches: false, error: r_min["error"] }; }
+    let r_hr = _nc_cron_field_match(fields[1], hour_v, 0, 23, false);
+    if not r_hr["ok"] { return map{ ok: false, matches: false, error: r_hr["error"] }; }
+    let r_dom = _nc_cron_field_match(fields[2], dom_v, 1, 31, false);
+    if not r_dom["ok"] { return map{ ok: false, matches: false, error: r_dom["error"] }; }
+    let r_mon = _nc_cron_field_match(fields[3], mon_v, 1, 12, false);
+    if not r_mon["ok"] { return map{ ok: false, matches: false, error: r_mon["error"] }; }
+    let r_dow = _nc_cron_field_match(fields[4], dow_v, 0, 6, true);
+    if not r_dow["ok"] { return map{ ok: false, matches: false, error: r_dow["error"] }; }
+
+    let all_ok = r_min["matched"] and r_hr["matched"] and r_dom["matched"] and r_mon["matched"] and r_dow["matched"];
+    return map{
+        ok: true,
+        matches: all_ok,
+        fields: map{
+            min: r_min["matched"],
+            hour: r_hr["matched"],
+            dom: r_dom["matched"],
+            month: r_mon["matched"],
+            dow: r_dow["matched"]
+        }
+    };
+}
+
+// ============================================================================
+// 5. Structured Log Line Auto-Detector & Parser (JSONL, CLF/Combined, Syslog)
+// ============================================================================
+
+fn _nc_is_syslog_month(m) {
+    return m == "Jan" or m == "Feb" or m == "Mar" or m == "Apr" or m == "May" or m == "Jun"
+        or m == "Jul" or m == "Aug" or m == "Sep" or m == "Oct" or m == "Nov" or m == "Dec";
+}
+
+fn _nc_parse_clf_line(line) {
+    // Format: HOST IDENT USER [TIMESTAMP] "METHOD PATH [PROTO]" STATUS BYTES ["REFERER" "UA"]
+    let lb = str_index_of(line, " [");
+    if lb <= 0 { return nil; }
+    let rb = str_index_of(line, "] \"");
+    if rb <= lb { return nil; }
+
+    let head_parts = _nc_split_ws(str_slice(line, 0, lb));
+    if len(head_parts) != 3 { return nil; }
+
+    let ts = str_slice(line, lb + 2, rb);
+    let req_start = rb + 3;
+    let rest_after_ts = str_slice(line, req_start, len(line));
+    let q_end = str_index_of(rest_after_ts, "\"");
+    if q_end < 0 { return nil; }
+
+    let req_str = str_slice(rest_after_ts, 0, q_end);
+    let req_parts = _nc_split_ws(req_str);
+    let method = if len(req_parts) >= 1 { req_parts[0] } else { "" };
+    let path = if len(req_parts) >= 2 { req_parts[1] } else { "" };
+    let proto = if len(req_parts) >= 3 { req_parts[2] } else { "" };
+
+    let tail = str_trim(str_slice(rest_after_ts, q_end + 1, len(rest_after_ts)));
+    let tail_ws = _nc_split_ws(tail);
+    if len(tail_ws) < 2 { return nil; }
+
+    let st_p = _nc_parse_strict_uint(tail_ws[0], true);
+    if not st_p["ok"] { return nil; }
+    let bytes_val = 0;
+    if tail_ws[1] != "-" {
+        let bp = _nc_parse_strict_uint(tail_ws[1], true);
+        if not bp["ok"] { return nil; }
+        bytes_val = bp["val"];
+    }
+
+    let fmt = "clf";
+    let referer = "";
+    let user_agent = "";
+    let q1 = str_index_of(tail, "\"");
+    if q1 >= 0 {
+        let rem1 = str_slice(tail, q1 + 1, len(tail));
+        let q2 = str_index_of(rem1, "\"");
+        if q2 >= 0 {
+            referer = str_slice(rem1, 0, q2);
+            let rem2 = str_slice(rem1, q2 + 1, len(rem1));
+            let q3 = str_index_of(rem2, "\"");
+            if q3 >= 0 {
+                let rem3 = str_slice(rem2, q3 + 1, len(rem2));
+                let q4 = str_index_of(rem3, "\"");
+                if q4 >= 0 {
+                    user_agent = str_slice(rem3, 0, q4);
+                    fmt = "combined";
+                }
+            }
+        }
+    }
+
+    return map{
+        ok: true,
+        format: fmt,
+        ip: head_parts[0],
+        ident: head_parts[1],
+        user: head_parts[2],
+        timestamp: ts,
+        request: req_str,
+        method: method,
+        path: path,
+        protocol: proto,
+        status: st_p["val"],
+        bytes: bytes_val,
+        referer: referer,
+        user_agent: user_agent
+    };
+}
+
+fn _nc_parse_syslog_line(line) {
+    let work = line;
+    let pri = nil;
+    if str_starts_with(work, "<") {
+        let gt = str_index_of(work, ">");
+        if gt > 1 and gt <= 5 {
+            let pp = _nc_parse_strict_uint(str_slice(work, 1, gt), true);
+            if pp["ok"] {
+                pri = pp["val"];
+                work = str_trim_start(str_slice(work, gt + 1, len(work)));
+            }
+        }
+    }
+
+    let toks = _nc_split_ws(work);
+    if len(toks) < 5 { return nil; }
+    let mon = toks[0];
+    if not _nc_is_syslog_month(mon) { return nil; }
+    let day_p = _nc_parse_strict_uint(toks[1], true);
+    if not day_p["ok"] or day_p["val"] < 1 or day_p["val"] > 31 { return nil; }
+
+    let hms = toks[2];
+    let hms_parts = str_split(hms, ":");
+    if len(hms_parts) != 3 { return nil; }
+    let hh = _nc_parse_strict_uint(hms_parts[0], true);
+    let mm = _nc_parse_strict_uint(hms_parts[1], true);
+    let ss = _nc_parse_strict_uint(hms_parts[2], true);
+    if not hh["ok"] or not mm["ok"] or not ss["ok"] { return nil; }
+    if hh["val"] > 23 or mm["val"] > 59 or ss["val"] > 60 { return nil; }
+
+    let host = toks[3];
+    // Locate host in work after hms to split proc: msg accurately
+    let hms_pos = str_index_of(work, hms);
+    let after_hms = str_trim_start(str_slice(work, hms_pos + len(hms), len(work)));
+    let sp_after_host = str_index_of(after_hms, " ");
+    if sp_after_host <= 0 { return nil; }
+    let proc_msg = str_trim_start(str_slice(after_hms, sp_after_host + 1, len(after_hms)));
+    let colon = str_index_of(proc_msg, ":");
+    if colon <= 0 { return nil; }
+
+    let raw_proc = str_slice(proc_msg, 0, colon);
+    let msg = str_trim_start(str_slice(proc_msg, colon + 1, len(proc_msg)));
+    let proc_name = raw_proc;
+    let pid = nil;
+    let br_l = str_index_of(raw_proc, "[");
+    let br_r = str_index_of(raw_proc, "]");
+    if br_l > 0 and br_r > br_l {
+        proc_name = str_slice(raw_proc, 0, br_l);
+        let pid_p = _nc_parse_strict_uint(str_slice(raw_proc, br_l + 1, br_r), true);
+        if pid_p["ok"] { pid = pid_p["val"]; }
+    }
+
+    return map{
+        ok: true,
+        format: "syslog",
+        priority: pri,
+        timestamp: mon + " " + toks[1] + " " + hms,
+        host: host,
+        process: proc_name,
+        pid: pid,
+        message: msg
+    };
+}
+
+fn net_parse_log_line(line) {
+    if not is_string(line) {
+        return map{ ok: false, format: "unknown", error: "log line must be a string" };
+    }
+    let trimmed = str_trim(line);
+    if len(trimmed) == 0 {
+        return map{ ok: false, format: "unknown", error: "empty log line" };
+    }
+
+    // 1. JSON-lines detection
+    if str_starts_with(trimmed, "{") and str_ends_with(trimmed, "}") {
+        let parsed_j = nil;
+        let json_ok = false;
+        try {
+            parsed_j = json_parse(trimmed);
+            if is_map(parsed_j) { json_ok = true; }
+        } catch e {
+            json_ok = false;
+        }
+        if json_ok {
+            let lvl = map_get(parsed_j, "level", map_get(parsed_j, "severity", ""));
+            let msg = map_get(parsed_j, "msg", map_get(parsed_j, "message", ""));
+            let ts = map_get(parsed_j, "ts", map_get(parsed_j, "timestamp", map_get(parsed_j, "time", "")));
+            return map{
+                ok: true,
+                format: "jsonl",
+                level: str(lvl),
+                message: str(msg),
+                timestamp: str(ts),
+                data: parsed_j
+            };
+        }
+    }
+
+    // 2. Common / Combined Log Format detection
+    let clf = _nc_parse_clf_line(trimmed);
+    if clf != nil {
+        return clf;
+    }
+
+    // 3. Syslog detection
+    let sys = _nc_parse_syslog_line(trimmed);
+    if sys != nil {
+        return sys;
+    }
+
+    return map{ ok: false, format: "unknown", error: "unrecognized log line format" };
+}
+
+export NET_CIDR_VERSION;
+export net_ipv4_parse;
+export net_ipv4_to_str;
+export net_ipv4_classify;
+export net_cidr_info;
+export net_cidr_contains;
+export net_cidr_overlaps;
+export net_cidr_split;
+export net_parse_http_headers;
+export net_cron_matches;
+export net_parse_log_line;

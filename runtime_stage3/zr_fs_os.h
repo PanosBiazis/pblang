@@ -1352,7 +1352,7 @@ static bool bi_hardware_probe(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     map_set(m, vm_const_str(vm, "pid"), val_num((double)pid));
     map_set(m, vm_const_str(vm, "is_tty"), val_bool(is_tty));
     map_set(m, vm_const_str(vm, "temp_dir"), val_obj(vm_new_cstr(vm, temp_dir)));
-    map_set(m, vm_const_str(vm, "runtime"), val_obj(vm_const_str(vm, "zero-rust-c99-v5.14.0")));
+    map_set(m, vm_const_str(vm, "runtime"), val_obj(vm_const_str(vm, "zero-rust-c99-v5.15.0")));
     vm_temp_pop(vm, 1);
     *out = val_obj(m);
     return true;

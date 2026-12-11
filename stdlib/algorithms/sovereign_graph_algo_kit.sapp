@@ -1,0 +1,1025 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/algorithms/sovereign_graph_algo_kit.sapp — PBLang v5.15.0 Graph, Pathfinding & DP Kit
+//
+// Zero external stdlib dependencies — works in full runtime, bare-metal, initrd, WASI,
+// and Entelechon OS zero-stdlib environments. 100% Pure PBLang (0 C, 0 Python).
+//
+// Capabilities:
+//   - graph_dijkstra(nodes, edges, src, dst, directed = true) : O((V+E) log V) binary-heap shortest path (Fail-Closed on negative weights)
+//   - graph_astar_grid(grid, start_rc, goal_rc)               : 2D grid A* with admissible Manhattan heuristic
+//   - graph_kruskal_mst(nodes, edges)                         : Union-Find (path compression + rank) MST
+//   - graph_toposort(nodes, edges)                            : Kahn's topological sort + exact cycle detection
+//   - graph_connected_components(nodes, edges)                : Undirected BFS connected component clustering
+//   - algo_lcs(a_str, b_str)                                  : Exact Longest Common Subsequence DP + backtrack
+//   - algo_levenshtein(a_str, b_str)                          : Exact Levenshtein edit distance + similarity
+//   - algo_knapsack_01(items, capacity)                       : Exact 0/1 Dynamic Programming knapsack + item reconstruction
+
+let GRAPH_ALGO_VERSION = "5.15.0";
+
+// ============================================================================
+// Internal Helpers: Binary Min-Heap, Edge Normalization & Deterministic Sort
+// ============================================================================
+
+fn _ga_heap_push(heap, entry) {
+    push(heap, entry);
+    let idx = len(heap) - 1;
+    while idx > 0 {
+        let parent = num_floor((idx - 1) / 2);
+        let cur = heap[idx];
+        let par = heap[parent];
+        let less = cur["k1"] < par["k1"] or (cur["k1"] == par["k1"] and (cur["k2"] < par["k2"] or (cur["k2"] == par["k2"] and cur["tie"] < par["tie"])));
+        if less {
+            heap[idx] = par;
+            heap[parent] = cur;
+            idx = parent;
+        } else {
+            idx = 0;
+        }
+    }
+    return heap;
+}
+
+fn _ga_heap_pop(heap) {
+    let n = len(heap);
+    if n == 0 { return nil; }
+    let top = heap[0];
+    let last = pop(heap);
+    let new_n = len(heap);
+    if new_n == 0 { return top; }
+    heap[0] = last;
+    let idx = 0;
+    let done = false;
+    while not done {
+        let left = idx * 2 + 1;
+        let right = left + 1;
+        let smallest = idx;
+        if left < new_n {
+            let a = heap[left];
+            let b = heap[smallest];
+            if a["k1"] < b["k1"] or (a["k1"] == b["k1"] and (a["k2"] < b["k2"] or (a["k2"] == b["k2"] and a["tie"] < b["tie"]))) {
+                smallest = left;
+            }
+        }
+        if right < new_n {
+            let a2 = heap[right];
+            let b2 = heap[smallest];
+            if a2["k1"] < b2["k1"] or (a2["k1"] == b2["k1"] and (a2["k2"] < b2["k2"] or (a2["k2"] == b2["k2"] and a2["tie"] < b2["tie"]))) {
+                smallest = right;
+            }
+        }
+        if smallest != idx {
+            let tmp = heap[idx];
+            heap[idx] = heap[smallest];
+            heap[smallest] = tmp;
+            idx = smallest;
+        } else {
+            done = true;
+        }
+    }
+    return top;
+}
+
+fn _ga_parse_edge(raw) {
+    if is_map(raw) {
+        let u_val = nil;
+        if map_has(raw, "from") { u_val = raw["from"]; }
+        elif map_has(raw, "src") { u_val = raw["src"]; }
+        elif map_has(raw, "u") { u_val = raw["u"]; }
+        elif map_has(raw, "a") { u_val = raw["a"]; }
+
+        let v_val = nil;
+        if map_has(raw, "to") { v_val = raw["to"]; }
+        elif map_has(raw, "dst") { v_val = raw["dst"]; }
+        elif map_has(raw, "v") { v_val = raw["v"]; }
+        elif map_has(raw, "b") { v_val = raw["b"]; }
+
+        if u_val == nil or v_val == nil {
+            return map{ ok: false, error: "edge map missing endpoints (expected from/to or u/v)" };
+        }
+
+        let w_val = 1.0;
+        if map_has(raw, "weight") { w_val = raw["weight"]; }
+        elif map_has(raw, "cost") { w_val = raw["cost"]; }
+        elif map_has(raw, "w") { w_val = raw["w"]; }
+
+        if not is_number(w_val) or num_isnan(w_val) or not num_isfinite(w_val) {
+            return map{ ok: false, error: "edge weight must be a finite number" };
+        }
+
+        let undir = false;
+        if map_has(raw, "undirected") and raw["undirected"] == true { undir = true; }
+        if map_has(raw, "directed") and raw["directed"] == false { undir = true; }
+
+        return map{ ok: true, u: str(u_val), v: str(v_val), w: w_val * 1.0, undirected: undir };
+    }
+    if is_array(raw) and len(raw) >= 2 {
+        let w_val2 = 1.0;
+        if len(raw) >= 3 { w_val2 = raw[2]; }
+        if not is_number(w_val2) or num_isnan(w_val2) or not num_isfinite(w_val2) {
+            return map{ ok: false, error: "tuple edge weight must be a finite number" };
+        }
+        return map{ ok: true, u: str(raw[0]), v: str(raw[1]), w: w_val2 * 1.0, undirected: false };
+    }
+    return map{ ok: false, error: "edge must be a map or [u, v, weight] array" };
+}
+
+fn _ga_collect_nodes(nodes, parsed_edges) {
+    let out = [];
+    let seen = map{};
+    if is_array(nodes) {
+        let i = 0;
+        while i < len(nodes) {
+            let nid = str(nodes[i]);
+            if not map_has(seen, nid) {
+                seen[nid] = true;
+                push(out, nid);
+            }
+            i = i + 1;
+        }
+    }
+    let ei = 0;
+    while ei < len(parsed_edges) {
+        let pe = parsed_edges[ei];
+        if not map_has(seen, pe["u"]) {
+            seen[pe["u"]] = true;
+            push(out, pe["u"]);
+        }
+        if not map_has(seen, pe["v"]) {
+            seen[pe["v"]] = true;
+            push(out, pe["v"]);
+        }
+        ei = ei + 1;
+    }
+    return out;
+}
+
+fn _ga_sort_strings(arr) {
+    let out = [];
+    let i = 0;
+    while i < len(arr) {
+        push(out, str(arr[i]));
+        i = i + 1;
+    }
+    let j = 1;
+    while j < len(out) {
+        let cur = out[j];
+        let pos = j - 1;
+        while pos >= 0 and out[pos] > cur {
+            out[pos + 1] = out[pos];
+            pos = pos - 1;
+        }
+        out[pos + 1] = cur;
+        j = j + 1;
+    }
+    return out;
+}
+
+fn _ga_edge_less(a, b) {
+    if a["w"] < b["w"] { return true; }
+    if a["w"] > b["w"] { return false; }
+    if a["u"] < b["u"] { return true; }
+    if a["u"] > b["u"] { return false; }
+    return a["v"] < b["v"];
+}
+
+fn _ga_merge_sort_edges(arr) {
+    let n = len(arr);
+    if n <= 1 { return arr; }
+    let mid = num_floor(n / 2);
+    let left_in = [];
+    let right_in = [];
+    let i = 0;
+    while i < mid {
+        push(left_in, arr[i]);
+        i = i + 1;
+    }
+    while i < n {
+        push(right_in, arr[i]);
+        i = i + 1;
+    }
+    let left = _ga_merge_sort_edges(left_in);
+    let right = _ga_merge_sort_edges(right_in);
+    let merged = [];
+    let li = 0;
+    let ri = 0;
+    while li < len(left) and ri < len(right) {
+        if _ga_edge_less(left[li], right[ri]) {
+            push(merged, left[li]);
+            li = li + 1;
+        } else {
+            push(merged, right[ri]);
+            ri = ri + 1;
+        }
+    }
+    while li < len(left) {
+        push(merged, left[li]);
+        li = li + 1;
+    }
+    while ri < len(right) {
+        push(merged, right[ri]);
+        ri = ri + 1;
+    }
+    return merged;
+}
+
+// ============================================================================
+// 1. Dijkstra Shortest Path (Fail-Closed on Negative Weights)
+// ============================================================================
+
+fn graph_dijkstra(nodes, edges, src, dst, directed = true) {
+    if not is_array(edges) {
+        return map{ ok: false, error: "edges must be an array", reachable: false, distance: nil, path: [] };
+    }
+    if src == nil or dst == nil {
+        return map{ ok: false, error: "src and dst must not be nil", reachable: false, distance: nil, path: [] };
+    }
+
+    let parsed = [];
+    let ei = 0;
+    while ei < len(edges) {
+        let pe = _ga_parse_edge(edges[ei]);
+        if not pe["ok"] {
+            return map{ ok: false, error: pe["error"], reachable: false, distance: nil, path: [] };
+        }
+        if pe["w"] < 0.0 {
+            return map{
+                ok: false,
+                error: "negative edge weight rejected by Dijkstra (Fail-Closed): " + pe["u"] + "->" + pe["v"] + " (" + str(pe["w"]) + ")",
+                reachable: false,
+                distance: nil,
+                path: []
+            };
+        }
+        push(parsed, pe);
+        ei = ei + 1;
+    }
+
+    let all_nodes = _ga_collect_nodes(nodes, parsed);
+    let adj = map{};
+    let ni = 0;
+    while ni < len(all_nodes) {
+        adj[all_nodes[ni]] = [];
+        ni = ni + 1;
+    }
+
+    let is_dir = directed != false;
+    ei = 0;
+    while ei < len(parsed) {
+        let pe2 = parsed[ei];
+        push(adj[pe2["u"]], map{ to: pe2["v"], w: pe2["w"] });
+        if not is_dir or pe2["undirected"] {
+            push(adj[pe2["v"]], map{ to: pe2["u"], w: pe2["w"] });
+        }
+        ei = ei + 1;
+    }
+
+    let src_s = str(src);
+    let dst_s = str(dst);
+    if not map_has(adj, src_s) or not map_has(adj, dst_s) {
+        return map{ ok: true, reachable: false, distance: nil, path: [] };
+    }
+    if src_s == dst_s {
+        return map{ ok: true, reachable: true, distance: 0.0, path: [src_s] };
+    }
+
+    let dist = map{};
+    let prev = map{};
+    let visited = map{};
+    dist[src_s] = 0.0;
+
+    let pq = [];
+    _ga_heap_push(pq, map{ k1: 0.0, k2: 0, tie: src_s, node: src_s });
+
+    while len(pq) > 0 {
+        let top = _ga_heap_pop(pq);
+        let u = top["node"];
+        if not map_has(visited, u) {
+            visited[u] = true;
+            if u == dst_s {
+                pq = [];
+            } else {
+                let du = dist[u];
+                let nbrs = adj[u];
+                let ki = 0;
+                while ki < len(nbrs) {
+                    let nb = nbrs[ki];
+                    let v = nb["to"];
+                    if not map_has(visited, v) {
+                        let nd = du + nb["w"];
+                        if not map_has(dist, v) or nd < dist[v] {
+                            dist[v] = nd;
+                            prev[v] = u;
+                            _ga_heap_push(pq, map{ k1: nd, k2: 0, tie: v, node: v });
+                        }
+                    }
+                    ki = ki + 1;
+                }
+            }
+        }
+    }
+
+    if not map_has(dist, dst_s) {
+        return map{ ok: true, reachable: false, distance: nil, path: [] };
+    }
+
+    let rev_path = [];
+    let cur = dst_s;
+    let walking = true;
+    let guard = 0;
+    let max_hops = len(all_nodes) + 1;
+    while walking and guard < max_hops {
+        push(rev_path, cur);
+        if cur == src_s {
+            walking = false;
+        } elif map_has(prev, cur) {
+            cur = str(prev[cur]);
+        } else {
+            walking = false;
+        }
+        guard = guard + 1;
+    }
+
+    let path = [];
+    let pi = len(rev_path) - 1;
+    while pi >= 0 {
+        push(path, rev_path[pi]);
+        pi = pi - 1;
+    }
+
+    return map{
+        ok: true,
+        reachable: true,
+        distance: dist[dst_s],
+        path: path
+    };
+}
+
+// ============================================================================
+// 2. 2D Grid A* Pathfinder (Admissible Manhattan Heuristic)
+// ============================================================================
+
+fn _ga_parse_rc(rc) {
+    if is_array(rc) and len(rc) >= 2 and is_number(rc[0]) and is_number(rc[1]) {
+        let r0 = rc[0];
+        let c0 = rc[1];
+        if r0 == num_floor(r0) and c0 == num_floor(c0) {
+            return map{ ok: true, r: r0, c: c0 };
+        }
+    }
+    if is_map(rc) and map_has(rc, "r") and map_has(rc, "c") and is_number(rc["r"]) and is_number(rc["c"]) {
+        let r1 = rc["r"];
+        let c1 = rc["c"];
+        if r1 == num_floor(r1) and c1 == num_floor(c1) {
+            return map{ ok: true, r: r1, c: c1 };
+        }
+    }
+    return map{ ok: false, error: "coordinate must be [row, col] integer array or map{r, c}" };
+}
+
+fn graph_astar_grid(grid, start_rc, goal_rc) {
+    if not is_array(grid) or len(grid) == 0 {
+        return map{ ok: false, error: "grid must be a non-empty 2D array", found: false, steps: -1, path: [], nodes_expanded: 0 };
+    }
+    let rows = len(grid);
+    if not is_array(grid[0]) or len(grid[0]) == 0 {
+        return map{ ok: false, error: "grid rows must be non-empty arrays", found: false, steps: -1, path: [], nodes_expanded: 0 };
+    }
+    let cols = len(grid[0]);
+    let ri = 0;
+    while ri < rows {
+        if not is_array(grid[ri]) or len(grid[ri]) != cols {
+            return map{ ok: false, error: "grid must be rectangular", found: false, steps: -1, path: [], nodes_expanded: 0 };
+        }
+        ri = ri + 1;
+    }
+
+    let sp = _ga_parse_rc(start_rc);
+    let gp = _ga_parse_rc(goal_rc);
+    if not sp["ok"] or not gp["ok"] {
+        return map{ ok: false, error: "invalid start or goal coordinate", found: false, steps: -1, path: [], nodes_expanded: 0 };
+    }
+
+    let sr = sp["r"];
+    let sc = sp["c"];
+    let gr = gp["r"];
+    let gc = gp["c"];
+    if sr < 0 or sr >= rows or sc < 0 or sc >= cols {
+        return map{ ok: false, error: "start coordinate out of bounds", found: false, steps: -1, path: [], nodes_expanded: 0 };
+    }
+    if gr < 0 or gr >= rows or gc < 0 or gc >= cols {
+        return map{ ok: false, error: "goal coordinate out of bounds", found: false, steps: -1, path: [], nodes_expanded: 0 };
+    }
+    if grid[sr][sc] != 0 {
+        return map{ ok: false, error: "start cell is blocked (wall)", found: false, steps: -1, path: [], nodes_expanded: 0 };
+    }
+    if grid[gr][gc] != 0 {
+        return map{ ok: false, error: "goal cell is blocked (wall)", found: false, steps: -1, path: [], nodes_expanded: 0 };
+    }
+
+    if sr == gr and sc == gc {
+        return map{ ok: true, found: true, steps: 0, path: [[sr, sc]], nodes_expanded: 1 };
+    }
+
+    let start_key = str(sr) + "," + str(sc);
+    let goal_key = str(gr) + "," + str(gc);
+    let h0 = num_abs(sr - gr) + num_abs(sc - gc);
+
+    let g_score = map{};
+    g_score[start_key] = 0;
+    let came_from = map{};
+    let closed = map{};
+    let open_pq = [];
+    _ga_heap_push(open_pq, map{ k1: h0, k2: h0, tie: start_key, r: sr, c: sc, key: start_key });
+
+    let dr = [-1, 1, 0, 0];
+    let dc = [0, 0, -1, 1];
+    let expanded = 0;
+    let found = false;
+
+    while len(open_pq) > 0 and not found {
+        let cur = _ga_heap_pop(open_pq);
+        let ckey = cur["key"];
+        if not map_has(closed, ckey) {
+            closed[ckey] = true;
+            expanded = expanded + 1;
+            if ckey == goal_key {
+                found = true;
+            } else {
+                let cr = cur["r"];
+                let cc = cur["c"];
+                let cg = g_score[ckey];
+                let d_idx = 0;
+                while d_idx < 4 {
+                    let nr = cr + dr[d_idx];
+                    let nc = cc + dc[d_idx];
+                    if nr >= 0 and nr < rows and nc >= 0 and nc < cols {
+                        if grid[nr][nc] == 0 {
+                            let nkey = str(nr) + "," + str(nc);
+                            if not map_has(closed, nkey) {
+                                let ng = cg + 1;
+                                if not map_has(g_score, nkey) or ng < g_score[nkey] {
+                                    g_score[nkey] = ng;
+                                    came_from[nkey] = [cr, cc];
+                                    let nh = num_abs(nr - gr) + num_abs(nc - gc);
+                                    _ga_heap_push(open_pq, map{ k1: ng + nh, k2: nh, tie: nkey, r: nr, c: nc, key: nkey });
+                                }
+                            }
+                        }
+                    }
+                    d_idx = d_idx + 1;
+                }
+            }
+        }
+    }
+
+    if not found {
+        return map{ ok: true, found: false, steps: -1, path: [], nodes_expanded: expanded };
+    }
+
+    let rev = [];
+    let tr = gr;
+    let tc = gc;
+    let guard = 0;
+    let limit = rows * cols + 1;
+    let reached_start = false;
+    while not reached_start and guard < limit {
+        push(rev, [tr, tc]);
+        if tr == sr and tc == sc {
+            reached_start = true;
+        } else {
+            let tk = str(tr) + "," + str(tc);
+            let p_rc = came_from[tk];
+            tr = p_rc[0];
+            tc = p_rc[1];
+        }
+        guard = guard + 1;
+    }
+
+    let path = [];
+    let pi = len(rev) - 1;
+    while pi >= 0 {
+        push(path, rev[pi]);
+        pi = pi - 1;
+    }
+
+    return map{
+        ok: true,
+        found: true,
+        steps: len(path) - 1,
+        path: path,
+        nodes_expanded: expanded
+    };
+}
+
+// ============================================================================
+// 3. Kruskal Minimum Spanning Tree (Union-Find with Path Compression + Rank)
+// ============================================================================
+
+fn _ga_uf_find(parent, x) {
+    let root = x;
+    while parent[root] != root {
+        root = parent[root];
+    }
+    let cur = x;
+    while parent[cur] != root {
+        let nxt = parent[cur];
+        parent[cur] = root;
+        cur = nxt;
+    }
+    return root;
+}
+
+fn graph_kruskal_mst(nodes, edges) {
+    if not is_array(edges) {
+        return map{ ok: false, error: "edges must be an array", total_weight: 0.0, mst_edges: [], connected: false };
+    }
+
+    let parsed = [];
+    let ei = 0;
+    while ei < len(edges) {
+        let pe = _ga_parse_edge(edges[ei]);
+        if not pe["ok"] {
+            return map{ ok: false, error: pe["error"], total_weight: 0.0, mst_edges: [], connected: false };
+        }
+        push(parsed, pe);
+        ei = ei + 1;
+    }
+
+    let all_nodes = _ga_collect_nodes(nodes, parsed);
+    let parent = map{};
+    let rank = map{};
+    let ni = 0;
+    while ni < len(all_nodes) {
+        let nid = all_nodes[ni];
+        parent[nid] = nid;
+        rank[nid] = 0;
+        ni = ni + 1;
+    }
+
+    let sorted_edges = _ga_merge_sort_edges(parsed);
+    let mst_edges = [];
+    let total_w = 0.0;
+    let si = 0;
+    while si < len(sorted_edges) {
+        let e = sorted_edges[si];
+        let ru = _ga_uf_find(parent, e["u"]);
+        let rv = _ga_uf_find(parent, e["v"]);
+        if ru != rv {
+            if rank[ru] < rank[rv] {
+                parent[ru] = rv;
+            } elif rank[ru] > rank[rv] {
+                parent[rv] = ru;
+            } else {
+                parent[rv] = ru;
+                rank[ru] = rank[ru] + 1;
+            }
+            push(mst_edges, map{ from: e["u"], to: e["v"], weight: e["w"] });
+            total_w = total_w + e["w"];
+        }
+        si = si + 1;
+    }
+
+    let n_nodes = len(all_nodes);
+    let connected = n_nodes <= 1 or len(mst_edges) == n_nodes - 1;
+    return map{
+        ok: true,
+        total_weight: total_w,
+        mst_edges: mst_edges,
+        connected: connected,
+        node_count: n_nodes,
+        edge_count: len(mst_edges)
+    };
+}
+
+// ============================================================================
+// 4. Kahn's Topological Sort + Exact Cycle Detection
+// ============================================================================
+
+fn graph_toposort(nodes, edges) {
+    if not is_array(edges) {
+        return map{ ok: false, error: "edges must be an array", has_cycle: false, order: [], cycle_nodes: [] };
+    }
+
+    let parsed = [];
+    let ei = 0;
+    while ei < len(edges) {
+        let pe = _ga_parse_edge(edges[ei]);
+        if not pe["ok"] {
+            return map{ ok: false, error: pe["error"], has_cycle: false, order: [], cycle_nodes: [] };
+        }
+        push(parsed, pe);
+        ei = ei + 1;
+    }
+
+    let all_nodes = _ga_collect_nodes(nodes, parsed);
+    let adj = map{};
+    let in_deg = map{};
+    let ni = 0;
+    while ni < len(all_nodes) {
+        let nid = all_nodes[ni];
+        adj[nid] = [];
+        in_deg[nid] = 0;
+        ni = ni + 1;
+    }
+
+    ei = 0;
+    while ei < len(parsed) {
+        let pe2 = parsed[ei];
+        push(adj[pe2["u"]], pe2["v"]);
+        in_deg[pe2["v"]] = in_deg[pe2["v"]] + 1;
+        ei = ei + 1;
+    }
+
+    // Use a min-heap over node IDs so Kahn's output is 100% deterministic
+    let ready = [];
+    ni = 0;
+    while ni < len(all_nodes) {
+        let nid2 = all_nodes[ni];
+        if in_deg[nid2] == 0 {
+            _ga_heap_push(ready, map{ k1: 0, k2: 0, tie: nid2, node: nid2 });
+        }
+        ni = ni + 1;
+    }
+
+    let order = [];
+    while len(ready) > 0 {
+        let item = _ga_heap_pop(ready);
+        let u = item["node"];
+        push(order, u);
+        let nbrs = adj[u];
+        let ki = 0;
+        while ki < len(nbrs) {
+            let v = nbrs[ki];
+            in_deg[v] = in_deg[v] - 1;
+            if in_deg[v] == 0 {
+                _ga_heap_push(ready, map{ k1: 0, k2: 0, tie: v, node: v });
+            }
+            ki = ki + 1;
+        }
+    }
+
+    let has_cycle = len(order) < len(all_nodes);
+    let cycle_nodes = [];
+    if has_cycle {
+        ni = 0;
+        while ni < len(all_nodes) {
+            let nid3 = all_nodes[ni];
+            if in_deg[nid3] > 0 {
+                push(cycle_nodes, nid3);
+            }
+            ni = ni + 1;
+        }
+        cycle_nodes = _ga_sort_strings(cycle_nodes);
+    }
+
+    return map{
+        ok: true,
+        has_cycle: has_cycle,
+        order: if has_cycle { [] } else { order },
+        partial_order: order,
+        cycle_nodes: cycle_nodes
+    };
+}
+
+// ============================================================================
+// 5. Undirected Connected Components (BFS)
+// ============================================================================
+
+fn graph_connected_components(nodes, edges) {
+    if not is_array(edges) {
+        return map{ ok: false, error: "edges must be an array", count: 0, components: [] };
+    }
+
+    let parsed = [];
+    let ei = 0;
+    while ei < len(edges) {
+        let pe = _ga_parse_edge(edges[ei]);
+        if not pe["ok"] {
+            return map{ ok: false, error: pe["error"], count: 0, components: [] };
+        }
+        push(parsed, pe);
+        ei = ei + 1;
+    }
+
+    let all_nodes = _ga_sort_strings(_ga_collect_nodes(nodes, parsed));
+    let adj = map{};
+    let ni = 0;
+    while ni < len(all_nodes) {
+        adj[all_nodes[ni]] = [];
+        ni = ni + 1;
+    }
+
+    ei = 0;
+    while ei < len(parsed) {
+        let pe2 = parsed[ei];
+        push(adj[pe2["u"]], pe2["v"]);
+        push(adj[pe2["v"]], pe2["u"]);
+        ei = ei + 1;
+    }
+
+    let visited = map{};
+    let components = [];
+    let comp_of = map{};
+    ni = 0;
+    while ni < len(all_nodes) {
+        let start = all_nodes[ni];
+        if not map_has(visited, start) {
+            let cid = len(components);
+            let comp = [];
+            let queue = [start];
+            let qhead = 0;
+            visited[start] = true;
+            while qhead < len(queue) {
+                let u = queue[qhead];
+                qhead = qhead + 1;
+                push(comp, u);
+                comp_of[u] = cid;
+                let nbrs = adj[u];
+                let ki = 0;
+                while ki < len(nbrs) {
+                    let v = nbrs[ki];
+                    if not map_has(visited, v) {
+                        visited[v] = true;
+                        push(queue, v);
+                    }
+                    ki = ki + 1;
+                }
+            }
+            push(components, _ga_sort_strings(comp));
+        }
+        ni = ni + 1;
+    }
+
+    return map{
+        ok: true,
+        count: len(components),
+        components: components,
+        component_of: comp_of
+    };
+}
+
+// ============================================================================
+// 6. Longest Common Subsequence (LCS) & Levenshtein Edit Distance
+// ============================================================================
+
+fn algo_lcs(a_str, b_str) {
+    if a_str == nil or b_str == nil {
+        return map{ ok: false, error: "inputs must not be nil", length: 0, subsequence: "" };
+    }
+    let a = str(a_str);
+    let b = str(b_str);
+    let m = len(a);
+    let n = len(b);
+    if m == 0 or n == 0 {
+        return map{ ok: true, length: 0, subsequence: "" };
+    }
+
+    let dp = [];
+    let i = 0;
+    while i <= m {
+        let row = [];
+        let j = 0;
+        while j <= n {
+            push(row, 0);
+            j = j + 1;
+        }
+        push(dp, row);
+        i = i + 1;
+    }
+
+    i = 1;
+    while i <= m {
+        let ca = str_char_code_at(a, i - 1);
+        let j = 1;
+        while j <= n {
+            let cb = str_char_code_at(b, j - 1);
+            if ca == cb {
+                dp[i][j] = dp[i - 1][j - 1] + 1;
+            } else {
+                let up = dp[i - 1][j];
+                let left = dp[i][j - 1];
+                if up >= left {
+                    dp[i][j] = up;
+                } else {
+                    dp[i][j] = left;
+                }
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+
+    // Backtrack to reconstruct exact LCS string
+    let rev_chars = [];
+    let bi = m;
+    let bj = n;
+    while bi > 0 and bj > 0 {
+        let ca2 = str_char_code_at(a, bi - 1);
+        let cb2 = str_char_code_at(b, bj - 1);
+        if ca2 == cb2 {
+            push(rev_chars, str_slice(a, bi - 1, bi));
+            bi = bi - 1;
+            bj = bj - 1;
+        } elif dp[bi - 1][bj] >= dp[bi][bj - 1] {
+            bi = bi - 1;
+        } else {
+            bj = bj - 1;
+        }
+    }
+
+    let fwd = [];
+    let ri = len(rev_chars) - 1;
+    while ri >= 0 {
+        push(fwd, rev_chars[ri]);
+        ri = ri - 1;
+    }
+
+    return map{
+        ok: true,
+        length: dp[m][n],
+        subsequence: str_join(fwd, "")
+    };
+}
+
+fn algo_levenshtein(a_str, b_str) {
+    if a_str == nil or b_str == nil {
+        return map{ ok: false, error: "inputs must not be nil", distance: -1, similarity: 0.0 };
+    }
+    let a = str(a_str);
+    let b = str(b_str);
+    let la = len(a);
+    let lb = len(b);
+    if a == b {
+        return map{ ok: true, distance: 0, similarity: 1.0 };
+    }
+    if la == 0 {
+        return map{ ok: true, distance: lb, similarity: 0.0 };
+    }
+    if lb == 0 {
+        return map{ ok: true, distance: la, similarity: 0.0 };
+    }
+
+    let prev = [];
+    let j = 0;
+    while j <= lb {
+        push(prev, j);
+        j = j + 1;
+    }
+
+    let i = 1;
+    while i <= la {
+        let cur = [i];
+        let ca = str_char_code_at(a, i - 1);
+        j = 1;
+        while j <= lb {
+            let cb = str_char_code_at(b, j - 1);
+            let cost = 1;
+            if ca == cb { cost = 0; }
+            let del_c = prev[j] + 1;
+            let ins_c = cur[j - 1] + 1;
+            let sub_c = prev[j - 1] + cost;
+            let best = del_c;
+            if ins_c < best { best = ins_c; }
+            if sub_c < best { best = sub_c; }
+            push(cur, best);
+            j = j + 1;
+        }
+        prev = cur;
+        i = i + 1;
+    }
+
+    let dist = prev[lb];
+    let max_len = la;
+    if lb > max_len { max_len = lb; }
+    let sim = 1.0 - ((dist * 1.0) / (max_len * 1.0));
+    return map{
+        ok: true,
+        distance: dist,
+        similarity: sim
+    };
+}
+
+// ============================================================================
+// 7. Exact 0/1 Knapsack Dynamic Programming Solver
+// ============================================================================
+
+fn algo_knapsack_01(items, capacity) {
+    if not is_array(items) {
+        return map{ ok: false, error: "items must be an array", max_value: 0, total_weight: 0, chosen: [] };
+    }
+    if not is_number(capacity) or num_isnan(capacity) or not num_isfinite(capacity) or capacity < 0 or capacity != num_floor(capacity) {
+        return map{ ok: false, error: "capacity must be a non-negative integer", max_value: 0, total_weight: 0, chosen: [] };
+    }
+    if capacity > 100000 {
+        return map{ ok: false, error: "capacity exceeds Fail-Closed DP limit (100000)", max_value: 0, total_weight: 0, chosen: [] };
+    }
+
+    let n = len(items);
+    let cap = num_floor(capacity);
+    let norm_items = [];
+    let i = 0;
+    while i < n {
+        let it = items[i];
+        if not is_map(it) or not map_has(it, "weight") or not map_has(it, "value") {
+            return map{ ok: false, error: "each item must be a map with weight and value", max_value: 0, total_weight: 0, chosen: [] };
+        }
+        let w = it["weight"];
+        let val = it["value"];
+        if not is_number(w) or w < 0 or w != num_floor(w) {
+            return map{ ok: false, error: "item weight must be a non-negative integer", max_value: 0, total_weight: 0, chosen: [] };
+        }
+        if not is_number(val) or num_isnan(val) or not num_isfinite(val) {
+            return map{ ok: false, error: "item value must be a finite number", max_value: 0, total_weight: 0, chosen: [] };
+        }
+        let nm = "item_" + str(i);
+        if map_has(it, "name") and it["name"] != nil {
+            nm = str(it["name"]);
+        }
+        push(norm_items, map{ name: nm, weight: num_floor(w), value: val * 1.0 });
+        i = i + 1;
+    }
+
+    let dp = [];
+    i = 0;
+    while i <= n {
+        let row = [];
+        let w = 0;
+        while w <= cap {
+            push(row, 0.0);
+            w = w + 1;
+        }
+        push(dp, row);
+        i = i + 1;
+    }
+
+    i = 1;
+    while i <= n {
+        let item = norm_items[i - 1];
+        let iw = item["weight"];
+        let iv = item["value"];
+        let w = 0;
+        while w <= cap {
+            let skip_v = dp[i - 1][w];
+            if iw <= w {
+                let take_v = dp[i - 1][w - iw] + iv;
+                if take_v > skip_v {
+                    dp[i][w] = take_v;
+                } else {
+                    dp[i][w] = skip_v;
+                }
+            } else {
+                dp[i][w] = skip_v;
+            }
+            w = w + 1;
+        }
+        i = i + 1;
+    }
+
+    // Backtrack chosen items
+    let rev_names = [];
+    let rev_objs = [];
+    let rem_w = cap;
+    let total_w = 0;
+    let bi = n;
+    while bi > 0 {
+        let item2 = norm_items[bi - 1];
+        let iw2 = num_floor(item2["weight"]);
+        let iv2 = item2["value"];
+        if iw2 <= rem_w and dp[bi][rem_w] != dp[bi - 1][rem_w] and dp[bi][rem_w] == dp[bi - 1][rem_w - iw2] + iv2 {
+            push(rev_names, item2["name"]);
+            push(rev_objs, item2);
+            rem_w = num_floor(rem_w - iw2);
+            total_w = num_floor(total_w + iw2);
+        }
+        bi = bi - 1;
+    }
+
+    let chosen = [];
+    let chosen_items = [];
+    let ri = len(rev_names) - 1;
+    while ri >= 0 {
+        push(chosen, rev_names[ri]);
+        push(chosen_items, rev_objs[ri]);
+        ri = ri - 1;
+    }
+
+    return map{
+        ok: true,
+        max_value: dp[n][cap],
+        total_weight: total_w,
+        capacity: cap,
+        chosen: chosen,
+        chosen_items: chosen_items
+    };
+}
+
+export GRAPH_ALGO_VERSION;
+export graph_dijkstra;
+export graph_astar_grid;
+export graph_kruskal_mst;
+export graph_toposort;
+export graph_connected_components;
+export algo_lcs;
+export algo_levenshtein;
+export algo_knapsack_01;

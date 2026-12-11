@@ -2,6 +2,16 @@
 
 All notable changes to **PBLang** are documented in this file.
 
+## [`5.15.0`] — 2026-12-11 (100% Pure-`PBLang` Graph/A\*/MST/DP Algorithms Kit, Offline IPv4/CIDR/HTTP-Smuggling-Guard/Cron/Log Net Kit, 16-Shard Instant Cold-Start BM25 & Stage-4 Zero-C `v5.15.0`)
+
+- **New Zero-Import Graph & Optimization Algorithms Kit (`stdlib/algorithms/sovereign_graph_algo_kit.sapp`, `0` Imports, `tests/v5150_graph_net_sharded_bm25_test.sapp` — `32/32 PASS`)**:
+  - Binary min-heap Dijkstra (`O((V+E) log V)`, directed & undirected, Fail-Closed negative-weight guard), 2D Grid A* pathfinding, Union-Find Kruskal MST, Kahn topological sort with exact cycle-node reporting, BFS connected components, exact DP LCS, Levenshtein edit distance & 0/1 Knapsack DP.
+- **New Zero-Import Offline IPv4/CIDR, HTTP-Smuggling-Guard, Cron & Log Kit (`stdlib/net/sovereign_net_cidr_dns_kit.sapp`, `0` Imports)**:
+  - Strict Fail-Closed IPv4 parser, 6-class IPv4/IMDS classifier (`169.254.169.254` flagged), exact `/0../32` CIDR calculator (RFC 3021 `/31`), subnet containment/overlap/splitter (`<= 256` cap), Fail-Closed HTTP header parser blocking CRLF, NUL, obs-fold, `CL.CL` and `CL.TE` request smuggling, 5-field Cron evaluator & auto-detecting JSONL/CLF/Combined/Syslog log parser.
+- **Sharded Instant Cold-Start BM25 (`stdlib/search/sovereign_bm25_rag_index.sapp` v5.15.0, `0` Imports, `28/28` + `32/32 PASS`)**:
+  - Added deterministic FNV-1a token sharding (`bm25_token_shard`, `bm25_export_sharded_index`, `bm25_query_sharded_index`) skipping 75–94% of the index on cold start (`2.11–3.30 ms` cold query with bit-for-bit identical scores vs full in-memory search).
+- **Stage-4 Zero-C (`v5.15.0-stage4-pure`, `167,669 B` static ELF64, `9/9 PASS`, `0` new C features)** & `tools/pbdoctor.sapp` (`5.15.0`).
+
 ## [`5.14.0`] — 2026-12-11 (100% Pure-`PBLang` Non-Blocking Scoped TTL/Audited Security Lab Overrides, 64-Language / 28-Script / 12-Modality Synthetic Data Generator & Quality Gate, `pbflow` Lab Harness & Stage-4 Zero-C `v5.14.0`)
 
 - **Non-Blocking Scoped Security & Red/Blue-Team Lab Overrides (`stdlib/security/sovereign_human_guardrails.sapp` v5.14.0, `0` Imports, `100/A+`, `tests/v5140_scoped_overrides_and_datagen_test.sapp` — `32/32 PASS`)**:
