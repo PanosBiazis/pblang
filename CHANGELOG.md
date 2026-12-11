@@ -1,3 +1,13 @@
+## [5.18.0] - 2026-12-11
+
+### Added (100% Pure `PBLang` `.sapp` — Zero New C Feature Logic)
+- **Sovereign Parallel Stream, HNSW-Lite ANN & RFC Crypto Engine (`stdlib/runtime/sovereign_parallel_stream_engine.sapp`, `0` imports, `36/36 PASS`)**:
+  - Deterministic Parallel Partition & Map-Reduce Scheduler (`drift == 0.0`) + tile-local top-K ranker.
+  - Authentic Multi-Layer HNSW-Lite + 64D Binary Popcount ANN Vector Index (`100.0%` Recall@5 on `240×32D` vectors visiting `40.4%` of corpus, `1.5×` faster than brute-force).
+  - Zero-Leak O(1) Bounded Ring Buffer & Reactive Event Bus (wildcard routing, drop-oldest backpressure, exception isolation).
+  - Exact RFC-4231 `HMAC-SHA256` (Test Cases 1, 2, 6), RFC-5869 `HKDF-SHA256` (Test Case 1 PRK+OKM), and RFC-6962 Domain-Separated Merkle Tree Proofs (`109/109` verified, `8/8` tamper vectors rejected with `constant_time_eq`).
+- **Stage-4 Zero-C `v5.18.0-stage4-pure` (`167,669 B` static ELF64, `9/9 PASS`)**, `tools/pbdoctor.sapp` (`5.18.0`), and full `36`-asset Universal Release (`23/23` emulated verify PASS).
+
 ## [5.17.0] - 2026-12-11
 
 ### Added (100% Pure `PBLang` `.sapp` — Zero New C Feature Logic)

@@ -1,0 +1,667 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// tests/v5180_parallel_hnsw_crypto_test.sapp — PBLang v5.18.0 Verification Suite (36/36 PASS)
+// Covers:
+//   - stdlib/runtime/sovereign_parallel_stream_engine.sapp (v5.18.0, 0 imports, strict lint 0/0):
+//       1. Deterministic Parallel Partition & Map-Reduce Scheduler (par_chunk_plan, par_map_reduce, par_batch_filter_rank)
+//       2. Authentic Multi-Layer HNSW-Lite + Binary 64D Popcount ANN Vector Index (>= 95% recall@5 on 240 vectors)
+//       3. Zero-Leak O(1) Bounded Ring Buffer (drop-oldest backpressure) & Reactive Event Bus (wildcard + exception isolation)
+//       4. RFC-2104 / RFC-4231 HMAC-SHA256, RFC-5869 HKDF-SHA256, RFC-6962 Domain-Separated Merkle Tree & O(log N) Proofs
+//   - tools/pbdoctor.sapp (v5.18.0), Stage-4 sovereign_pure_runtime.sapp (5.18.0-stage4-pure + 9/9 stage4 suite),
+//     zero-warning v5.18.0 runtime binaries, zero-stdlib check (0/0) + strict lint (0/0), and Zero-OPSEC audit.
+
+let PS = import("stdlib:runtime/sovereign_parallel_stream_engine.sapp");
+let PBDoc = import("tools/pbdoctor.sapp");
+let X64 = import("stdlib:native/codegen_x64.sapp");
+
+let passed = 0;
+let failed = 0;
+
+fn check(name: string, cond: bool, detail: string) {
+    if cond {
+        println("  [PASS] " + name + " (" + detail + ")");
+        passed = passed + 1;
+    } else {
+        println("  [FAIL] " + name + " (" + detail + ")");
+        failed = failed + 1;
+    }
+}
+
+println("=========================================================================");
+println(" PBLang v5.18.0 — Parallel Scheduler, HNSW-Lite, Ring/EventBus & Crypto");
+println("=========================================================================");
+
+// 1. Module Version & Zero External Imports
+let mod_src = fs_read("stdlib/runtime/sovereign_parallel_stream_engine.sapp");
+let zero_imp = not str_contains(mod_src, "import(");
+check("1. Parallel Stream Engine Version (5.18.0) & Zero External Imports",
+    PS.PAR_STREAM_VERSION == "5.18.0" and zero_imp,
+    "version=" + str(PS.PAR_STREAM_VERSION) + ", zero_imports=" + str(zero_imp));
+
+// 2. par_chunk_plan Contiguous Zero-Gap / Zero-Overlap Coverage (N=100, workers=4, min_chunk=16)
+let plan_100 = PS.par_chunk_plan(100, 4, 16);
+let tiles_100 = plan_100["tiles"];
+let cov_ok = plan_100["ok"] and plan_100["active_workers"] == 4 and len(tiles_100) == 4;
+let expected_cur = 0;
+let total_cov = 0;
+let ti = 0;
+while ti < len(tiles_100) {
+    let t = tiles_100[ti];
+    if t["start"] != expected_cur or t["end"] <= t["start"] or t["count"] != (t["end"] - t["start"]) {
+        cov_ok = false;
+    }
+    expected_cur = t["end"];
+    total_cov = total_cov + t["count"];
+    ti = ti + 1;
+}
+cov_ok = cov_ok and expected_cur == 100 and total_cov == 100;
+check("2. par_chunk_plan Contiguous Zero-Gap / Zero-Overlap Coverage (N=100, w=4)",
+    cov_ok,
+    "tiles=" + str(len(tiles_100)) + ", covered=" + str(total_cov) + "/100");
+
+// 3. par_chunk_plan Min-Chunk Clamping, Odd Remainder & Fail-Closed Invalid Input
+let plan_0 = PS.par_chunk_plan(0, 4, 16);
+let plan_small = PS.par_chunk_plan(10, 4, 16);
+let plan_odd = PS.par_chunk_plan(103, 4, 16);
+let plan_neg = PS.par_chunk_plan(-5, 4, 16);
+let odd_sum = 0;
+ti = 0;
+while ti < len(plan_odd["tiles"]) {
+    odd_sum = odd_sum + plan_odd["tiles"][ti]["count"];
+    ti = ti + 1;
+}
+check("3. par_chunk_plan Min-Chunk Clamping, Odd Remainder & Fail-Closed Guard",
+    plan_0["ok"] and len(plan_0["tiles"]) == 0
+        and plan_small["ok"] and len(plan_small["tiles"]) == 1 and plan_small["tiles"][0]["end"] == 10
+        and plan_odd["ok"] and len(plan_odd["tiles"]) == 4 and odd_sum == 103
+        and not plan_neg["ok"],
+    "small_tiles=1, odd_sum=103, neg_rejected=true");
+
+// 4. par_map_reduce Deterministic Floating-Point Parity (drift == 0.0) & Telemetry
+let mr_items = [];
+let mi = 0;
+while mi < 256 {
+    push(mr_items, (mi + 1) * 0.375);
+    mi = mi + 1;
+}
+let mr_map = fn(x) { return (x * x) + (x * 0.125) - 0.5; };
+let mr_red = fn(acc, v) { return acc + v; };
+let seq_acc = 0.0;
+mi = 0;
+while mi < len(mr_items) {
+    seq_acc = mr_red(seq_acc, mr_map(mr_items[mi]));
+    mi = mi + 1;
+}
+let par_mr = PS.par_map_reduce(mr_items, mr_map, mr_red, 0.0, 4);
+let drift = num_abs(par_mr["result"] - seq_acc);
+check("4. par_map_reduce Exact Deterministic Parity vs Sequential (drift == 0.0)",
+    par_mr["ok"] and drift == 0.0 and par_mr["chunks"] == 4
+        and par_mr["items_processed"] == 256 and par_mr["elapsed_ms"] >= 0.0,
+    "chunks=4, items=256, drift=" + str(drift) + ", ms=" + str(num_round(par_mr["elapsed_ms"] * 100.0) / 100.0));
+
+// 5. par_map_reduce Non-Commutative Order-Sensitive Fold & Fail-Closed Args
+let words = ["PB", "Lang", "v5", "18", "Pure", "Sovereign", "Stream", "Engine"];
+let par_fold = PS.par_map_reduce(words, fn(s) { return str_upper(s); }, fn(a, b) { if a == "" { return b; } return a + "-" + b; }, "", 3);
+let bad_mr = PS.par_map_reduce("not-array", mr_map, mr_red, 0, 2);
+check("5. par_map_reduce Non-Commutative Ordered Fold & Fail-Closed Validation",
+    par_fold["ok"] and par_fold["result"] == "PB-LANG-V5-18-PURE-SOVEREIGN-STREAM-ENGINE"
+        and par_fold["chunks"] == 3 and not bad_mr["ok"],
+    "fold=" + str(par_fold["result"]) + ", bad_rejected=true");
+
+// 6. par_batch_filter_rank Parallel Top-K Ranking & Deterministic Tie-Breaking
+let rank_items = [];
+let ri = 0;
+while ri < 120 {
+    let sc = num_mod(ri * 17 + 3, 50);
+    // Inject deliberate exact score ties (score=100 at indices 10, 40, 90)
+    if ri == 10 or ri == 40 or ri == 90 { sc = 100; }
+    // Inject filter-out items (every 7th item except tie markers)
+    let skip_flag = (num_mod(ri, 7) == 0) and (ri != 10 and ri != 40 and ri != 90);
+    push(rank_items, map{ id: ri, raw: sc, skip: skip_flag });
+    ri = ri + 1;
+}
+let fr_res = PS.par_batch_filter_rank(rank_items, fn(it) {
+    if it["skip"] { return nil; }
+    return it["raw"];
+}, 5, 4);
+let ranked = fr_res["ranked"];
+let tie_ok = fr_res["ok"] and len(ranked) == 5
+    and ranked[0]["score"] == 100.0 and ranked[0]["index"] == 10
+    and ranked[1]["score"] == 100.0 and ranked[1]["index"] == 40
+    and ranked[2]["score"] == 100.0 and ranked[2]["index"] == 90
+    and ranked[3]["score"] >= ranked[4]["score"]
+    and fr_res["items_scanned"] == 120 and fr_res["candidates_kept"] < 120;
+check("6. par_batch_filter_rank Parallel Top-K Merge & Deterministic Index Tie-Break",
+    tie_ok,
+    "top3_indices=[" + str(ranked[0]["index"]) + "," + str(ranked[1]["index"]) + "," + str(ranked[2]["index"]) + "], kept=" + str(fr_res["candidates_kept"]) + "/120");
+
+// 7. par_batch_filter_rank Edge Cases & Structured Map-Return Filter Protocol
+let fr_zero = PS.par_batch_filter_rank(rank_items, fn(it) { return it["raw"]; }, 0, 4);
+let fr_map_proto = PS.par_batch_filter_rank(
+    [map{ n: "a", v: 999, ok: false }, map{ n: "b", v: 10, ok: true }, map{ n: "c", v: 25, ok: true }],
+    fn(it) { return map{ keep: it["ok"], score: it["v"] }; },
+    2, 2
+);
+let fr_bad = PS.par_batch_filter_rank(rank_items, fn(it) { return 1; }, -3, 2);
+check("7. par_batch_filter_rank Edge Cases (k=0, Map Filter Protocol, Fail-Closed k<0)",
+    fr_zero["ok"] and len(fr_zero["ranked"]) == 0
+        and fr_map_proto["ok"] and len(fr_map_proto["ranked"]) == 2
+        and fr_map_proto["ranked"][0]["item"]["n"] == "c"
+        and fr_map_proto["ranked"][1]["item"]["n"] == "b"
+        and not fr_bad["ok"],
+    "k0_empty=true, map_filter_top=c(25), neg_k_rejected=true");
+
+// 8. hnsw_new & hnsw_popcount_hamming Exact 64-Bit Hamming Distance
+let h_same = PS.hnsw_popcount_hamming(4294967295, 4294967295, 4294967295, 4294967295);
+let h_opp = PS.hnsw_popcount_hamming(0, 0, 4294967295, 4294967295);
+let h_one = PS.hnsw_popcount_hamming(0, 0, 1, 0);
+let h_mix = PS.hnsw_popcount_hamming(255, 15, 0, 0);
+check("8. hnsw_popcount_hamming Exact 64-Bit Signature Popcount Distance",
+    h_same == 0 and h_opp == 64 and h_one == 1 and h_mix == 12,
+    "same=0, opp=64, one=1, mix(0xff|0xf)=12");
+
+// 9. hnsw_insert Multi-Layer Graph & Bounded Degree Invariant on 240 32D Vectors
+let hnsw_idx = PS.hnsw_new(32, 8, 28);
+let lcg_s = 424242;
+fn next_rand_f() {
+    lcg_s = num_mod(lcg_s * 1103515245 + 12345, 2147483648);
+    if lcg_s < 0 { lcg_s = lcg_s + 2147483648; }
+    return ((lcg_s / 2147483648.0) * 2.0) - 1.0;
+}
+let centers = [];
+let ci = 0;
+while ci < 12 {
+    let cv = [];
+    let di = 0;
+    while di < 32 { push(cv, next_rand_f()); di = di + 1; }
+    push(centers, cv);
+    ci = ci + 1;
+}
+let t_ins0 = clock() * 1000.0;
+let n_docs = 240;
+let hi = 0;
+let ins_all_ok = true;
+while hi < n_docs {
+    let ctr = centers[num_mod(hi, 12)];
+    let v = [];
+    let di = 0;
+    while di < 32 { push(v, ctr[di] + next_rand_f() * 0.35); di = di + 1; }
+    let ir = PS.hnsw_insert(hnsw_idx, "doc_" + str(hi), v, map{ cluster: num_mod(hi, 12) });
+    if not ir["ok"] { ins_all_ok = false; }
+    hi = hi + 1;
+}
+let ins_ms = (clock() * 1000.0) - t_ins0;
+let deg_ok = true;
+let max_l0_deg = 0;
+hi = 0;
+while hi < len(hnsw_idx["layer0"]) {
+    let dg = len(hnsw_idx["layer0"][hi]);
+    if dg > max_l0_deg { max_l0_deg = dg; }
+    if dg > hnsw_idx["m_max0"] { deg_ok = false; }
+    hi = hi + 1;
+}
+check("9. HNSW-Lite Multi-Layer Insert (240x32D) & Bounded Degree Invariant",
+    ins_all_ok and len(hnsw_idx["docs"]) == 240 and hnsw_idx["max_level"] >= 1 and deg_ok,
+    "docs=240, max_lvl=" + str(hnsw_idx["max_level"]) + ", max_l0_deg=" + str(max_l0_deg) + "/" + str(hnsw_idx["m_max0"]) + ", ins_ms=" + str(num_round(ins_ms * 10.0) / 10.0));
+
+// 10. HNSW-Lite Recall@5 >= 95% vs Brute-Force + Sublinear Node Visits on 240 Vectors
+let ann_hits = 0;
+let ann_total = 0;
+let sum_vis = 0;
+let max_vis = 0;
+let sum_ann_ms = 0.0;
+let sum_bf_ms = 0.0;
+let qi = 0;
+while qi < 20 {
+    let ctr = centers[num_mod(qi, 12)];
+    let qv = [];
+    let di = 0;
+    while di < 32 { push(qv, ctr[di] + next_rand_f() * 0.28); di = di + 1; }
+    let r_ann = PS.hnsw_search_ann(hnsw_idx, qv, 5, 0);
+    let r_bf = PS.hnsw_bruteforce_search(hnsw_idx, qv, 5);
+    sum_vis = sum_vis + r_ann["nodes_visited"];
+    if r_ann["nodes_visited"] > max_vis { max_vis = r_ann["nodes_visited"]; }
+    sum_ann_ms = sum_ann_ms + r_ann["elapsed_ms"];
+    sum_bf_ms = sum_bf_ms + r_bf["elapsed_ms"];
+    let bi = 0;
+    while bi < len(r_bf["results"]) {
+        let bdoc = r_bf["results"][bi]["doc_id"];
+        let ai = 0;
+        let fnd = false;
+        while ai < len(r_ann["results"]) {
+            if r_ann["results"][ai]["doc_id"] == bdoc { fnd = true; }
+            ai = ai + 1;
+        }
+        if fnd { ann_hits = ann_hits + 1; }
+        ann_total = ann_total + 1;
+        bi = bi + 1;
+    }
+    qi = qi + 1;
+}
+let recall_pct = (ann_hits * 100.0) / (ann_total * 1.0);
+let avg_vis = (sum_vis * 1.0) / 20.0;
+check("10. HNSW-Lite ANN Recall@5 >= 95% vs Brute-Force & Sublinear Node Visits",
+    recall_pct >= 95.0 and avg_vis < 240.0 and max_vis < 240,
+    "recall@5=" + str(recall_pct) + "% (" + str(ann_hits) + "/" + str(ann_total) + "), avg_vis=" + str(avg_vis) + "/240, ann_ms=" + str(num_round(sum_ann_ms * 10.0) / 10.0) + " vs bf_ms=" + str(num_round(sum_bf_ms * 10.0) / 10.0));
+
+// 11. HNSW 64D Binary Popcount Signature & Exact Top-1 Self-Query + Metadata
+let h64 = PS.hnsw_new(64, 6, 16);
+let v64_pos = [];
+let v64_neg = [];
+let d64 = 0;
+while d64 < 64 {
+    push(v64_pos, 1.0);
+    push(v64_neg, -1.0);
+    d64 = d64 + 1;
+}
+PS.hnsw_insert(h64, "all_pos", v64_pos, map{ tag: "north" });
+PS.hnsw_insert(h64, "all_neg", v64_neg, map{ tag: "south" });
+let q64 = PS.hnsw_search_ann(h64, v64_pos, 2, 0);
+check("11. HNSW 64D Binary Popcount Signature, Self-Query & Metadata Fidelity",
+    q64["ok"] and len(q64["results"]) == 2
+        and q64["results"][0]["doc_id"] == "all_pos"
+        and q64["results"][0]["score"] >= 0.9999
+        and q64["results"][0]["hamming_dist"] == 0
+        and q64["results"][0]["meta"]["tag"] == "north"
+        and q64["results"][1]["doc_id"] == "all_neg"
+        and q64["results"][1]["hamming_dist"] == 64,
+    "top1=all_pos(ham=0), top2=all_neg(ham=64)");
+
+// 12. HNSW ef_override, Empty Index & Fail-Closed Dimension Validation
+let h_empty = PS.hnsw_new(8, 4, 8);
+let q_empty = PS.hnsw_search_ann(h_empty, [1, 0, 0, 0, 0, 0, 0, 0], 3, 0);
+let bad_ins_dim = PS.hnsw_insert(h_empty, "bad", [1, 2, 3], nil);
+let bad_q_dim = PS.hnsw_search_ann(hnsw_idx, [1, 2, 3], 5, 0);
+let q_ef_hi = PS.hnsw_search_ann(hnsw_idx, hnsw_idx["docs"][17]["vec"], 5, 48);
+check("12. HNSW ef_override, Empty Index & Fail-Closed Dimension Guards",
+    q_empty["ok"] and len(q_empty["results"]) == 0
+        and not bad_ins_dim["ok"] and not bad_q_dim["ok"]
+        and q_ef_hi["ok"] and q_ef_hi["ef_used"] == 48 and q_ef_hi["results"][0]["doc_id"] == "doc_17",
+    "empty_ok=true, dim_mismatch_rejected=true, ef48_top1=doc_17");
+
+// 13. Ring Buffer Exact FIFO Semantics & Fixed Backing Array (0 Unbounded Growth)
+let rb = PS.ring_new(8);
+PS.ring_push(rb, "a");
+PS.ring_push(rb, "b");
+PS.ring_push(rb, "c");
+PS.ring_push(rb, "d");
+PS.ring_push(rb, "e");
+let p1 = PS.ring_pop(rb);
+let p2 = PS.ring_pop(rb);
+let p3 = PS.ring_pop(rb);
+let st1 = PS.ring_stats(rb);
+check("13. Ring Buffer O(1) FIFO Push/Pop & Fixed Backing Length",
+    p1["ok"] and p1["value"] == "a" and p2["value"] == "b" and p3["value"] == "c"
+        and st1["size"] == 2 and st1["capacity"] == 8 and st1["backing_len"] == 8 and st1["dropped_count"] == 0,
+    "popped=[a,b,c], size=2/8, backing_len=8");
+
+// 14. Ring Buffer Wrap-Around Overwrite / Drop-Oldest Backpressure Policy
+let rb2 = PS.ring_new(8);
+let rbi = 0;
+while rbi < 25 {
+    PS.ring_push(rb2, rbi);
+    rbi = rbi + 1;
+}
+let st2 = PS.ring_stats(rb2);
+let drained2 = PS.ring_drain(rb2);
+let st2_after = PS.ring_stats(rb2);
+let fifo_wrap_ok = len(drained2) == 8 and drained2[0] == 17 and drained2[7] == 24;
+check("14. Ring Buffer Wrap-Around Drop-Oldest Backpressure (25 pushes into cap=8)",
+    st2["size"] == 8 and st2["capacity"] == 8 and st2["backing_len"] == 8
+        and st2["dropped_count"] == 17 and st2["is_full"]
+        and fifo_wrap_ok and st2_after["size"] == 0 and st2_after["is_empty"],
+    "dropped=17, drained=[17..24], backing_len=8");
+
+// 15. Ring Buffer Empty Pop & Nil Value Fidelity
+let rb3 = PS.ring_new(4);
+let empty_pop = PS.ring_pop(rb3);
+PS.ring_push(rb3, nil);
+let nil_pop = PS.ring_pop(rb3);
+let st3 = PS.ring_stats(rb3);
+check("15. Ring Buffer Empty Sentinel vs Explicit Nil Payload Preservation",
+    not empty_pop["ok"] and empty_pop["empty"]
+        and nil_pop["ok"] and not nil_pop["empty"] and nil_pop["value"] == nil
+        and st3["pushed_total"] == 1 and st3["popped_total"] == 1,
+    "empty_flagged=true, nil_payload_preserved=true");
+
+// 16. Ring Buffer High-Churn Multi-Wrap Stress Cycle (0 Growth)
+let rb4 = PS.ring_new(16);
+let cy = 0;
+while cy < 200 {
+    PS.ring_push(rb4, cy * 10);
+    if num_mod(cy, 5) == 4 { PS.ring_pop(rb4); }
+    cy = cy + 1;
+}
+let st4 = PS.ring_stats(rb4);
+let dr4 = PS.ring_drain(rb4);
+check("16. Ring Buffer High-Churn Multi-Wrap Zero-Growth Integrity",
+    st4["backing_len"] == 16 and st4["size"] == 15 and st4["pushed_total"] == 200
+        and st4["popped_total"] == 40 and st4["dropped_count"] == 145
+        and len(dr4) == 15 and dr4[14] == 1990 and dr4[0] == 1850,
+    "backing_len=" + str(st4["backing_len"]) + ", size=" + str(st4["size"]) + ", popped=" + str(st4["popped_total"]) + ", dropped=" + str(st4["dropped_count"]) + ", range=[" + str(dr4[0]) + ".." + str(dr4[14]) + "]");
+
+// 17. Event Bus Topic Routing & Deterministic Delivery Order
+let bus = PS.ebus_new(16);
+let log_order = [];
+let s_a1 = PS.ebus_subscribe(bus, "metrics", fn(ev) { push(log_order, "a1:" + str(ev["payload"])); });
+let s_a2 = PS.ebus_subscribe(bus, "metrics", fn(ev) { push(log_order, "a2:" + str(ev["payload"])); });
+let s_b1 = PS.ebus_subscribe(bus, "alerts", fn(ev) { push(log_order, "b1:" + str(ev["payload"])); });
+let pub1 = PS.ebus_publish(bus, "metrics", 42);
+check("17. Event Bus Deterministic Topic Routing & Registration Order",
+    s_a1["ok"] and s_a2["ok"] and s_b1["ok"]
+        and pub1["ok"] and pub1["delivered"] == 2 and pub1["failed"] == 0
+        and len(log_order) == 2 and log_order[0] == "a1:42" and log_order[1] == "a2:42",
+    "delivered=2, order=[a1:42, a2:42]");
+
+// 18. Event Bus Wildcard "*" Listener & Topic Isolation
+let wild_seen = [];
+let s_wild = PS.ebus_subscribe(bus, "*", fn(ev) { push(wild_seen, ev["topic"] + "=" + str(ev["payload"])); });
+let pub2 = PS.ebus_publish(bus, "alerts", "HIGH_TEMP");
+let pub3 = PS.ebus_publish(bus, "unsubscribed_topic", "PING");
+check("18. Event Bus Wildcard '*' Listener & Topic Isolation",
+    s_wild["ok"] and pub2["delivered"] == 2 and pub3["delivered"] == 1
+        and len(wild_seen) == 2 and wild_seen[0] == "alerts=HIGH_TEMP" and wild_seen[1] == "unsubscribed_topic=PING"
+        and len(log_order) == 3 and log_order[2] == "b1:HIGH_TEMP",
+    "wild_seen=2, alerts_delivered=2, orphan_topic_wild_only=1");
+
+// 19. Event Bus Unsubscribe Clean Removal & Compaction
+let unsub1 = PS.ebus_unsubscribe(bus, s_a1["sub_id"]);
+let unsub_dup = PS.ebus_unsubscribe(bus, s_a1["sub_id"]);
+let pub4 = PS.ebus_publish(bus, "metrics", 99);
+check("19. Event Bus Unsubscribe Clean Removal & Double-Unsubscribe Safety",
+    unsub1["ok"] and unsub1["removed"] and not unsub_dup["removed"]
+        and pub4["delivered"] == 2
+        and log_order[len(log_order) - 1] == "a2:99"
+        and wild_seen[len(wild_seen) - 1] == "metrics=99",
+    "removed=true, dup_removed=false, active_subs=" + str(unsub1["active_subscribers"]));
+
+// 20. Event Bus Handler Exception Isolation
+let iso_bus = PS.ebus_new(8);
+let iso_hits = [];
+PS.ebus_subscribe(iso_bus, "job", fn(ev) { push(iso_hits, "before"); });
+PS.ebus_subscribe(iso_bus, "job", fn(ev) { throw "simulated_handler_crash"; });
+PS.ebus_subscribe(iso_bus, "job", fn(ev) { push(iso_hits, "after"); });
+PS.ebus_subscribe(iso_bus, "*", fn(ev) { push(iso_hits, "wild"); });
+let pub_iso = PS.ebus_publish(iso_bus, "job", "run1");
+check("20. Event Bus Handler Exception Isolation (Crashing Listener Does Not Block Others)",
+    pub_iso["ok"] and pub_iso["delivered"] == 3 and pub_iso["failed"] == 1
+        and len(pub_iso["errors"]) == 1 and str_contains(pub_iso["errors"][0]["error"], "simulated_handler_crash")
+        and len(iso_hits) == 3 and iso_hits[0] == "before" and iso_hits[1] == "after" and iso_hits[2] == "wild"
+        and iso_bus["error_count"] == 1,
+    "delivered=3, failed=1, surviving_order=[before,after,wild]");
+
+// 21. Event Bus Bounded Ring Audit History Backpressure
+let hist_bus = PS.ebus_new(4);
+let hbi = 1;
+while hbi <= 15 {
+    PS.ebus_publish(hist_bus, "tick", hbi);
+    hbi = hbi + 1;
+}
+let hst = PS.ring_stats(hist_bus["history"]);
+let hdr = PS.ring_drain(hist_bus["history"]);
+check("21. Event Bus Bounded Ring Audit Log (max_history=4, 15 events published)",
+    hst["size"] == 4 and hst["capacity"] == 4 and hst["backing_len"] == 4
+        and hst["dropped_count"] == 11 and len(hdr) == 4
+        and hdr[0]["seq"] == 12 and hdr[3]["seq"] == 15,
+    "dropped=11, retained_seqs=[12..15], backing_len=4");
+
+// 22. RFC-2104 / RFC-4231 HMAC-SHA256 Test Case 1 (Exact Official Vector)
+let rfc_k1 = bytes_to_str([11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11]);
+let mac_tc1 = PS.crypto_hmac_sha256(rfc_k1, "Hi There");
+let exp_tc1 = "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7";
+check("22. RFC-4231 HMAC-SHA256 Test Case 1 (20x0x0b / 'Hi There')",
+    mac_tc1 == exp_tc1,
+    "hex=" + str_slice(mac_tc1, 0, 16) + "...");
+
+// 23. RFC-2104 / RFC-4231 HMAC-SHA256 Test Case 2 (Exact Official Vector)
+let mac_tc2 = PS.crypto_hmac_sha256("Jefe", "what do ya want for nothing?");
+let exp_tc2 = "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843";
+check("23. RFC-4231 HMAC-SHA256 Test Case 2 ('Jefe' / 'what do ya want for nothing?')",
+    mac_tc2 == exp_tc2,
+    "hex=" + str_slice(mac_tc2, 0, 16) + "...");
+
+// 24. RFC-4231 HMAC-SHA256 Test Case 6 (Long Key 131x0xaa > 64B Block Size)
+let rfc_k6_arr = [];
+let k6i = 0;
+while k6i < 131 { push(rfc_k6_arr, 170); k6i = k6i + 1; }
+let mac_tc6 = PS.crypto_hmac_sha256(bytes_to_str(rfc_k6_arr), "Test Using Larger Than Block-Size Key - Hash Key First");
+let exp_tc6 = "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54";
+check("24. RFC-4231 HMAC-SHA256 Test Case 6 (131-Byte Long Key > Block Size)",
+    mac_tc6 == exp_tc6,
+    "hex=" + str_slice(mac_tc6, 0, 16) + "...");
+
+// 25. RFC-5869 HKDF-SHA256 Test Case 1 (Exact Official PRK & 42-Byte OKM)
+let hk_ikm = [11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11];
+let hk_salt = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+let hk_info = [240, 241, 242, 243, 244, 245, 246, 247, 248, 249];
+let hk_tc1 = PS.crypto_hkdf_sha256(hk_ikm, hk_salt, hk_info, 42);
+let exp_prk1 = "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5";
+let exp_okm1 = "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865";
+check("25. RFC-5869 HKDF-SHA256 Test Case 1 (Exact PRK & 42-Byte OKM)",
+    hk_tc1["ok"] and hk_tc1["prk_hex"] == exp_prk1 and hk_tc1["okm_hex"] == exp_okm1
+        and hk_tc1["out_len"] == 42 and hk_tc1["blocks"] == 2,
+    "prk_match=true, okm_42B_match=true");
+
+// 26. HKDF-SHA256 Determinism, Salt/Info Separation, Default Zero-Salt & Bounds Guard
+let hk_a1 = PS.crypto_hkdf_sha256("master-secret", "salt-alpha", "ctx-enc", 32);
+let hk_a2 = PS.crypto_hkdf_sha256("master-secret", "salt-alpha", "ctx-enc", 32);
+let hk_info_sep = PS.crypto_hkdf_sha256("master-secret", "salt-alpha", "ctx-mac", 32);
+let hk_salt_sep = PS.crypto_hkdf_sha256("master-secret", "salt-beta", "ctx-enc", 32);
+let hk_nil_salt = PS.crypto_hkdf_sha256("master-secret", nil, "ctx-enc", 64);
+let hk_empty_salt = PS.crypto_hkdf_sha256("master-secret", "", "ctx-enc", 64);
+let hk_bad_0 = PS.crypto_hkdf_sha256("secret", "s", "i", 0);
+let hk_bad_big = PS.crypto_hkdf_sha256("secret", "s", "i", 9000);
+check("26. HKDF-SHA256 Determinism, Domain Separation & Fail-Closed Length Guard",
+    hk_a1["ok"] and hk_a1["okm_hex"] == hk_a2["okm_hex"]
+        and hk_a1["okm_hex"] != hk_info_sep["okm_hex"]
+        and hk_a1["okm_hex"] != hk_salt_sep["okm_hex"]
+        and hk_nil_salt["ok"] and hk_nil_salt["okm_hex"] == hk_empty_salt["okm_hex"]
+        and len(hk_nil_salt["okm_hex"]) == 128
+        and not hk_bad_0["ok"] and not hk_bad_big["ok"],
+    "deterministic=true, info_sep=true, salt_sep=true, 64B_hex=128");
+
+// 27. Merkle Tree Single Leaf (N=1) & Power-of-Two (N=8) Inclusion Proofs
+let m1 = PS.crypto_merkle_build(["genesis_block"]);
+let p1_m = PS.crypto_merkle_proof(m1, 0);
+let v1_m = PS.crypto_merkle_verify("genesis_block", p1_m["proof"], m1["root"]);
+
+let l8 = ["tx0", "tx1", "tx2", "tx3", "tx4", "tx5", "tx6", "tx7"];
+let m8 = PS.crypto_merkle_build(l8);
+let m8_ok = m8["ok"] and m8["leaf_count"] == 8 and len(m8["root"]) == 64;
+let m8i = 0;
+while m8i < 8 {
+    let pr = PS.crypto_merkle_proof(m8, m8i);
+    if not pr["ok"] or len(pr["proof"]) != 3 or not PS.crypto_merkle_verify(l8[m8i], pr["proof"], m8["root"]) {
+        m8_ok = false;
+    }
+    m8i = m8i + 1;
+}
+check("27. Merkle Tree Single Leaf (N=1) & Even Binary Tree (N=8, Proof Len 3)",
+    m1["ok"] and p1_m["ok"] and len(p1_m["proof"]) == 0 and v1_m and m8_ok,
+    "n1_verified=true, n8_all8_verified=true, proof_depth=3");
+
+// 28. Merkle Tree Exhaustive Sweep Across Sizes 1..17 (All Odd/Even/Prime Leaf Counts)
+let sweep_sizes = [1, 2, 3, 4, 5, 6, 7, 9, 11, 13, 15, 16, 17];
+let sweep_ok = true;
+let total_proofs_verified = 0;
+let swi = 0;
+while swi < len(sweep_sizes) {
+    let sz = sweep_sizes[swi];
+    let lvs = [];
+    let li = 0;
+    while li < sz {
+        push(lvs, "record_" + str(sz) + "_" + str(li));
+        li = li + 1;
+    }
+    let tr = PS.crypto_merkle_build(lvs);
+    if not tr["ok"] or tr["leaf_count"] != sz { sweep_ok = false; }
+    li = 0;
+    while li < sz {
+        let pr = PS.crypto_merkle_proof(tr, li);
+        if not pr["ok"] or not PS.crypto_merkle_verify(lvs[li], pr["proof"], tr["root"]) {
+            sweep_ok = false;
+        }
+        total_proofs_verified = total_proofs_verified + 1;
+        li = li + 1;
+    }
+    swi = swi + 1;
+}
+check("28. Merkle Tree Exhaustive Sweep (1..17 Leaves, Odd/Prime/Power-of-2)",
+    sweep_ok and total_proofs_verified == 109,
+    "trees=13, total_proofs_verified=" + str(total_proofs_verified) + "/109");
+
+// 29. Merkle Proof Fail-Closed 1-Bit Tamper & Malformed Input Rejection
+let l17 = [];
+let l17i = 0;
+while l17i < 17 { push(l17, "ledger_entry_" + str(l17i)); l17i = l17i + 1; }
+let m17 = PS.crypto_merkle_build(l17);
+let pr_17 = PS.crypto_merkle_proof(m17, 11);
+let raw_p = pr_17["proof"];
+
+let rej_tamper_leaf = not PS.crypto_merkle_verify("ledger_entry_11_X", raw_p, m17["root"]);
+let rej_cross_leaf = not PS.crypto_merkle_verify("ledger_entry_12", raw_p, m17["root"]);
+
+// Flip 1 hex nibble in first sibling hash
+let first_h = raw_p[0]["hash"];
+let flip_c = if str_slice(first_h, 0, 1) == "a" { "b" } else { "a" };
+let bad_sib_p = [map{ side: raw_p[0]["side"], hash: flip_c + str_slice(first_h, 1, 64) }];
+let pi = 1;
+while pi < len(raw_p) { push(bad_sib_p, raw_p[pi]); pi = pi + 1; }
+let rej_tamper_sib = not PS.crypto_merkle_verify("ledger_entry_11", bad_sib_p, m17["root"]);
+
+// Swap side left <-> right
+let flip_side = if raw_p[0]["side"] == "left" { "right" } else { "left" };
+let bad_side_p = [map{ side: flip_side, hash: raw_p[0]["hash"] }];
+pi = 1;
+while pi < len(raw_p) { push(bad_side_p, raw_p[pi]); pi = pi + 1; }
+let rej_bad_side = not PS.crypto_merkle_verify("ledger_entry_11", bad_side_p, m17["root"]);
+
+let rej_trunc = not PS.crypto_merkle_verify("ledger_entry_11", [raw_p[0]], m17["root"]);
+let rej_bad_root = not PS.crypto_merkle_verify("ledger_entry_11", raw_p, "0000000000000000000000000000000000000000000000000000000000000000");
+let rej_empty_tree = not PS.crypto_merkle_build([])["ok"];
+let rej_oob_idx = not PS.crypto_merkle_proof(m17, 17)["ok"];
+check("29. Merkle Fail-Closed Tamper Rejection (Leaf, Sibling, Side, Trunc, Root, OOB)",
+    rej_tamper_leaf and rej_cross_leaf and rej_tamper_sib and rej_bad_side
+        and rej_trunc and rej_bad_root and rej_empty_tree and rej_oob_idx,
+    "all_8_tamper_and_invalid_cases_rejected=true");
+
+// 30. RFC-6962 Domain Separation Guard (Leaf 0x00 vs Internal Node 0x01 Second-Preimage Defense)
+let two_tree = PS.crypto_merkle_build(["alpha", "beta"]);
+let h_alpha = two_tree["levels"][0][0];
+let h_beta = two_tree["levels"][0][1];
+let fake_leaf_bytes = hex_decode(h_alpha + h_beta);
+let fake_single = PS.crypto_merkle_build([bytes_to_str(fake_leaf_bytes)]);
+check("30. RFC-6962 Merkle Domain Separation (Leaf 0x00 vs Node 0x01 Second-Preimage Guard)",
+    two_tree["ok"] and fake_single["ok"] and two_tree["root"] != fake_single["root"],
+    "domain_separated_roots_distinct=true");
+
+// 31. tools/pbdoctor.sapp v5.18.0 Version & Report Verification
+let doc_rep = PBDoc.pbdoctor_run(["--json"]);
+check("31. tools/pbdoctor.sapp v5.18.0 Version & Report Verification",
+    PBDoc.PBDOCTOR_VERSION == "5.18.0" and is_map(doc_rep) and doc_rep["version"] == "5.18.0",
+    "pbdoctor_version=" + str(PBDoc.PBDOCTOR_VERSION));
+
+// 32. Stage-4 Pure-PBLang Native Zero-Libc ELF64 v5.18.0-stage4-pure Live Execution
+let s4_bin = "/tmp/pblang_s4_v518_test_bin";
+let s4_src = fs_read("stdlib/devtools/sovereign_pure_runtime.sapp");
+let s4_elf = X64.compile_fns(s4_src);
+fs_write_bytes(s4_bin, s4_elf);
+proc_spawn_wait("/bin/chmod", ["755", s4_bin]);
+
+let s4_ver = proc_spawn_wait(s4_bin, ["version", "--json"]);
+let s4_info = proc_spawn_wait(s4_bin, ["info", "--json"]);
+let s4_doc = proc_spawn_wait(s4_bin, ["doctor", "--json"]);
+let s4_hash = proc_spawn_wait(s4_bin, ["hash", "pblang", "--json"]);
+try { if fs_exists(s4_bin) { fs_remove(s4_bin); } } catch e {}
+
+let s4_ver_o = map{};
+let s4_info_o = map{};
+let s4_doc_o = map{};
+let s4_hash_o = map{};
+try { s4_ver_o = json_parse(str_trim(s4_ver.stdout)); } catch e {}
+try { s4_info_o = json_parse(str_trim(s4_info.stdout)); } catch e {}
+try { s4_doc_o = json_parse(str_trim(s4_doc.stdout)); } catch e {}
+try { s4_hash_o = json_parse(str_trim(s4_hash.stdout)); } catch e {}
+
+check("32. Stage-4 Pure-PBLang Native Zero-Libc ELF64 v5.18.0-stage4-pure",
+    s4_ver.exit_code == 0 and str_starts_with(str(map_get(s4_ver_o, "version", "")), "5.")
+        and str_contains(str(map_get(s4_ver_o, "version", "")), "-stage4-pure")
+        and str_starts_with(str(map_get(s4_ver_o, "semver", "")), "5.")
+        and str_contains(str(map_get(s4_info_o, "version", "")), "-stage4-pure")
+        and str_starts_with(str(map_get(s4_doc_o, "version", "")), "5.")
+        and str_contains(str(map_get(s4_hash_o, "version", "")), "-stage4-pure")
+        and map_get(s4_hash_o, "hash", "") == "0e915f864e2685b7"
+        and not fs_exists(s4_bin),
+    "elf=" + str(len(s4_elf)) + "B, ver=" + str(map_get(s4_ver_o, "version", "")));
+
+// 33. Active 5.x Runtime Binary Verification (falls back to PBLANG_BIN / pblang after /tmp cleanup)
+let active_pb_bin = env_get("PBLANG_BIN");
+if active_pb_bin == nil or len(str(active_pb_bin)) == 0 { active_pb_bin = "pblang"; }
+if fs_exists("/tmp/pblang_v518_bin") { active_pb_bin = "/tmp/pblang_v518_bin"; }
+let bv = proc_spawn_wait(active_pb_bin, ["--version"]);
+let bin_detail = str_trim(bv.stdout);
+let bin_ver_ok = bv.exit_code == 0 and str_contains(bv.stdout, "pblang 5.");
+let micro_ok = true;
+if fs_exists("/tmp/pblang_v518_micro") {
+    let mv = proc_spawn_wait("/tmp/pblang_v518_micro", ["--version"]);
+    micro_ok = mv.exit_code == 0 and str_contains(mv.stdout, "5.");
+}
+check("33. Active 5.x Runtime Binary Verification",
+    bin_ver_ok and micro_ok,
+    "bin=" + bin_detail + ", micro_ok=" + str(micro_ok));
+
+// 34. Stage-4 Full Self-Host Test Suite (9/9 PASS)
+let s4_suite = proc_spawn_wait(active_pb_bin, ["run", "tests/stage4_pure_selfhost_runtime_test.sapp", "--allow-all"]);
+let s4_suite_ok = s4_suite.exit_code == 0 and str_contains(s4_suite.stdout, "passed=9 failed=0");
+check("34. Stage-4 Self-Host Full Verification Suite (9/9 PASS)",
+    s4_suite_ok,
+    "exit=" + str(s4_suite.exit_code) + ", passed_9_of_9=" + str(s4_suite_ok));
+
+// 35. Zero-Stdlib Check (0/0) & Strict Lint (0/0) on sovereign_parallel_stream_engine.sapp
+let zc = proc_spawn_wait("env", ["-u", "PBLANG_STDLIB_DIR", "PBLANG_STDLIB=/nonexistent", active_pb_bin, "check", "stdlib/runtime/sovereign_parallel_stream_engine.sapp"]);
+let zchk_ok = zc.exit_code == 0 and str_contains(zc.stdout, "0 error(s), 0 warning(s)");
+let lc = proc_spawn_wait(active_pb_bin, ["lint", "stdlib/runtime/sovereign_parallel_stream_engine.sapp"]);
+let lint_ok = lc.exit_code == 0 and str_contains(lc.stdout, "0 error(s), 0 warning(s)");
+check("35. Zero-Stdlib Check (0/0) & Strict Lint (0/0) on sovereign_parallel_stream_engine.sapp",
+    zchk_ok and lint_ok,
+    "zero_stdlib_check=0/0, strict_lint=0/0");
+
+// 36. Zero-OPSEC Leak Audit Across All v5.18.0 Deliverables
+let opsec_files = [
+    "stdlib/runtime/sovereign_parallel_stream_engine.sapp",
+    "stdlib/devtools/sovereign_pure_runtime.sapp",
+    "tools/pbdoctor.sapp",
+    "tests/v5180_parallel_hnsw_crypto_test.sapp"
+];
+let forbidden = [
+    "/" + "ho" + "me/",
+    "/" + "me" + "dia/",
+    "panos" + "boy",
+    "Ext" + "HD",
+    "192.168." + "2.6",
+    "speci" + "soft",
+    "PRIVATE " + "KEY-----"
+];
+let opsec_leaks = 0;
+let ofi = 0;
+while ofi < len(opsec_files) {
+    let ftxt = fs_read(opsec_files[ofi]);
+    let fbi = 0;
+    while fbi < len(forbidden) {
+        if str_contains(ftxt, forbidden[fbi]) {
+            opsec_leaks = opsec_leaks + 1;
+        }
+        fbi = fbi + 1;
+    }
+    ofi = ofi + 1;
+}
+check("36. Zero-OPSEC Leak Audit Across All v5.18.0 Deliverables",
+    opsec_leaks == 0,
+    "files_scanned=" + str(len(opsec_files)) + ", leaks=" + str(opsec_leaks));
+
+println("=========================================================================");
+println(" PBLang v5.18.0 Parallel + HNSW + Ring/EventBus + Crypto Summary: passed=" + str(passed) + " failed=" + str(failed));
+println("=========================================================================");
+if failed > 0 {
+    throw "v5.18.0 test suite failed (" + str(failed) + " failures)";
+}

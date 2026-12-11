@@ -1,0 +1,1575 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/runtime/sovereign_parallel_stream_engine.sapp — PBLang v5.18.0
+// Deterministic Parallel Map-Reduce Scheduler, Multi-Layer HNSW-Lite + Binary Popcount ANN,
+// Zero-Leak O(1) Bounded Ring Buffer & Reactive Event Bus, and RFC-Compliant Crypto Suite.
+//
+// 100% Pure PBLang (0 C, 0 Python, 0 external stdlib imports — works in full runtime,
+// zero-stdlib environments, initrd, WASI, and bare-metal).
+
+let PAR_STREAM_VERSION = "5.18.0";
+
+// ============================================================================
+// Internal Zero-Dependency Helpers (Popcount, Hex, Raw Bytes, Cosine, LCG)
+// ============================================================================
+
+let _PS_HEX = [
+    "0", "1", "2", "3", "4", "5", "6", "7",
+    "8", "9", "a", "b", "c", "d", "e", "f"
+];
+
+let _PS_POP4 = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
+
+fn _ps_popcount32(x) {
+    let v = bit_and(num_floor(x), 4294967295);
+    let c = _PS_POP4[bit_and(v, 15)];
+    c = c + _PS_POP4[bit_and(bit_shr(v, 4), 15)];
+    c = c + _PS_POP4[bit_and(bit_shr(v, 8), 15)];
+    c = c + _PS_POP4[bit_and(bit_shr(v, 12), 15)];
+    c = c + _PS_POP4[bit_and(bit_shr(v, 16), 15)];
+    c = c + _PS_POP4[bit_and(bit_shr(v, 20), 15)];
+    c = c + _PS_POP4[bit_and(bit_shr(v, 24), 15)];
+    c = c + _PS_POP4[bit_and(bit_shr(v, 28), 15)];
+    return c;
+}
+
+fn _ps_hex_nibble(cc) {
+    if cc >= 48 and cc <= 57 { return cc - 48; }
+    if cc >= 97 and cc <= 102 { return cc - 87; }
+    if cc >= 65 and cc <= 70 { return cc - 55; }
+    return -1;
+}
+
+fn _ps_is_valid_hex64(s) {
+    if not is_string(s) or len(s) != 64 { return false; }
+    let i = 0;
+    while i < 64 {
+        if _ps_hex_nibble(strcharcodeat(s, i)) < 0 { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn _ps_bytes_to_hex(barr) {
+    let out = "";
+    let n = len(barr);
+    let i = 0;
+    while i < n {
+        let bv = bit_and(num_floor(barr[i]), 255);
+        out = out + _PS_HEX[bit_shr(bv, 4)] + _PS_HEX[bit_and(bv, 15)];
+        i = i + 1;
+    }
+    return out;
+}
+
+fn _ps_hex_to_bytes(hex_str) {
+    if not is_string(hex_str) { return nil; }
+    let n = len(hex_str);
+    if num_mod(n, 2) != 0 { return nil; }
+    let out = [];
+    let i = 0;
+    while i < n {
+        let hi = _ps_hex_nibble(strcharcodeat(hex_str, i));
+        let lo = _ps_hex_nibble(strcharcodeat(hex_str, i + 1));
+        if hi < 0 or lo < 0 { return nil; }
+        push(out, hi * 16 + lo);
+        i = i + 2;
+    }
+    return out;
+}
+
+fn _ps_to_byte_arr(v) {
+    if is_string(v) {
+        return bytes_to_array(bytes_from_str(v));
+    }
+    if is_bytes(v) {
+        return bytes_to_array(v);
+    }
+    if is_array(v) {
+        let out = [];
+        let n = len(v);
+        let i = 0;
+        while i < n {
+            push(out, bit_and(num_floor(v[i]), 255));
+            i = i + 1;
+        }
+        return out;
+    }
+    return nil;
+}
+
+fn _ps_sha256_bytes(barr) {
+    let dig_hex = sha256(bytes_to_str(barr));
+    return _ps_hex_to_bytes(dig_hex);
+}
+
+fn _ps_elapsed_ms(t0) {
+    let dt = (clock() * 1000.0) - t0;
+    if dt < 0.0 { return 0.0; }
+    return dt;
+}
+
+// ============================================================================
+// Subsystem 1: Deterministic Parallel Partition & Map-Reduce Work Scheduler
+// ============================================================================
+
+fn par_chunk_plan(total_items, workers = 4, min_chunk = 16) {
+    if not is_number(total_items) or not num_isfinite(total_items) or total_items < 0 {
+        return map{ ok: false, error: "invalid_total_items", total_items: 0, active_workers: 0, tiles: [] };
+    }
+    let total = num_floor(total_items);
+    let w = 4;
+    if is_number(workers) and num_isfinite(workers) {
+        w = num_floor(workers);
+    }
+    if w < 1 { w = 1; }
+
+    let mc = 16;
+    if is_number(min_chunk) and num_isfinite(min_chunk) {
+        mc = num_floor(min_chunk);
+    }
+    if mc < 1 { mc = 1; }
+
+    if total == 0 {
+        return map{
+            ok: true,
+            total_items: 0,
+            workers_requested: w,
+            active_workers: 0,
+            min_chunk: mc,
+            tiles: []
+        };
+    }
+
+    let max_by_min = num_floor(total / mc);
+    if max_by_min < 1 { max_by_min = 1; }
+    let tile_count = w;
+    if tile_count > max_by_min { tile_count = max_by_min; }
+    if tile_count > total { tile_count = total; }
+    if tile_count < 1 { tile_count = 1; }
+
+    let base_sz = num_floor(total / tile_count);
+    let rem = total - (base_sz * tile_count);
+    let tiles = [];
+    let cursor = 0;
+    let tid = 0;
+    while tid < tile_count {
+        let sz = base_sz;
+        if tid < rem { sz = sz + 1; }
+        push(tiles, map{
+            worker_id: tid,
+            start: cursor,
+            end: cursor + sz,
+            count: sz
+        });
+        cursor = cursor + sz;
+        tid = tid + 1;
+    }
+
+    return map{
+        ok: true,
+        total_items: total,
+        workers_requested: w,
+        active_workers: tile_count,
+        min_chunk: mc,
+        tiles: tiles
+    };
+}
+
+fn par_map_reduce(items, map_fn, reduce_fn, init_acc, workers = 4) {
+    if not is_array(items) {
+        return map{ ok: false, error: "items_must_be_array" };
+    }
+    if not is_fn(map_fn) or not is_fn(reduce_fn) {
+        return map{ ok: false, error: "map_fn_and_reduce_fn_must_be_functions" };
+    }
+
+    let t0 = clock() * 1000.0;
+    let n = len(items);
+    let plan = par_chunk_plan(n, workers, 1);
+    let tiles = plan["tiles"];
+    let tile_count = len(tiles);
+
+    // Phase 1: Partitioned independent tile mapping
+    let mapped_tiles = [];
+    let ti = 0;
+    while ti < tile_count {
+        let tile = tiles[ti];
+        let s_idx = tile["start"];
+        let e_idx = tile["end"];
+        let bucket = [];
+        let i = s_idx;
+        while i < e_idx {
+            push(bucket, map_fn(items[i]));
+            i = i + 1;
+        }
+        push(mapped_tiles, bucket);
+        ti = ti + 1;
+    }
+
+    // Phase 2: Deterministic ordered reduction (bit-exact drift == 0.0 vs sequential)
+    let acc = init_acc;
+    ti = 0;
+    while ti < tile_count {
+        let bucket = mapped_tiles[ti];
+        let bn = len(bucket);
+        let bi = 0;
+        while bi < bn {
+            acc = reduce_fn(acc, bucket[bi]);
+            bi = bi + 1;
+        }
+        ti = ti + 1;
+    }
+
+    return map{
+        ok: true,
+        result: acc,
+        chunks: tile_count,
+        workers_used: tile_count,
+        items_processed: n,
+        elapsed_ms: _ps_elapsed_ms(t0),
+        tiles: tiles
+    };
+}
+
+fn _ps_topk_insert(arr, entry, max_k) {
+    // Maintains descending score order; ties broken deterministically by ascending original index
+    let sc = entry["score"];
+    let idx = entry["index"];
+    let n = len(arr);
+    if max_k <= 0 { return arr; }
+    if n >= max_k {
+        let last = arr[n - 1];
+        if sc < last["score"] or (sc == last["score"] and idx > last["index"]) {
+            return arr;
+        }
+    }
+    let pos = n;
+    let i = 0;
+    while i < n {
+        let cur = arr[i];
+        if sc > cur["score"] or (sc == cur["score"] and idx < cur["index"]) {
+            pos = i;
+            i = n;
+        } else {
+            i = i + 1;
+        }
+    }
+    push(arr, entry);
+    let j = len(arr) - 1;
+    while j > pos {
+        arr[j] = arr[j - 1];
+        j = j - 1;
+    }
+    arr[pos] = entry;
+    if len(arr) > max_k {
+        pop(arr);
+    }
+    return arr;
+}
+
+fn par_batch_filter_rank(items, score_fn, top_k = 5, workers = 4) {
+    if not is_array(items) {
+        return map{ ok: false, error: "items_must_be_array" };
+    }
+    if not is_fn(score_fn) {
+        return map{ ok: false, error: "score_fn_must_be_function" };
+    }
+    if not is_number(top_k) or not num_isfinite(top_k) or top_k < 0 {
+        return map{ ok: false, error: "invalid_top_k" };
+    }
+
+    let t0 = clock() * 1000.0;
+    let k = num_floor(top_k);
+    let n = len(items);
+    if n == 0 or k == 0 {
+        return map{
+            ok: true,
+            top_k: k,
+            items_scanned: n,
+            candidates_kept: 0,
+            chunks: 0,
+            elapsed_ms: _ps_elapsed_ms(t0),
+            ranked: []
+        };
+    }
+
+    let plan = par_chunk_plan(n, workers, 1);
+    let tiles = plan["tiles"];
+    let tile_count = len(tiles);
+    let local_tops = [];
+    let kept_total = 0;
+
+    // Phase 1: Per-tile scoring, filtering, and local top-K maintenance
+    let ti = 0;
+    while ti < tile_count {
+        let tile = tiles[ti];
+        let s_idx = tile["start"];
+        let e_idx = tile["end"];
+        let ltop = [];
+        let i = s_idx;
+        while i < e_idx {
+            let item = items[i];
+            let raw_sc = score_fn(item);
+            let keep = false;
+            let sc_val = 0.0;
+            if is_number(raw_sc) and num_isfinite(raw_sc) {
+                keep = true;
+                sc_val = raw_sc * 1.0;
+            } elif is_map(raw_sc) and map_get(raw_sc, "keep", true) == true {
+                let sv = map_get(raw_sc, "score", nil);
+                if is_number(sv) and num_isfinite(sv) {
+                    keep = true;
+                    sc_val = sv * 1.0;
+                }
+            }
+            if keep {
+                kept_total = kept_total + 1;
+                ltop = _ps_topk_insert(ltop, map{ index: i, score: sc_val, item: item }, k);
+            }
+            i = i + 1;
+        }
+        push(local_tops, ltop);
+        ti = ti + 1;
+    }
+
+    // Phase 2: Deterministic merge of tile-local top-K heaps
+    let merged = [];
+    ti = 0;
+    while ti < tile_count {
+        let ltop = local_tops[ti];
+        let ln = len(ltop);
+        let li = 0;
+        while li < ln {
+            merged = _ps_topk_insert(merged, ltop[li], k);
+            li = li + 1;
+        }
+        ti = ti + 1;
+    }
+
+    return map{
+        ok: true,
+        top_k: k,
+        items_scanned: n,
+        candidates_kept: kept_total,
+        chunks: tile_count,
+        elapsed_ms: _ps_elapsed_ms(t0),
+        ranked: merged
+    };
+}
+
+// ============================================================================
+// Subsystem 2: Multi-Layer HNSW-Lite + Binary 64D Popcount ANN Vector Index
+// ============================================================================
+
+fn _hnsw_vec_norm(vec) {
+    let s = 0.0;
+    let n = len(vec);
+    let i = 0;
+    while i < n {
+        let v = vec[i] * 1.0;
+        s = s + (v * v);
+        i = i + 1;
+    }
+    return num_sqrt(s);
+}
+
+fn _hnsw_cosine_sim(va, na, vb, nb) {
+    if na <= 0.000000000001 or nb <= 0.000000000001 {
+        return 0.0;
+    }
+    let d = 0.0;
+    let n = len(va);
+    let i = 0;
+    while i < n {
+        d = d + (va[i] * vb[i]);
+        i = i + 1;
+    }
+    let sim = d / (na * nb);
+    if sim > 1.0 { sim = 1.0; }
+    if sim < -1.0 { sim = -1.0; }
+    return sim;
+}
+
+fn _hnsw_binary_sig(vec) {
+    let n = len(vec);
+    let lo = 0;
+    let hi = 0;
+    let bits = n;
+    if bits > 64 { bits = 64; }
+    let i = 0;
+    while i < bits {
+        if vec[i] >= 0.0 {
+            if i < 32 {
+                lo = bit_or(lo, bit_shl(1, i));
+            } else {
+                hi = bit_or(hi, bit_shl(1, i - 32));
+            }
+        }
+        i = i + 1;
+    }
+    return map{ lo: lo, hi: hi, bits: bits };
+}
+
+fn hnsw_popcount_hamming(sig_lo_a, sig_hi_a, sig_lo_b, sig_hi_b) {
+    let xlo = bit_xor(num_floor(sig_lo_a), num_floor(sig_lo_b));
+    let xhi = bit_xor(num_floor(sig_hi_a), num_floor(sig_hi_b));
+    return _ps_popcount32(xlo) + _ps_popcount32(xhi);
+}
+
+fn _hnsw_next_u01(idx) {
+    let st = num_mod(idx["rng_state"] * 1103515245 + 12345, 2147483648);
+    if st < 0 { st = st + 2147483648; }
+    idx["rng_state"] = st;
+    // Uniform open interval (0, 1)
+    return (st + 1.0) / 2147483649.0;
+}
+
+fn _hnsw_assign_level(idx) {
+    let u = _hnsw_next_u01(idx);
+    let lvl = num_floor((0.0 - num_ln(u)) * idx["ml"]);
+    if lvl < 0 { lvl = 0; }
+    if lvl > 6 { lvl = 6; }
+    return lvl;
+}
+
+fn _hnsw_sorted_insert_asc(arr, entry, max_len) {
+    // Ascending by dist, tie-break by nid ascending
+    let dist = entry["dist"];
+    let nid = entry["nid"];
+    let n = len(arr);
+    if max_len > 0 and n >= max_len {
+        let last = arr[n - 1];
+        if dist > last["dist"] or (dist == last["dist"] and nid > last["nid"]) {
+            return arr;
+        }
+    }
+    let pos = n;
+    let i = 0;
+    while i < n {
+        let cur = arr[i];
+        if dist < cur["dist"] or (dist == cur["dist"] and nid < cur["nid"]) {
+            pos = i;
+            i = n;
+        } else {
+            i = i + 1;
+        }
+    }
+    push(arr, entry);
+    let j = len(arr) - 1;
+    while j > pos {
+        arr[j] = arr[j - 1];
+        j = j - 1;
+    }
+    arr[pos] = entry;
+    if max_len > 0 and len(arr) > max_len {
+        pop(arr);
+    }
+    return arr;
+}
+
+fn _hnsw_get_neighbors(idx, lvl, nid) {
+    if lvl == 0 {
+        let l0 = idx["layer0"];
+        if nid >= 0 and nid < len(l0) {
+            return l0[nid];
+        }
+        return [];
+    }
+    let layers = idx["upper_layers"];
+    let u_idx = lvl - 1;
+    if u_idx < 0 or u_idx >= len(layers) { return []; }
+    let lmap = layers[u_idx];
+    let key = str(nid);
+    if map_has(lmap, key) {
+        return lmap[key];
+    }
+    return [];
+}
+
+fn _hnsw_set_neighbors(idx, lvl, nid, nbs) {
+    if lvl == 0 {
+        let l0 = idx["layer0"];
+        l0[nid] = nbs;
+        return nil;
+    }
+    let layers = idx["upper_layers"];
+    let u_idx = lvl - 1;
+    while len(layers) <= u_idx {
+        push(layers, map{});
+    }
+    let lmap = layers[u_idx];
+    lmap[str(nid)] = nbs;
+    return nil;
+}
+
+fn _hnsw_array_has(arr, target) {
+    let n = len(arr);
+    let i = 0;
+    while i < n {
+        if arr[i] == target { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn _hnsw_greedy_descent_layer(idx, q_vec, q_norm, ep, lvl, visit_acc) {
+    let docs = idx["docs"];
+    let curr = ep;
+    let curr_doc = docs[curr];
+    let curr_dist = 1.0 - _hnsw_cosine_sim(q_vec, q_norm, curr_doc["vec"], curr_doc["norm"]);
+    visit_acc["count"] = visit_acc["count"] + 1;
+
+    let improved = true;
+    while improved {
+        improved = false;
+        let nbs = _hnsw_get_neighbors(idx, lvl, curr);
+        let nn = len(nbs);
+        let i = 0;
+        while i < nn {
+            let nb = nbs[i];
+            let nb_doc = docs[nb];
+            let nd = 1.0 - _hnsw_cosine_sim(q_vec, q_norm, nb_doc["vec"], nb_doc["norm"]);
+            visit_acc["count"] = visit_acc["count"] + 1;
+            if nd < curr_dist {
+                curr_dist = nd;
+                curr = nb;
+                improved = true;
+            }
+            i = i + 1;
+        }
+    }
+    return map{ nid: curr, dist: curr_dist };
+}
+
+fn _hnsw_search_layer(idx, q_vec, q_norm, q_sig_lo, q_sig_hi, q_sig_bits, ep, ef, lvl, use_popcount_filter) {
+    let docs = idx["docs"];
+    let visited = map{};
+    visited[str(ep)] = true;
+
+    let ep_doc = docs[ep];
+    let ep_sim = _hnsw_cosine_sim(q_vec, q_norm, ep_doc["vec"], ep_doc["norm"]);
+    let ep_dist = 1.0 - ep_sim;
+    let ep_ham = hnsw_popcount_hamming(q_sig_lo, q_sig_hi, ep_doc["sig_lo"], ep_doc["sig_hi"]);
+    let ep_entry = map{ nid: ep, dist: ep_dist, score: ep_sim, ham: ep_ham };
+
+    let cands = [ep_entry];
+    let res = [ep_entry];
+    let visited_cnt = 1;
+    let pop_skipped = 0;
+    let ham_cut = num_floor(q_sig_bits * 0.78);
+    if ham_cut < 12 { ham_cut = 12; }
+
+    while len(cands) > 0 {
+        // Pop closest candidate (index 0)
+        let cur = cands[0];
+        let cn = len(cands);
+        let ci = 1;
+        let next_cands = [];
+        while ci < cn {
+            push(next_cands, cands[ci]);
+            ci = ci + 1;
+        }
+        cands = next_cands;
+
+        let worst_res = res[len(res) - 1];
+        if cur["dist"] > worst_res["dist"] and len(res) >= ef {
+            break;
+        }
+
+        let nbs = _hnsw_get_neighbors(idx, lvl, cur["nid"]);
+        let nn = len(nbs);
+        let ni = 0;
+        while ni < nn {
+            let nb = nbs[ni];
+            let nb_k = str(nb);
+            if not map_has(visited, nb_k) {
+                visited[nb_k] = true;
+                let nb_doc = docs[nb];
+                let ham = hnsw_popcount_hamming(q_sig_lo, q_sig_hi, nb_doc["sig_lo"], nb_doc["sig_hi"]);
+                let skip_exact = false;
+                if use_popcount_filter and q_sig_bits >= 16 and len(res) >= ef {
+                    let wr = res[len(res) - 1];
+                    if wr["dist"] < 0.55 and ham > ham_cut {
+                        skip_exact = true;
+                        pop_skipped = pop_skipped + 1;
+                    }
+                }
+                if not skip_exact {
+                    visited_cnt = visited_cnt + 1;
+                    let sim = _hnsw_cosine_sim(q_vec, q_norm, nb_doc["vec"], nb_doc["norm"]);
+                    let dist = 1.0 - sim;
+                    let wr2 = res[len(res) - 1];
+                    if len(res) < ef or dist < wr2["dist"] {
+                        let ent = map{ nid: nb, dist: dist, score: sim, ham: ham };
+                        cands = _hnsw_sorted_insert_asc(cands, ent, 0);
+                        res = _hnsw_sorted_insert_asc(res, ent, ef);
+                    }
+                }
+            }
+            ni = ni + 1;
+        }
+    }
+
+    return map{
+        results: res,
+        nodes_visited: visited_cnt,
+        popcount_skipped: pop_skipped
+    };
+}
+
+fn _hnsw_select_neighbors_heuristic(idx, base_vec, base_norm, sorted_cands, max_m, skip_nid) {
+    // Malkov & Yashunin (2018) Algorithm 4: SELECT-NEIGHBORS-HEURISTIC
+    // Preserves cross-cluster bridge links by preferring candidates closer to base than to already-selected neighbors.
+    let docs = idx["docs"];
+    let selected = [];
+    let discarded = [];
+    let cn = len(sorted_cands);
+    let i = 0;
+    while i < cn and len(selected) < max_m {
+        let cand = sorted_cands[i];
+        let cnid = cand["nid"];
+        if cnid != skip_nid and not _hnsw_array_has(selected, cnid) {
+            let cdoc = docs[cnid];
+            let d_base = cand["dist"];
+            let is_diverse = true;
+            let si = 0;
+            while si < len(selected) {
+                let sdoc = docs[selected[si]];
+                let d_sel = 1.0 - _hnsw_cosine_sim(cdoc["vec"], cdoc["norm"], sdoc["vec"], sdoc["norm"]);
+                if d_sel < d_base {
+                    is_diverse = false;
+                    si = len(selected);
+                } else {
+                    si = si + 1;
+                }
+            }
+            if is_diverse {
+                push(selected, cnid);
+            } else {
+                push(discarded, cnid);
+            }
+        }
+        i = i + 1;
+    }
+    // Keep pruned connections if fewer than max_m diverse neighbors found
+    let di = 0;
+    while di < len(discarded) and len(selected) < max_m {
+        push(selected, discarded[di]);
+        di = di + 1;
+    }
+    return selected;
+}
+
+fn _hnsw_prune_neighbors(idx, owner_nid, nb_list, max_m) {
+    if len(nb_list) <= max_m { return nb_list; }
+    let docs = idx["docs"];
+    let owner = docs[owner_nid];
+    let o_vec = owner["vec"];
+    let o_norm = owner["norm"];
+    let scored = [];
+    let i = 0;
+    while i < len(nb_list) {
+        let nb = nb_list[i];
+        let nb_doc = docs[nb];
+        let dist = 1.0 - _hnsw_cosine_sim(o_vec, o_norm, nb_doc["vec"], nb_doc["norm"]);
+        scored = _hnsw_sorted_insert_asc(scored, map{ nid: nb, dist: dist }, 0);
+        i = i + 1;
+    }
+    return _hnsw_select_neighbors_heuristic(idx, o_vec, o_norm, scored, max_m, owner_nid);
+}
+
+fn hnsw_new(dim = 32, m_links = 8, ef_search = 24) {
+    let d = 32;
+    if is_number(dim) and num_isfinite(dim) { d = num_floor(dim); }
+    if d < 1 { d = 1; }
+
+    let m = 8;
+    if is_number(m_links) and num_isfinite(m_links) { m = num_floor(m_links); }
+    if m < 2 { m = 2; }
+
+    let ef = 24;
+    if is_number(ef_search) and num_isfinite(ef_search) { ef = num_floor(ef_search); }
+    if ef < 2 { ef = 2; }
+
+    let ef_c = m * 5;
+    if ef_c < ef { ef_c = ef; }
+    if ef_c < 40 { ef_c = 40; }
+
+    let ln_m = num_ln(m * 1.0);
+    let ml = 1.0;
+    if ln_m > 0.000001 {
+        ml = num_pow(ln_m, -1.0);
+    }
+    return map{
+        ok: true,
+        dim: d,
+        m_links: m,
+        m_max0: m * 2,
+        ef_search: ef,
+        ef_construction: ef_c,
+        ml: ml,
+        entry_point: -1,
+        max_level: -1,
+        rng_state: 135792468,
+        docs: [],
+        doc_id_map: map{},
+        layer0: [],
+        upper_layers: [],
+        inserts: 0,
+        searches: 0
+    };
+}
+
+fn hnsw_insert(idx, doc_id, vec, meta = nil) {
+    if not is_map(idx) or not map_has(idx, "dim") {
+        return map{ ok: false, error: "invalid_hnsw_index" };
+    }
+    if not is_array(vec) or len(vec) != idx["dim"] {
+        return map{ ok: false, error: "vector_dim_mismatch" };
+    }
+
+    let dim = idx["dim"];
+    let vcopy = [];
+    let i = 0;
+    while i < dim {
+        let val = vec[i];
+        if not is_number(val) or not num_isfinite(val) {
+            return map{ ok: false, error: "non_finite_vector_element" };
+        }
+        push(vcopy, val * 1.0);
+        i = i + 1;
+    }
+
+    let did_key = str(doc_id);
+    let norm = _hnsw_vec_norm(vcopy);
+    let sig = _hnsw_binary_sig(vcopy);
+    let docs = idx["docs"];
+    let nid = len(docs);
+    let lvl = _hnsw_assign_level(idx);
+
+    let rec = map{
+        nid: nid,
+        doc_id: doc_id,
+        vec: vcopy,
+        norm: norm,
+        sig_lo: sig["lo"],
+        sig_hi: sig["hi"],
+        sig_bits: sig["bits"],
+        level: lvl,
+        meta: meta
+    };
+    push(docs, rec);
+    idx["doc_id_map"][did_key] = nid;
+    push(idx["layer0"], []);
+    idx["inserts"] = idx["inserts"] + 1;
+
+    if idx["entry_point"] < 0 {
+        idx["entry_point"] = nid;
+        idx["max_level"] = lvl;
+        let ul = 1;
+        while ul <= lvl {
+            _hnsw_set_neighbors(idx, ul, nid, []);
+            ul = ul + 1;
+        }
+        return map{
+            ok: true,
+            nid: nid,
+            doc_id: doc_id,
+            level: lvl,
+            norm: norm,
+            sig_lo: sig["lo"],
+            sig_hi: sig["hi"],
+            doc_count: len(docs)
+        };
+    }
+
+    let curr_ep = idx["entry_point"];
+    let curr_max = idx["max_level"];
+    let v_acc = map{ count: 0 };
+
+    // Phase 1: Greedy descent on layers above new node's level
+    let lc = curr_max;
+    while lc > lvl {
+        let step = _hnsw_greedy_descent_layer(idx, vcopy, norm, curr_ep, lc, v_acc);
+        curr_ep = step["nid"];
+        lc = lc - 1;
+    }
+
+    // Phase 2: Beam search & heuristic bidirectional bounded linking on layers min(lvl, curr_max) .. 0
+    let start_lc = lvl;
+    if start_lc > curr_max { start_lc = curr_max; }
+    lc = start_lc;
+    while lc >= 0 {
+        let search_res = _hnsw_search_layer(
+            idx, vcopy, norm, sig["lo"], sig["hi"], sig["bits"],
+            curr_ep, idx["ef_construction"], lc, false
+        );
+        let cands = search_res["results"];
+        let max_m = idx["m_links"];
+        if lc == 0 { max_m = idx["m_max0"]; }
+
+        let chosen = _hnsw_select_neighbors_heuristic(idx, vcopy, norm, cands, max_m, nid);
+        _hnsw_set_neighbors(idx, lc, nid, chosen);
+
+        // Bidirectional link + heuristic bounded degree pruning
+        let bi = 0;
+        while bi < len(chosen) {
+            let nb_id = chosen[bi];
+            let nb_links = _hnsw_get_neighbors(idx, lc, nb_id);
+            if not _hnsw_array_has(nb_links, nid) {
+                let updated = [];
+                let ui = 0;
+                while ui < len(nb_links) {
+                    push(updated, nb_links[ui]);
+                    ui = ui + 1;
+                }
+                push(updated, nid);
+                if len(updated) > max_m {
+                    updated = _hnsw_prune_neighbors(idx, nb_id, updated, max_m);
+                }
+                _hnsw_set_neighbors(idx, lc, nb_id, updated);
+            }
+            bi = bi + 1;
+        }
+
+        if len(cands) > 0 {
+            curr_ep = cands[0]["nid"];
+        }
+        lc = lc - 1;
+    }
+
+    // Ensure upper layer entries exist if lvl > curr_max
+    if lvl > curr_max {
+        let ul2 = curr_max + 1;
+        while ul2 <= lvl {
+            _hnsw_set_neighbors(idx, ul2, nid, []);
+            ul2 = ul2 + 1;
+        }
+        idx["entry_point"] = nid;
+        idx["max_level"] = lvl;
+    }
+
+    return map{
+        ok: true,
+        nid: nid,
+        doc_id: doc_id,
+        level: lvl,
+        norm: norm,
+        sig_lo: sig["lo"],
+        sig_hi: sig["hi"],
+        doc_count: len(docs)
+    };
+}
+
+fn hnsw_search_ann(idx, query_vec, top_k = 5, ef_override = 0) {
+    if not is_map(idx) or not map_has(idx, "dim") {
+        return map{ ok: false, error: "invalid_hnsw_index", results: [] };
+    }
+    if not is_array(query_vec) or len(query_vec) != idx["dim"] {
+        return map{ ok: false, error: "query_dim_mismatch", results: [] };
+    }
+
+    let t0 = clock() * 1000.0;
+    let docs = idx["docs"];
+    let doc_count = len(docs);
+    let k = 5;
+    if is_number(top_k) and num_isfinite(top_k) { k = num_floor(top_k); }
+    if k < 1 { k = 1; }
+
+    if doc_count == 0 or idx["entry_point"] < 0 {
+        return map{
+            ok: true,
+            top_k: k,
+            ef_used: idx["ef_search"],
+            doc_count: 0,
+            nodes_visited: 0,
+            visit_ratio: 0.0,
+            popcount_skipped: 0,
+            elapsed_ms: _ps_elapsed_ms(t0),
+            results: []
+        };
+    }
+
+    let ef = idx["ef_search"];
+    if is_number(ef_override) and num_isfinite(ef_override) and ef_override > 0 {
+        ef = num_floor(ef_override);
+    }
+    if ef < k { ef = k; }
+
+    let q_norm = _hnsw_vec_norm(query_vec);
+    let q_sig = _hnsw_binary_sig(query_vec);
+
+    let curr_ep = idx["entry_point"];
+    let v_acc = map{ count: 0 };
+    let lc = idx["max_level"];
+    while lc > 0 {
+        let step = _hnsw_greedy_descent_layer(idx, query_vec, q_norm, curr_ep, lc, v_acc);
+        curr_ep = step["nid"];
+        lc = lc - 1;
+    }
+
+    let l0_res = _hnsw_search_layer(
+        idx, query_vec, q_norm, q_sig["lo"], q_sig["hi"], q_sig["bits"],
+        curr_ep, ef, 0, true
+    );
+    let raw = l0_res["results"];
+    let total_visited = v_acc["count"] + l0_res["nodes_visited"];
+    if total_visited > doc_count { total_visited = doc_count; }
+
+    let out = [];
+    let limit = k;
+    if limit > len(raw) { limit = len(raw); }
+    let i = 0;
+    while i < limit {
+        let r = raw[i];
+        let drec = docs[r["nid"]];
+        push(out, map{
+            doc_id: drec["doc_id"],
+            nid: r["nid"],
+            score: r["score"],
+            distance: r["dist"],
+            hamming_dist: r["ham"],
+            meta: drec["meta"]
+        });
+        i = i + 1;
+    }
+
+    idx["searches"] = idx["searches"] + 1;
+    return map{
+        ok: true,
+        top_k: k,
+        ef_used: ef,
+        doc_count: doc_count,
+        nodes_visited: total_visited,
+        visit_ratio: (total_visited * 1.0) / (doc_count * 1.0),
+        popcount_skipped: l0_res["popcount_skipped"],
+        elapsed_ms: _ps_elapsed_ms(t0),
+        results: out
+    };
+}
+
+fn hnsw_bruteforce_search(idx, query_vec, top_k = 5) {
+    if not is_map(idx) or not map_has(idx, "dim") {
+        return map{ ok: false, error: "invalid_hnsw_index", results: [] };
+    }
+    if not is_array(query_vec) or len(query_vec) != idx["dim"] {
+        return map{ ok: false, error: "query_dim_mismatch", results: [] };
+    }
+
+    let t0 = clock() * 1000.0;
+    let docs = idx["docs"];
+    let doc_count = len(docs);
+    let k = 5;
+    if is_number(top_k) and num_isfinite(top_k) { k = num_floor(top_k); }
+    if k < 1 { k = 1; }
+
+    let q_norm = _hnsw_vec_norm(query_vec);
+    let q_sig = _hnsw_binary_sig(query_vec);
+    let top = [];
+    let i = 0;
+    while i < doc_count {
+        let drec = docs[i];
+        let sim = _hnsw_cosine_sim(query_vec, q_norm, drec["vec"], drec["norm"]);
+        let dist = 1.0 - sim;
+        let ham = hnsw_popcount_hamming(q_sig["lo"], q_sig["hi"], drec["sig_lo"], drec["sig_hi"]);
+        top = _hnsw_sorted_insert_asc(top, map{
+            nid: i,
+            dist: dist,
+            score: sim,
+            ham: ham
+        }, k);
+        i = i + 1;
+    }
+
+    let out = [];
+    i = 0;
+    while i < len(top) {
+        let r = top[i];
+        let drec = docs[r["nid"]];
+        push(out, map{
+            doc_id: drec["doc_id"],
+            nid: r["nid"],
+            score: r["score"],
+            distance: r["dist"],
+            hamming_dist: r["ham"],
+            meta: drec["meta"]
+        });
+        i = i + 1;
+    }
+
+    return map{
+        ok: true,
+        top_k: k,
+        doc_count: doc_count,
+        nodes_visited: doc_count,
+        elapsed_ms: _ps_elapsed_ms(t0),
+        results: out
+    };
+}
+
+// ============================================================================
+// Subsystem 3: Zero-Leak O(1) Bounded Ring Buffer & Reactive Event Bus
+// ============================================================================
+
+fn ring_new(capacity = 64) {
+    let cap = 64;
+    if is_number(capacity) and num_isfinite(capacity) {
+        cap = num_floor(capacity);
+    }
+    if cap < 1 { cap = 1; }
+
+    let buf = [];
+    let i = 0;
+    while i < cap {
+        push(buf, nil);
+        i = i + 1;
+    }
+
+    return map{
+        ok: true,
+        capacity: cap,
+        buf: buf,
+        head: 0,
+        tail: 0,
+        size: 0,
+        pushed_total: 0,
+        popped_total: 0,
+        dropped_count: 0
+    };
+}
+
+fn ring_push(rb, val) {
+    if not is_map(rb) or not map_has(rb, "buf") {
+        return map{ ok: false, error: "invalid_ring_buffer" };
+    }
+    let cap = rb["capacity"];
+    let buf = rb["buf"];
+    let tail = rb["tail"];
+    buf[tail] = val;
+    rb["tail"] = num_mod(tail + 1, cap);
+    rb["pushed_total"] = rb["pushed_total"] + 1;
+
+    let overwrote = false;
+    if rb["size"] >= cap {
+        rb["head"] = num_mod(rb["head"] + 1, cap);
+        rb["dropped_count"] = rb["dropped_count"] + 1;
+        overwrote = true;
+    } else {
+        rb["size"] = rb["size"] + 1;
+    }
+
+    return map{
+        ok: true,
+        size: rb["size"],
+        capacity: cap,
+        overwrote: overwrote,
+        dropped_count: rb["dropped_count"]
+    };
+}
+
+fn ring_pop(rb) {
+    if not is_map(rb) or not map_has(rb, "buf") {
+        return map{ ok: false, empty: true, value: nil, error: "invalid_ring_buffer" };
+    }
+    if rb["size"] <= 0 {
+        return map{ ok: false, empty: true, value: nil, size: 0 };
+    }
+    let cap = rb["capacity"];
+    let buf = rb["buf"];
+    let head = rb["head"];
+    let val = buf[head];
+    buf[head] = nil;
+    rb["head"] = num_mod(head + 1, cap);
+    rb["size"] = rb["size"] - 1;
+    rb["popped_total"] = rb["popped_total"] + 1;
+    return map{
+        ok: true,
+        empty: false,
+        value: val,
+        size: rb["size"]
+    };
+}
+
+fn ring_drain(rb) {
+    if not is_map(rb) or not map_has(rb, "buf") {
+        return [];
+    }
+    let out = [];
+    while rb["size"] > 0 {
+        let pr = ring_pop(rb);
+        if pr["ok"] {
+            push(out, pr["value"]);
+        } else {
+            break;
+        }
+    }
+    return out;
+}
+
+fn ring_stats(rb) {
+    if not is_map(rb) or not map_has(rb, "buf") {
+        return map{ ok: false, error: "invalid_ring_buffer" };
+    }
+    let cap = rb["capacity"];
+    let sz = rb["size"];
+    return map{
+        ok: true,
+        size: sz,
+        capacity: cap,
+        backing_len: len(rb["buf"]),
+        head: rb["head"],
+        tail: rb["tail"],
+        pushed_total: rb["pushed_total"],
+        popped_total: rb["popped_total"],
+        dropped_count: rb["dropped_count"],
+        fill_ratio: (sz * 1.0) / (cap * 1.0),
+        is_full: sz >= cap,
+        is_empty: sz == 0
+    };
+}
+
+fn ebus_new(max_history = 32) {
+    let mh = 32;
+    if is_number(max_history) and num_isfinite(max_history) {
+        mh = num_floor(max_history);
+    }
+    if mh < 1 { mh = 1; }
+    return map{
+        ok: true,
+        max_history: mh,
+        history: ring_new(mh),
+        subs: [],
+        next_sub_id: 1,
+        published_count: 0,
+        delivered_count: 0,
+        error_count: 0
+    };
+}
+
+fn ebus_subscribe(bus, topic, handler_fn) {
+    if not is_map(bus) or not map_has(bus, "subs") {
+        return map{ ok: false, error: "invalid_event_bus" };
+    }
+    if not is_string(topic) or len(topic) == 0 {
+        return map{ ok: false, error: "invalid_topic" };
+    }
+    if not is_fn(handler_fn) {
+        return map{ ok: false, error: "handler_must_be_function" };
+    }
+    let sid = bus["next_sub_id"];
+    bus["next_sub_id"] = sid + 1;
+    push(bus["subs"], map{
+        id: sid,
+        topic: topic,
+        handler: handler_fn
+    });
+    return map{
+        ok: true,
+        sub_id: sid,
+        topic: topic,
+        active_subscribers: len(bus["subs"])
+    };
+}
+
+fn ebus_unsubscribe(bus, sub_id) {
+    if not is_map(bus) or not map_has(bus, "subs") {
+        return map{ ok: false, removed: false, error: "invalid_event_bus" };
+    }
+    let subs = bus["subs"];
+    let kept = [];
+    let found = false;
+    let i = 0;
+    while i < len(subs) {
+        if subs[i]["id"] == sub_id {
+            found = true;
+        } else {
+            push(kept, subs[i]);
+        }
+        i = i + 1;
+    }
+    bus["subs"] = kept;
+    return map{
+        ok: true,
+        removed: found,
+        sub_id: sub_id,
+        active_subscribers: len(kept)
+    };
+}
+
+fn ebus_publish(bus, topic, payload) {
+    if not is_map(bus) or not map_has(bus, "subs") {
+        return map{ ok: false, error: "invalid_event_bus" };
+    }
+    if not is_string(topic) or len(topic) == 0 {
+        return map{ ok: false, error: "invalid_topic" };
+    }
+
+    let seq = bus["published_count"] + 1;
+    bus["published_count"] = seq;
+    let ev = map{
+        seq: seq,
+        topic: topic,
+        payload: payload,
+        ts_ms: clock() * 1000.0
+    };
+    ring_push(bus["history"], ev);
+
+    // Snapshot matching listeners so handlers mutating subscriptions don't corrupt iteration
+    let subs = bus["subs"];
+    let targets = [];
+    let i = 0;
+    while i < len(subs) {
+        let srec = subs[i];
+        if srec["topic"] == topic or srec["topic"] == "*" {
+            push(targets, srec);
+        }
+        i = i + 1;
+    }
+
+    let delivered = 0;
+    let failed_here = 0;
+    let errs = [];
+    i = 0;
+    while i < len(targets) {
+        let tgt = targets[i];
+        let h = tgt["handler"];
+        try {
+            h(ev);
+            delivered = delivered + 1;
+            bus["delivered_count"] = bus["delivered_count"] + 1;
+        } catch e {
+            failed_here = failed_here + 1;
+            bus["error_count"] = bus["error_count"] + 1;
+            push(errs, map{
+                sub_id: tgt["id"],
+                topic: tgt["topic"],
+                error: str(e)
+            });
+        }
+        i = i + 1;
+    }
+
+    return map{
+        ok: true,
+        seq: seq,
+        topic: topic,
+        delivered: delivered,
+        failed: failed_here,
+        errors: errs,
+        history_stats: ring_stats(bus["history"])
+    };
+}
+
+// ============================================================================
+// Subsystem 4: Sovereign Cryptographic Integrity Suite (RFC-2104, RFC-5869, Merkle)
+// ============================================================================
+
+fn _ps_hmac_sha256_raw(key_bytes, msg_bytes) {
+    let block_size = 64;
+    let k = [];
+    if len(key_bytes) > block_size {
+        k = _ps_sha256_bytes(key_bytes);
+    } else {
+        let ki = 0;
+        while ki < len(key_bytes) {
+            push(k, bit_and(num_floor(key_bytes[ki]), 255));
+            ki = ki + 1;
+        }
+    }
+    while len(k) < block_size {
+        push(k, 0);
+    }
+
+    // Inner hash: SHA256((K XOR 0x36) || msg)
+    let inner_buf = [];
+    let i = 0;
+    while i < block_size {
+        push(inner_buf, bit_xor(k[i], 54));
+        i = i + 1;
+    }
+    let mn = len(msg_bytes);
+    i = 0;
+    while i < mn {
+        push(inner_buf, bit_and(num_floor(msg_bytes[i]), 255));
+        i = i + 1;
+    }
+    let inner_dig = _ps_sha256_bytes(inner_buf);
+
+    // Outer hash: SHA256((K XOR 0x5c) || inner_dig)
+    let outer_buf = [];
+    i = 0;
+    while i < block_size {
+        push(outer_buf, bit_xor(k[i], 92));
+        i = i + 1;
+    }
+    i = 0;
+    while i < 32 {
+        push(outer_buf, inner_dig[i]);
+        i = i + 1;
+    }
+    return _ps_sha256_bytes(outer_buf);
+}
+
+fn crypto_hmac_sha256(key_str, msg_str) {
+    let kb = _ps_to_byte_arr(key_str);
+    let mb = _ps_to_byte_arr(msg_str);
+    if kb == nil or mb == nil {
+        return "";
+    }
+    let mac_bytes = _ps_hmac_sha256_raw(kb, mb);
+    return _ps_bytes_to_hex(mac_bytes);
+}
+
+fn crypto_hkdf_sha256(ikm_str, salt_str, info_str, out_len = 32) {
+    if not is_number(out_len) or not num_isfinite(out_len) {
+        return map{ ok: false, error: "invalid_out_len" };
+    }
+    let n_out = num_floor(out_len);
+    if n_out < 1 or n_out > 8160 {
+        return map{ ok: false, error: "out_len_out_of_range_1_to_8160" };
+    }
+
+    let ikm_b = _ps_to_byte_arr(ikm_str);
+    if ikm_b == nil {
+        return map{ ok: false, error: "invalid_ikm" };
+    }
+
+    let salt_b = [];
+    if salt_str != nil {
+        let sb = _ps_to_byte_arr(salt_str);
+        if sb == nil { return map{ ok: false, error: "invalid_salt" }; }
+        salt_b = sb;
+    }
+    if len(salt_b) == 0 {
+        let zi = 0;
+        while zi < 32 {
+            push(salt_b, 0);
+            zi = zi + 1;
+        }
+    }
+
+    let info_b = [];
+    if info_str != nil {
+        let ib = _ps_to_byte_arr(info_str);
+        if ib == nil { return map{ ok: false, error: "invalid_info" }; }
+        info_b = ib;
+    }
+
+    // RFC-5869 Step 1: HKDF-Extract(salt, IKM) -> PRK (32 bytes)
+    let prk = _ps_hmac_sha256_raw(salt_b, ikm_b);
+
+    // RFC-5869 Step 2: HKDF-Expand(PRK, info, L)
+    let n_blocks = num_ceil((n_out * 1.0) / 32.0);
+    let okm = [];
+    let t_prev = [];
+    let ctr = 1;
+    while ctr <= n_blocks {
+        let msg = [];
+        let pi = 0;
+        while pi < len(t_prev) {
+            push(msg, t_prev[pi]);
+            pi = pi + 1;
+        }
+        let ii = 0;
+        while ii < len(info_b) {
+            push(msg, info_b[ii]);
+            ii = ii + 1;
+        }
+        push(msg, ctr);
+        t_prev = _ps_hmac_sha256_raw(prk, msg);
+        let bi = 0;
+        while bi < 32 and len(okm) < n_out {
+            push(okm, t_prev[bi]);
+            bi = bi + 1;
+        }
+        ctr = ctr + 1;
+    }
+
+    return map{
+        ok: true,
+        prk_hex: _ps_bytes_to_hex(prk),
+        okm_hex: _ps_bytes_to_hex(okm),
+        out_len: n_out,
+        blocks: n_blocks
+    };
+}
+
+fn _ps_merkle_hash_leaf(leaf_str) {
+    let lb = _ps_to_byte_arr(leaf_str);
+    let buf = [0];
+    let i = 0;
+    while i < len(lb) {
+        push(buf, lb[i]);
+        i = i + 1;
+    }
+    return sha256(bytes_to_str(buf));
+}
+
+fn _ps_merkle_hash_node(left_hex, right_hex) {
+    let lb = _ps_hex_to_bytes(left_hex);
+    let rb = _ps_hex_to_bytes(right_hex);
+    let buf = [1];
+    let i = 0;
+    while i < 32 {
+        push(buf, lb[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 32 {
+        push(buf, rb[i]);
+        i = i + 1;
+    }
+    return sha256(bytes_to_str(buf));
+}
+
+fn crypto_merkle_build(leaves_arr) {
+    if not is_array(leaves_arr) or len(leaves_arr) == 0 {
+        return map{ ok: false, error: "empty_or_invalid_leaves", root: "", leaf_count: 0, levels: [] };
+    }
+    let n = len(leaves_arr);
+    let lvl0 = [];
+    let i = 0;
+    while i < n {
+        let lv = leaves_arr[i];
+        if not is_string(lv) {
+            return map{ ok: false, error: "leaf_must_be_string", root: "", leaf_count: 0, levels: [] };
+        }
+        push(lvl0, _ps_merkle_hash_leaf(lv));
+        i = i + 1;
+    }
+
+    let levels = [lvl0];
+    let cur = lvl0;
+    while len(cur) > 1 {
+        let nxt = [];
+        let cn = len(cur);
+        let ci = 0;
+        while ci < cn {
+            let left_h = cur[ci];
+            let right_h = left_h;
+            if ci + 1 < cn {
+                right_h = cur[ci + 1];
+            }
+            push(nxt, _ps_merkle_hash_node(left_h, right_h));
+            ci = ci + 2;
+        }
+        push(levels, nxt);
+        cur = nxt;
+    }
+
+    return map{
+        ok: true,
+        root: cur[0],
+        leaf_count: n,
+        height: len(levels),
+        levels: levels
+    };
+}
+
+fn crypto_merkle_proof(tree, leaf_idx) {
+    if not is_map(tree) or map_get(tree, "ok", false) != true {
+        return map{ ok: false, error: "invalid_merkle_tree", proof: [] };
+    }
+    if not is_number(leaf_idx) or not num_isfinite(leaf_idx) {
+        return map{ ok: false, error: "invalid_leaf_index", proof: [] };
+    }
+    let idx = num_floor(leaf_idx);
+    let n = tree["leaf_count"];
+    if idx != leaf_idx or idx < 0 or idx >= n {
+        return map{ ok: false, error: "leaf_index_out_of_bounds", proof: [] };
+    }
+
+    let levels = tree["levels"];
+    let height = len(levels);
+    let proof = [];
+    let pos = idx;
+    let lv = 0;
+    while lv < height - 1 {
+        let cur = levels[lv];
+        let cn = len(cur);
+        if num_mod(pos, 2) == 0 {
+            let sib = pos + 1;
+            if sib >= cn { sib = pos; }
+            push(proof, map{ side: "right", hash: cur[sib] });
+        } else {
+            let sib = pos - 1;
+            push(proof, map{ side: "left", hash: cur[sib] });
+        }
+        pos = num_floor(pos / 2);
+        lv = lv + 1;
+    }
+
+    return map{
+        ok: true,
+        leaf_index: idx,
+        leaf_hash: levels[0][idx],
+        root: tree["root"],
+        proof: proof
+    };
+}
+
+fn crypto_merkle_verify(leaf_str, proof_arr, root_hex) {
+    if not is_string(leaf_str) or not _ps_is_valid_hex64(root_hex) {
+        return false;
+    }
+    let steps = proof_arr;
+    if is_map(proof_arr) {
+        if map_get(proof_arr, "ok", false) != true {
+            return false;
+        }
+        steps = map_get(proof_arr, "proof", nil);
+    }
+    if not is_array(steps) {
+        return false;
+    }
+
+    let cur = _ps_merkle_hash_leaf(leaf_str);
+    let sn = len(steps);
+    let i = 0;
+    while i < sn {
+        let st = steps[i];
+        if not is_map(st) { return false; }
+        let side = map_get(st, "side", "");
+        let shash = map_get(st, "hash", "");
+        if not _ps_is_valid_hex64(shash) { return false; }
+        if side == "left" {
+            cur = _ps_merkle_hash_node(shash, cur);
+        } elif side == "right" {
+            cur = _ps_merkle_hash_node(cur, shash);
+        } else {
+            return false;
+        }
+        i = i + 1;
+    }
+
+    return constant_time_eq(str_lower(cur), str_lower(root_hex));
+}
+
+// ============================================================================
+// Exports (Individual Export Lines)
+// ============================================================================
+
+export PAR_STREAM_VERSION;
+export par_chunk_plan;
+export par_map_reduce;
+export par_batch_filter_rank;
+export hnsw_new;
+export hnsw_insert;
+export hnsw_search_ann;
+export hnsw_bruteforce_search;
+export hnsw_popcount_hamming;
+export ring_new;
+export ring_push;
+export ring_pop;
+export ring_drain;
+export ring_stats;
+export ebus_new;
+export ebus_subscribe;
+export ebus_unsubscribe;
+export ebus_publish;
+export crypto_hmac_sha256;
+export crypto_hkdf_sha256;
+export crypto_merkle_build;
+export crypto_merkle_proof;
+export crypto_merkle_verify;
