@@ -1,6 +1,6 @@
 # PBLang Cheat Sheet (for Humans & LLMs)
 
-> **Version:** `PBLang 5.13.0` · **File extension:** `.sapp` · **Zero external runtime dependencies**  
+> **Version:** `PBLang 5.14.0` · **File extension:** `.sapp` · **Zero external runtime dependencies**  
 > Designed as a single-page, high-signal reference so both **human developers** and **LLMs / AI coding agents** can write idiomatic, compile-clean `.sapp` code on the first try.
 
 ---
@@ -20,7 +20,7 @@ pblang build app.sapp -o app --aot-native # Build standalone native executable
 pblang build app.sapp --target wasm      # Cross-compile (x64, pe64, arm64, wasm, android-apk, rv32, ...)
 pblang lsp                               # Start JSON-RPC 2.0 Language Server
 pblang doctor --json                     # Pure-PBLang runtime/SIMD/hardware diagnostics (tools/pbdoctor.sapp)
-pblang run tools/pbflow.sapp -- guide    # Human-first project scaffolding, code explainer & privacy audit
+pblang run tools/pbflow.sapp -- guide    # Human-first scaffolding, lab_audit, override-demo & privacy audit
 pblang run tools/pbdesign.sapp -- themes # Sovereign Visual Design System (10 AAA themes, TUI/HTML/DrawList)
 pblang run tools/pbperf.sapp -- bench    # Hardware-near-peak SIMD/BitNet/SHA-256 speed profiler & advisor
 pblang run tools/pbbench.sapp -- --self  # Pure-PBLang micro-benchmark runner (min/avg/median/p95/ops_sec)

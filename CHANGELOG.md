@@ -2,6 +2,16 @@
 
 All notable changes to **PBLang** are documented in this file.
 
+## [`5.14.0`] — 2026-12-11 (100% Pure-`PBLang` Non-Blocking Scoped TTL/Audited Security Lab Overrides, 64-Language / 28-Script / 12-Modality Synthetic Data Generator & Quality Gate, `pbflow` Lab Harness & Stage-4 Zero-C `v5.14.0`)
+
+- **Non-Blocking Scoped Security & Red/Blue-Team Lab Overrides (`stdlib/security/sovereign_human_guardrails.sapp` v5.14.0, `0` Imports, `100/A+`, `tests/v5140_scoped_overrides_and_datagen_test.sapp` — `32/32 PASS`)**:
+  - Added 4th opt-in profile **`"authorized_lab"`** plus per-instance **`guard_grant_scoped_override(prof, rule_id, scope_map)`**, **`guard_revoke_override`**, **`guard_revoke_all_overrides`**, **`guard_is_override_active`**, **`guard_get_audit_log`**, **`guard_verify_audit_chain`**, and **`guard_check_input_with_profile`**.
+  - Guarantees **zero ambient vulnerability**: Fail-Closed validation requires `confirm_ack == "I_AUTHORIZE_SCOPED_OVERRIDE"`, explicit `reason`, bounded non-wildcard `target_scope`, and bounded auto-expiring `ttl_ms` (`<= 1h`); maintains a tamper-evident SHA-256 hash-chained audit ledger, zero cross-profile bleed, and keeps cloud IMDS (`169.254.169.254`), `/etc/shadow`, and catastrophic commands strictly non-overridable.
+- **Universal 64-Language / 28-Script / 12-Modality Synthetic Data Generator (`stdlib/data/sovereign_synthetic_data_generator.sapp`, `0` Imports, `100/A+`)**:
+  - Deterministic generator covering **64 world languages / 28 Unicode scripts**, **8 domains**, and **12 distinct information modalities** (`concept_explainer`, `step_by_step_howto`, `formula_calculation`, `code_example`, `structured_table`, `comparison_matrix`, `troubleshooting_debug`, `dialogue_multiturn`, `policy_compliance`, `multilingual_phrase`, `data_transform_format`, `adversarial_safety_ood`) with automated **`sdg_audit_quality`** Quality Gate (`100%` score, `3.0b` domain entropy, `0` dupes, `0` placeholders, `0` OPSEC leaks) and deterministic JSONL/CSV export.
+- **Tooling & Stage-4 Zero-C (`v5.14.0-stage4-pure`, `167,669 B` static ELF64, `9/9 PASS`, `0` new C features)**:
+  - Upgraded `tools/pbflow.sapp` (`+override-demo [--json]`, `+new lab_audit <name>`) and `tools/pbdoctor.sapp` (`5.14.0`).
+
 ## [`5.13.0`] — 2026-12-11 (100% Pure-`PBLang` Human-First `stdlib/easy` & `pbflow`, Friendly Non-Intrusive Security/Privacy Guardrails, Sovereign Visual Design System (`10` AAA Themes / TUI / HTML / DrawList & `pbdesign`), Hardware-Near-Peak SIMD/BitNet Speed Engine (`pbperf`, Grade `S+`) & Stage-4 Zero-C `profile`)
 
 - **Human-First Ease, Flow & Friendly Non-Intrusive Security/Privacy (`0` External Imports, `tests/v5130_human_flow_guardrails_test.sapp` — `30/30 PASS`, `100/100 Grade A+`)**:

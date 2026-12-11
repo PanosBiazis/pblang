@@ -2,12 +2,12 @@
 
 <img src="assets/brand/icon.svg" width="96" height="96" alt="PBLang icon" />
 
-# PBLang `5.13.0`
+# PBLang `5.14.0`
 
 **Self-Hosting, Zero-Dependency Universal Programming Language (`.sapp`)**  
 *One clean language from `8-bit` MCUs and bare-metal `Ring-0` OS kernels to Desktop, Mobile, Web, AI & Quantum (`Q0 → Q3`).*
 
-[![Release](https://img.shields.io/badge/release-v5.13.0-0A84FF?style=for-the-badge)](https://github.com/PanosBiazis/pblang/releases/tag/v5.13.0)
+[![Release](https://img.shields.io/badge/release-v5.14.0-0A84FF?style=for-the-badge)](https://github.com/PanosBiazis/pblang/releases/tag/v5.14.0)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0_%2B_NOTICE-2EA043?style=for-the-badge)](LICENSE)
 [![Cheat Sheet](https://img.shields.io/badge/Cheat_Sheet-Humans_%26_LLMs-10B981?style=for-the-badge)](CHEATSHEET.md)
 [![Targets](https://img.shields.io/badge/Targets-64%2F32%2F16%2F8--bit_%7C_Mobile_%7C_WASM_%7C_Ring--0-8A2BE2?style=for-the-badge)](#universal-target-matrix)
@@ -21,7 +21,7 @@
 
 ## Overview
 
-Created and architected by **Panagiotis (Panos) Biazis ([@PanosBiazis](https://github.com/PanosBiazis))**, **PBLang** is a sovereign, self-hosting programming language and runtime designed for clarity, visual beauty, hardware-near-peak speed, friendly non-intrusive security & privacy, and extreme portability—with **zero Rust, Python, or Node.js runtime prerequisites**.
+Created and architected by **Panagiotis (Panos) Biazis ([@PanosBiazis](https://github.com/PanosBiazis))**, **PBLang** is a sovereign, self-hosting programming language and runtime designed for clarity, visual beauty, hardware-near-peak speed, friendly non-intrusive security & privacy (including scoped, time-bounded, SHA-256 audited overrides for authorized Blue/Red-Team security labs without ambient vulnerabilities), and extreme portability—with **zero Rust, Python, or Node.js runtime prerequisites**.
 
 Write `.sapp` once and run it on the native VM/JIT, compile it ahead-of-time (`--aot-native`) to standalone binaries, or cross-compile directly via `pblang build` and `tools/pbc.sapp` across every computing tier.
 
@@ -36,9 +36,10 @@ Download a standalone `pblang` executable from [GitHub Releases](https://github.
 pblang --version
 pblang doctor --json
 
-# 2. Run inline, launch the human-first flow guide, theme studio, or peak speed bench
-pblang -e 'println("Hello from PBLang 5.13.0!");'
+# 2. Run inline, launch the human-first flow guide, scoped override demo, theme studio, or peak speed bench
+pblang -e 'println("Hello from PBLang 5.14.0!");'
 pblang run tools/pbflow.sapp -- guide
+pblang run tools/pbflow.sapp -- override-demo --json
 pblang run tools/pbdesign.sapp -- preview obsidian_glass --mode tui
 pblang run tools/pbperf.sapp -- bench --quick
 
@@ -60,7 +61,7 @@ Pure-`PBLang` compiler driver (`tools/pbc.sapp`), pure CLI tools (`tools/pbdocto
 
 ```pblang
 // 1. Variables, arrays & maps (maps ALWAYS use map{ ... }!)
-let name = str_replace("PBLang-5.13", "-", " ");
+let name = str_replace("PBLang-5.14", "-", " ");
 let nums = [1, 2, 3];
 push(nums, 4);
 let cfg = map{ host: "127.0.0.1", port: 8080, tls: true };
@@ -87,12 +88,12 @@ if map_has(cfg, "tls") and not (len(text) == 0) {
 
 | Domain | Highlights | Key Stdlib Modules |
 | :--- | :--- | :--- |
-| **Human-First Flow, Ergonomics & Universal OS** | `475+` native builtins, 1-import `stdlib/easy.sapp` (JSON/CSV/config, bilingual EN+EL BM25 search, units, PII redactor, Unicode cards/tables/bars, bilingual error guidance), `tools/pbflow.sapp` (`guide`/`new`/`explain`/`privacy`), Prelude v5.11, `7×8` Cross-OS/Device Adapter, `pblang lint` & `doctor --json`. | `stdlib/easy.sapp`, `stdlib/prelude.sapp`, `stdlib/os/universal_device_adapter.sapp`, `stdlib/collections/sovereign_collections.sapp`, `stdlib/core/sovereign_datetime_workflow.sapp` |
+| **Human-First Flow, Ergonomics & Universal OS** | `475+` native builtins, 1-import `stdlib/easy.sapp` (JSON/CSV/config, bilingual EN+EL BM25 search, units, PII redactor, Unicode cards/tables/bars, bilingual error guidance), `tools/pbflow.sapp` (`guide`/`new`/`lab_audit`/`override-demo`/`explain`/`privacy`), Prelude v5.11, `7×8` Cross-OS/Device Adapter, `pblang lint` & `doctor --json`. | `stdlib/easy.sapp`, `stdlib/prelude.sapp`, `stdlib/os/universal_device_adapter.sapp`, `stdlib/collections/sovereign_collections.sapp`, `stdlib/core/sovereign_datetime_workflow.sapp` |
 | **Visual Beauty, Design System & Adaptive UI** | **10 curated flagship themes** (all exceeding WCAG 2.1 AAA contrast), automatic WCAG contrast guardian, physics easing + damped spring motion engine, zero-overlap responsive layout solver (`watch 240×240` → `4K`), **3-target renderer** (Unicode TUI, self-contained zero-CDN XSS-safe glass HTML5+CSS, native Framebuffer DrawList), `.pbicon` Icon Kit & `tools/pbdesign.sapp`. | `stdlib/ui/sovereign_design_system.sapp`, `stdlib/ui/sovereign_icon_theme_kit.sapp`, `tools/pbdesign.sapp` |
 | **Hardware-Near-Peak Speed & Stage-4 Zero-C** | Zero-copy SIMD-backed `f64buf_*` kernels (`5,118+ MOps/s`, `146×–268×` vs scalar), native BitNet b1.58 `mul=0` (`1,934 MOps/s`, `53×` speedup, `32×` RAM compression), SHA-256 `170 MB/s`, backend advisor & cache-tile planner (`tools/pbperf.sapp`, Grade `S+`), self-hosting AOT compilers & static Stage-4 Zero-C ELF64 (`profile`/`hash`/`info`/`bench`/`version`). | `stdlib/perf/sovereign_hw_peak_engine.sapp`, `tools/pbperf.sapp`, `stdlib/devtools/sovereign_pure_runtime.sapp` |
-| **Friendly Non-Intrusive Security & Privacy** | **3 human-centric guardrail profiles** (`friendly_dev`, `balanced_user`, `strict_vault`) with 1-line `guard_allow_host` / `guard_allow_path_prefix` escape hatches (protects against traversal, SSRF, XSS/SQLi/XXE, destructive commands & PII leaks without isolating the user), Zero-Trust kit, `--sandbox`, `TLS 1.3` + `X25519MLKEM768` (`ML-KEM-768`), `PBSH-v1` & `Ed25519`. | `stdlib/security/sovereign_human_guardrails.sapp`, `stdlib/security/sovereign_zero_trust_kit.sapp`, `stdlib/pqc_mlkem768.sapp`, `stdlib/tls.sapp` |
+| **Friendly Non-Intrusive Security, Scoped Lab Overrides & Privacy** | **4 profiles** (`friendly_dev`, `balanced_user`, `strict_vault`, **`authorized_lab`**) + **per-profile Scoped, TTL-bounded, SHA-256 Hash-Chained Override Engine** (`guard_grant_scoped_override`, `guard_revoke_override`, `guard_verify_audit_chain`) enabling authorized Blue/Red-Team & QA harnesses with **0 ambient vulnerability** (non-overridable IMDS/shadow, 0 cross-profile bleed), Zero-Trust kit, `--sandbox`, `TLS 1.3` + `X25519MLKEM768` (`ML-KEM-768`), `PBSH-v1` & `Ed25519`. | `stdlib/security/sovereign_human_guardrails.sapp`, `stdlib/security/sovereign_zero_trust_kit.sapp`, `stdlib/pqc_mlkem768.sapp`, `stdlib/tls.sapp` |
 | **Embedded Omni-Polyglot v4** | `156` canonical language families (`519` IDs), **`92` zero-subprocess Pure-`PBLang` native engines** (`+Forth`, `+Prolog`, `+Mustache/Handlebars` XSS-safe, `+SemVer`, `+Markdown Query`, `+Calc/HTTP/URL DSL`, Python, JS/TS, C/Rust/Go/Zig, Lua, Ruby, AWK, R, Julia, Elixir, Perl, Clojure, SQL, JQ, INI/DotEnv, Regex/Glob, Cron, BitNet DSL) + **31 language Transpiler-to-Pure-`PBLang`**. | `stdlib/polyglot.sapp`, `stdlib/polyglot_universal.sapp` |
-| **AI, BM25/RAG, Formats & Data Pipelines** | Sub-ms bilingual **Okapi BM25 + RRF Hybrid RAG**, Universal TOML/YAML/INI/Markdown/XML Codecs (Fail-Closed XXE/`<script>` blocker), Probabilistic Bayes/Softmax/Shannon/JS/Dirichlet/Top-P/ECE/Markov LM, RFC-4180 CSV/JSONL pipelines & LU/Cholesky/FFT/Kalman/Adam DSP. | `stdlib/search/sovereign_bm25_rag_index.sapp`, `stdlib/formats/sovereign_formats_codec.sapp`, `stdlib/ai/sovereign_bitnet_tensor.sapp`, `stdlib/ai/sovereign_probabilistic_bayes.sapp`, `stdlib/data/sovereign_dataset_pipeline.sapp`, `stdlib/math/sovereign_signal_linear_algebra.sapp` |
+| **AI, 64-Lang Synthetic DataGen, BM25/RAG & Formats** | **64-language / 28-script / 12-modality Synthetic Data Generator + Quality Gate** (`100%` completeness/clarity, `0` dupes, `3.0b` domain entropy), sub-ms bilingual **Okapi BM25 + RRF Hybrid RAG**, Universal TOML/YAML/INI/Markdown/XML Codecs (Fail-Closed XXE/`<script>` blocker), Probabilistic Bayes/Softmax/Shannon/JS/Dirichlet/Top-P/ECE/Markov LM, RFC-4180 CSV/JSONL pipelines & LU/Cholesky/FFT/Kalman/Adam DSP. | `stdlib/data/sovereign_synthetic_data_generator.sapp`, `stdlib/search/sovereign_bm25_rag_index.sapp`, `stdlib/formats/sovereign_formats_codec.sapp`, `stdlib/ai/sovereign_bitnet_tensor.sapp`, `stdlib/ai/sovereign_probabilistic_bayes.sapp`, `stdlib/data/sovereign_dataset_pipeline.sapp` |
 | **Networking, Web/API & Databases** | Native `HTTP/1.1` / `HTTP/2` / `HTTP/3` (`QUIC`, `DoH`/`DoQ`), Fail-Closed URL parser, `:param` HTTP router, A+ security headers, token-bucket rate limiter, sovereign ACID `PBDB`, and wire drivers for PostgreSQL/MSSQL/MySQL. | `stdlib/net/sovereign_web_api_kit.sapp`, `stdlib/net/http2_http3_adaptive.sapp`, `stdlib/db/sovereign_unified_db.sapp` |
 | **Mathematics, Science & Quantum (`Q0 → Q3`)** | Complete `MSC2020` symbolic CAS (`90K+` LOC), `CAD` & `CIC` proof kernel, CODATA Physics/SI Units/Chemistry, statevector/Clifford/QEC quantum simulation, `OpenQASM 3.0`, and `Cirq`/`Qiskit` bridges. | `stdlib/mathematics.sapp`, `stdlib/science/sovereign_physics_units_chem.sapp`, `stdlib/quantum_computing.sapp`, `stdlib/quantum/reversible_qmorph_compiler.sapp` |
 | **Testing & Developer Tooling** | Zero-boilerplate Sovereign Test Suite (`assert_eq`/`approx`/`throws`/`table_test`/`bench`), `pblang check`, `lint`, `fmt`, `test --coverage`, `fuzz`, `prof`, `debug`, `replay`, `doctor --json`, `lsp` (JSON-RPC 2.0), and built-in emulated release verification. | `stdlib/testing/sovereign_test_suite.sapp`, `stdlib/static_checker.sapp`, `tools/verify_universal_release_emulated.sapp`, `stdlib/devtools/workspace_lsp_v42.sapp` |

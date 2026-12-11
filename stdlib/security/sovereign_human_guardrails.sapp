@@ -1,16 +1,17 @@
 // Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
 //
-// stdlib/security/sovereign_human_guardrails.sapp — PBLang v5.13.0 Human-Centric Security & Privacy Guardrails
+// stdlib/security/sovereign_human_guardrails.sapp — PBLang v5.14.0 Human-Centric Security, Privacy & Scoped Lab Override Guardrails
 //
 // Zero external stdlib dependencies — works in full runtime, bare-metal, WASI,
 // and Entelechon OS zero-stdlib environments. 100% Pure PBLang (0 C, 0 Python).
 //
 // Design philosophy:
 //   Proportional, friendly, non-intrusive security & privacy guardrails that NEVER
-//   trap or isolate legitimate everyday work. Real hazards are caught with clear
-//   explanations and 1-line remediations or explicit scoped allowlists.
+//   trap or isolate legitimate everyday work or authorized Blue/Red-Team labs.
+//   Any guardrail rule can be relaxed via explicit, bounded, TTL-limited,
+//   SHA-256-audited per-profile overrides without creating ambient vulnerabilities.
 
-let GUARDRAILS_VERSION = "5.13.0";
+let GUARDRAILS_VERSION = "5.14.0";
 
 // ============================================================================
 // Internal Character, Parsing & Matching Helpers
@@ -88,7 +89,7 @@ fn _sg_add_unique(arr, seen_map, val) {
 fn _sg_norm_mode(mode) {
     if is_string(mode) {
         let m = str_lower(str_trim(mode));
-        if m == "friendly_dev" or m == "balanced_user" or m == "strict_vault" {
+        if m == "friendly_dev" or m == "balanced_user" or m == "strict_vault" or m == "authorized_lab" {
             return m;
         }
     }
@@ -179,8 +180,172 @@ fn _sg_result(allowed, decision, risk_level, reason, remediation, safe_value) {
     };
 }
 
+let _SG_GENESIS_HASH = "0000000000000000000000000000000000000000000000000000000000000000";
+let _SG_OVERRIDE_ACK = "I_AUTHORIZE_SCOPED_OVERRIDE";
+let _SG_DEFAULT_TTL_MS = 900000;
+let _SG_MAX_TTL_MS = 3600000;
+
+fn _sg_now_ms(now_ms_override = nil) {
+    if now_ms_override != nil {
+        let parsed = 0;
+        try { parsed = to_int(num_floor(to_float(now_ms_override))); } catch e { parsed = 0; }
+        if parsed > 0 { return parsed; }
+    }
+    let cur = 0;
+    try { cur = to_int(num_floor(time_ms())); } catch e { cur = 1; }
+    if cur <= 0 { cur = 1; }
+    return cur;
+}
+
+fn _sg_is_supported_override_rule(rule_id) {
+    if not is_string(rule_id) { return false; }
+    return rule_id == "private_ip_ssrf"
+        or rule_id == "http_plaintext"
+        or rule_id == "input_sqli_check"
+        or rule_id == "input_xss_check"
+        or rule_id == "input_xxe_check"
+        or rule_id == "shell_pattern_warn"
+        or rule_id == "outbound_redact_warn"
+        or rule_id == "path_outside_workspace";
+}
+
+fn _sg_is_critical_cred_path(raw_path) {
+    let low = str_lower(_sg_norm_path(raw_path));
+    let crit_paths = [
+        "/etc/shadow",
+        "/etc/passwd",
+        "/etc/sudoers",
+        "/.ssh/",
+        "/.aws/",
+        "/.gnupg/",
+        "id_rsa",
+        "id_ed25519",
+        "/proc/self/environ"
+    ];
+    let ci = 0;
+    while ci < len(crit_paths) {
+        if str_contains(low, crit_paths[ci]) {
+            return true;
+        }
+        ci = ci + 1;
+    }
+    return false;
+}
+
+fn _sg_is_non_overridable_host(host) {
+    let h = _sg_norm_host(host);
+    if h == "169.254.169.254" or h == "169.254.170.2" { return true; }
+    if h == "metadata.google.internal" or h == "metadata.goog" { return true; }
+    if h == "100.100.100.200" { return true; }
+    return false;
+}
+
+fn _sg_is_non_overridable_prefix(pfx) {
+    let p = str_lower(str_trim(str(pfx)));
+    if p == "" or p == "*" or p == "." { return true; }
+    if str_starts_with("169.254.169.254", p) or str_starts_with(p, "169.254.169.254") { return true; }
+    if str_starts_with("169.254.170.2", p) or str_starts_with(p, "169.254.170.2") { return true; }
+    if str_starts_with("metadata.google.internal", p) or str_starts_with(p, "metadata.google") { return true; }
+    if str_starts_with("100.100.100.200", p) or str_starts_with(p, "100.100.100.200") { return true; }
+    return false;
+}
+
+fn _sg_validate_target_scope(target_scope) {
+    if not is_string(target_scope) { return map{ ok: false, error: "target_scope must be a non-empty bounded string." }; }
+    let sc = str_trim(target_scope);
+    let low = str_lower(sc);
+    if sc == "" or sc == "*" or low == "all" or low == "any" or low == "global" or low == "unbounded" {
+        return map{ ok: false, error: "Wildcard or unbounded target_scope ('" + sc + "') is forbidden (Fail-Closed)." };
+    }
+    if sc == "loopback_only" or sc == "workspace_only" or sc == "parser_test_only" {
+        return map{ ok: true, scope: sc, error: "" };
+    }
+    if str_starts_with(sc, "lab_prefix:") {
+        let pfx = str_trim(str_slice(sc, 11, len(sc)));
+        if len(pfx) < 3 or str_contains(pfx, "*") or _sg_is_non_overridable_prefix(pfx) {
+            return map{ ok: false, error: "Invalid or non-overridable lab_prefix target_scope: '" + sc + "'." };
+        }
+        return map{ ok: true, scope: "lab_prefix:" + str_lower(pfx), error: "" };
+    }
+    if str_starts_with(sc, "host:") {
+        let h = _sg_norm_host(str_slice(sc, 5, len(sc)));
+        if h == "" or str_contains(h, "*") or _sg_is_non_overridable_host(h) {
+            return map{ ok: false, error: "Invalid or non-overridable host target_scope: '" + sc + "'." };
+        }
+        return map{ ok: true, scope: "host:" + h, error: "" };
+    }
+    if str_starts_with(sc, "path_prefix:") {
+        let pp = _sg_norm_path(str_slice(sc, 12, len(sc)));
+        if pp == "" or pp == "/" or str_contains(pp, "..") or _sg_is_critical_cred_path(pp) {
+            return map{ ok: false, error: "Invalid or non-overridable path_prefix target_scope: '" + sc + "'." };
+        }
+        return map{ ok: true, scope: "path_prefix:" + pp, error: "" };
+    }
+    if str_starts_with(sc, "command_prefix:") {
+        let cp = str_trim(str_slice(sc, 15, len(sc)));
+        let cpl = str_lower(cp);
+        if len(cp) < 2 or str_contains(cpl, "rm -rf /") or str_contains(cpl, "mkfs") or str_contains(cpl, "dd if=") or str_contains(cp, ":(){") {
+            return map{ ok: false, error: "Invalid or catastrophic command_prefix target_scope: '" + sc + "'." };
+        }
+        return map{ ok: true, scope: "command_prefix:" + cpl, error: "" };
+    }
+    if str_starts_with(sc, "payload_tag:") {
+        let pt = str_trim(str_slice(sc, 12, len(sc)));
+        if len(pt) < 3 {
+            return map{ ok: false, error: "payload_tag target_scope must be at least 3 characters." };
+        }
+        return map{ ok: true, scope: "payload_tag:" + pt, error: "" };
+    }
+    return map{
+        ok: false,
+        error: "Unsupported target_scope '" + sc + "'. Use loopback_only, workspace_only, parser_test_only, lab_prefix:<pfx>, host:<host>, path_prefix:<dir>, command_prefix:<cmd>, or payload_tag:<tag>."
+    };
+}
+
+fn _sg_ensure_override_state(prof) {
+    if not is_map(prof) { return; }
+    if not map_has(prof, "scoped_overrides") or not is_map(prof["scoped_overrides"]) {
+        prof["scoped_overrides"] = map{};
+    }
+    if not map_has(prof, "audit_log") or not is_array(prof["audit_log"]) {
+        prof["audit_log"] = [];
+    }
+    if not map_has(prof, "audit_head_hash") or not is_string(prof["audit_head_hash"]) or len(prof["audit_head_hash"]) != 64 {
+        prof["audit_head_hash"] = _SG_GENESIS_HASH;
+    }
+}
+
+fn _sg_compute_audit_hash(prev_hash, seq, ts_ms, event_type, rule_id, target_scope, target, reason) {
+    let canon = str(prev_hash) + "|" + str(seq) + "|" + str(ts_ms) + "|"
+        + str(event_type) + "|" + str(rule_id) + "|" + str(target_scope) + "|"
+        + str(target) + "|" + str(reason);
+    return sha256(canon);
+}
+
+fn _sg_append_audit(prof, event_type, rule_id, target_scope, target, reason, ts_ms) {
+    _sg_ensure_override_state(prof);
+    let log = prof["audit_log"];
+    let seq = len(log) + 1;
+    let prev_hash = prof["audit_head_hash"];
+    let h = _sg_compute_audit_hash(prev_hash, seq, ts_ms, event_type, rule_id, target_scope, target, reason);
+    push(log, map{
+        seq: seq,
+        ts_ms: ts_ms,
+        event: event_type,
+        rule_id: rule_id,
+        target_scope: target_scope,
+        target: target,
+        reason: reason,
+        prev_hash: prev_hash,
+        hash: h
+    });
+    prof["audit_log"] = log;
+    prof["audit_head_hash"] = h;
+    return h;
+}
+
 // ============================================================================
-// 1. Human-Centric Profiles & User-Controlled Scoped Allowlists
+// 1. Human-Centric Profiles, Scoped Allowlists & Audited Override Engine
 // ============================================================================
 
 fn guard_profile_new(mode = "balanced_user", opts = nil) {
@@ -208,6 +373,8 @@ fn guard_profile_new(mode = "balanced_user", opts = nil) {
         desc = "Zero-friction developer profile: allows workspace, /tmp, localhost/127.0.0.1, and public HTTPS while still blocking true disasters.";
     } elif m == "strict_vault" {
         desc = "Zero-trust fail-closed vault profile: requires explicit allowlists for outbound hosts & outside-workspace paths and blocks raw secret leaks.";
+    } elif m == "authorized_lab" {
+        desc = "Authorized Blue/Red-Team & QA lab profile: Fail-Closed by default with scoped, time-bounded, SHA-256-audited per-profile rule overrides.";
     }
     return map{
         version: GUARDRAILS_VERSION,
@@ -218,6 +385,9 @@ fn guard_profile_new(mode = "balanced_user", opts = nil) {
         allow_public_https: (m != "strict_vault"),
         redact_outbound_in_place: (m != "strict_vault"),
         block_raw_secrets_outbound: (m == "strict_vault"),
+        scoped_overrides: map{},
+        audit_log: [],
+        audit_head_hash: _SG_GENESIS_HASH,
         description: desc
     };
 }
@@ -252,11 +422,383 @@ fn guard_allow_path_prefix(prof, prefix) {
     return prof;
 }
 
+fn guard_grant_scoped_override(prof, rule_id, scope_map) {
+    if not is_map(prof) {
+        return map{ ok: false, rule_id: str(rule_id), target_scope: "", expires_at_ms: 0, ttl_ms: 0, audit_hash: "", error: "Profile must be a valid guard_profile_new() map." };
+    }
+    if not _sg_is_supported_override_rule(rule_id) {
+        return map{ ok: false, rule_id: str(rule_id), target_scope: "", expires_at_ms: 0, ttl_ms: 0, audit_hash: "", error: "Unsupported override rule_id '" + str(rule_id) + "'." };
+    }
+    if not is_map(scope_map) {
+        return map{ ok: false, rule_id: rule_id, target_scope: "", expires_at_ms: 0, ttl_ms: 0, audit_hash: "", error: "scope_map must be a map containing reason, target_scope, ttl_ms, and confirm_ack." };
+    }
+
+    let ack = map_get(scope_map, "confirm_ack", "");
+    if not is_string(ack) or ack != _SG_OVERRIDE_ACK {
+        return map{ ok: false, rule_id: rule_id, target_scope: "", expires_at_ms: 0, ttl_ms: 0, audit_hash: "", error: "Fail-Closed: missing or invalid confirm_ack (must equal '" + _SG_OVERRIDE_ACK + "')." };
+    }
+
+    let reason_raw = map_get(scope_map, "reason", "");
+    if not is_string(reason_raw) or len(str_trim(reason_raw)) < 3 {
+        return map{ ok: false, rule_id: rule_id, target_scope: "", expires_at_ms: 0, ttl_ms: 0, audit_hash: "", error: "Fail-Closed: non-empty reason is required to grant a scoped override." };
+    }
+    let reason = str_trim(reason_raw);
+
+    let sc_chk = _sg_validate_target_scope(map_get(scope_map, "target_scope", ""));
+    if not sc_chk["ok"] {
+        return map{ ok: false, rule_id: rule_id, target_scope: "", expires_at_ms: 0, ttl_ms: 0, audit_hash: "", error: sc_chk["error"] };
+    }
+    let clean_scope = sc_chk["scope"];
+
+    let ttl_ms = _SG_DEFAULT_TTL_MS;
+    if map_has(scope_map, "ttl_ms") and scope_map["ttl_ms"] != nil {
+        let ttl_ok = false;
+        let ttl_val = 0;
+        let raw_ttl = scope_map["ttl_ms"];
+        if not is_string(raw_ttl) and not is_bool(raw_ttl) and not is_array(raw_ttl) and not is_map(raw_ttl) {
+            try {
+                ttl_val = to_int(num_floor(to_float(raw_ttl)));
+                ttl_ok = true;
+            } catch e {
+                ttl_ok = false;
+            }
+        }
+        if not ttl_ok or ttl_val < 1 or ttl_val > _SG_MAX_TTL_MS {
+            return map{ ok: false, rule_id: rule_id, target_scope: "", expires_at_ms: 0, ttl_ms: 0, audit_hash: "", error: "Fail-Closed: ttl_ms must be bounded between 1 and " + str(_SG_MAX_TTL_MS) + " ms." };
+        }
+        ttl_ms = ttl_val;
+    }
+
+    let now_ms = _sg_now_ms(map_get(scope_map, "now_ms", nil));
+    let expires_at_ms = now_ms + ttl_ms;
+
+    _sg_ensure_override_state(prof);
+    let ovs = prof["scoped_overrides"];
+    ovs[rule_id] = map{
+        rule_id: rule_id,
+        target_scope: clean_scope,
+        reason: reason,
+        granted_at_ms: now_ms,
+        ttl_ms: ttl_ms,
+        expires_at_ms: expires_at_ms,
+        active: true
+    };
+    prof["scoped_overrides"] = ovs;
+
+    let audit_hash = _sg_append_audit(prof, "OVERRIDE_GRANT", rule_id, clean_scope, "ttl_ms=" + str(ttl_ms), reason, now_ms);
+    return map{
+        ok: true,
+        rule_id: rule_id,
+        target_scope: clean_scope,
+        granted_at_ms: now_ms,
+        ttl_ms: ttl_ms,
+        expires_at_ms: expires_at_ms,
+        audit_hash: audit_hash,
+        error: ""
+    };
+}
+
+fn guard_revoke_override(prof, rule_id, now_ms_override = nil) {
+    if not is_map(prof) {
+        return map{ ok: false, rule_id: str(rule_id), revoked: false, audit_hash: "", error: "Invalid profile." };
+    }
+    _sg_ensure_override_state(prof);
+    let ovs = prof["scoped_overrides"];
+    let existed = is_string(rule_id) and map_has(ovs, rule_id);
+    let sc = "";
+    if existed {
+        sc = map_get(ovs[rule_id], "target_scope", "");
+        map_remove(ovs, rule_id);
+        prof["scoped_overrides"] = ovs;
+    }
+    let now_ms = _sg_now_ms(now_ms_override);
+    let h = _sg_append_audit(prof, "OVERRIDE_REVOKE", str(rule_id), sc, "existed=" + str(existed), "Explicit override revocation", now_ms);
+    return map{
+        ok: true,
+        rule_id: str(rule_id),
+        revoked: existed,
+        audit_hash: h,
+        error: ""
+    };
+}
+
+fn guard_revoke_all_overrides(prof, now_ms_override = nil) {
+    if not is_map(prof) {
+        return map{ ok: false, revoked_count: 0, audit_hash: "", error: "Invalid profile." };
+    }
+    _sg_ensure_override_state(prof);
+    let keys = map_keys(prof["scoped_overrides"]);
+    let cnt = len(keys);
+    prof["scoped_overrides"] = map{};
+    let now_ms = _sg_now_ms(now_ms_override);
+    let h = _sg_append_audit(prof, "OVERRIDE_REVOKE_ALL", "*", "all_active", "count=" + str(cnt), "Revoked all active scoped overrides", now_ms);
+    return map{
+        ok: true,
+        revoked_count: cnt,
+        audit_hash: h,
+        error: ""
+    };
+}
+
+fn guard_get_audit_log(prof) {
+    if not is_map(prof) or not map_has(prof, "audit_log") or not is_array(prof["audit_log"]) {
+        return [];
+    }
+    return prof["audit_log"];
+}
+
+fn guard_verify_audit_chain(prof) {
+    if not is_map(prof) {
+        return map{ ok: false, valid: false, entries: 0, head_hash: "", broken_at_seq: 0, error: "Invalid profile." };
+    }
+    _sg_ensure_override_state(prof);
+    let log = prof["audit_log"];
+    let prev = _SG_GENESIS_HASH;
+    let i = 0;
+    while i < len(log) {
+        let entry = log[i];
+        if not is_map(entry) {
+            return map{ ok: false, valid: false, entries: len(log), head_hash: prev, broken_at_seq: i + 1, error: "Audit entry is not a map at seq " + str(i + 1) + "." };
+        }
+        let seq = map_get(entry, "seq", -1);
+        let ts_ms = map_get(entry, "ts_ms", -1);
+        let ev = map_get(entry, "event", "");
+        let rid = map_get(entry, "rule_id", "");
+        let tsc = map_get(entry, "target_scope", "");
+        let tgt = map_get(entry, "target", "");
+        let rsn = map_get(entry, "reason", "");
+        let ph = map_get(entry, "prev_hash", "");
+        let eh = map_get(entry, "hash", "");
+
+        if seq != i + 1 or ph != prev {
+            return map{ ok: false, valid: false, entries: len(log), head_hash: prev, broken_at_seq: i + 1, error: "Broken audit chain linkage at seq " + str(i + 1) + "." };
+        }
+        let expected = _sg_compute_audit_hash(prev, seq, ts_ms, ev, rid, tsc, tgt, rsn);
+        if eh != expected {
+            return map{ ok: false, valid: false, entries: len(log), head_hash: prev, broken_at_seq: i + 1, error: "SHA-256 hash mismatch (tampering detected) at seq " + str(i + 1) + "." };
+        }
+        prev = eh;
+        i = i + 1;
+    }
+    if prof["audit_head_hash"] != prev {
+        return map{ ok: false, valid: false, entries: len(log), head_hash: prev, broken_at_seq: len(log), error: "Profile audit_head_hash does not match computed chain tip." };
+    }
+    return map{
+        ok: true,
+        valid: true,
+        entries: len(log),
+        head_hash: prev,
+        broken_at_seq: 0,
+        error: ""
+    };
+}
+
+fn _sg_collapse_spaces(s) {
+    let n = len(s);
+    let out = "";
+    let prev_sp = false;
+    let i = 0;
+    while i < n {
+        let c = strcharcodeat(s, i);
+        if c == 32 or c == 9 {
+            if not prev_sp {
+                out = out + " ";
+                prev_sp = true;
+            }
+        } else {
+            out = out + str_slice(s, i, i + 1);
+            prev_sp = false;
+        }
+        i = i + 1;
+    }
+    return str_trim(out);
+}
+
+fn _sg_extract_url_parts(url_str) {
+    let raw = str_trim(url_str);
+    let low = str_lower(raw);
+    let colon = str_index_of(low, ":");
+    if colon <= 0 {
+        return map{ ok: false, scheme: "", host: "", has_creds: false };
+    }
+    let scheme = str_slice(low, 0, colon);
+    let rest = str_slice(raw, colon + 1, len(raw));
+    if str_starts_with(rest, "//") {
+        rest = str_slice(rest, 2, len(rest));
+    }
+    // Isolate authority before '/', '?', '#'
+    let auth_end = len(rest);
+    let s1 = str_index_of(rest, "/");
+    if s1 >= 0 and s1 < auth_end { auth_end = s1; }
+    let s2 = str_index_of(rest, "?");
+    if s2 >= 0 and s2 < auth_end { auth_end = s2; }
+    let s3 = str_index_of(rest, "#");
+    if s3 >= 0 and s3 < auth_end { auth_end = s3; }
+    let auth = str_slice(rest, 0, auth_end);
+
+    let has_creds = false;
+    let at_idx = str_last_index_of(auth, "@");
+    if at_idx >= 0 {
+        has_creds = true;
+        auth = str_slice(auth, at_idx + 1, len(auth));
+    }
+
+    let host = auth;
+    if str_starts_with(auth, "[") {
+        let rb = str_index_of(auth, "]");
+        if rb > 0 {
+            host = str_slice(auth, 1, rb);
+        }
+    } else {
+        let port_c = str_index_of(auth, ":");
+        if port_c >= 0 {
+            host = str_slice(auth, 0, port_c);
+        }
+    }
+    return map{ ok: true, scheme: scheme, host: _sg_norm_host(host), has_creds: has_creds };
+}
+
+fn _sg_is_metadata_host(host) {
+    return _sg_is_non_overridable_host(host);
+}
+
+fn _sg_is_loopback_host(host) {
+    if host == "localhost" or host == "::1" or host == "0.0.0.0" { return true; }
+    if str_starts_with(host, "127.") { return true; }
+    return false;
+}
+
+fn _sg_is_private_rfc1918(host) {
+    if str_starts_with(host, "10.") or str_starts_with(host, "192.168.") { return true; }
+    if str_starts_with(host, "169.254.") { return true; }
+    if str_starts_with(host, "172.") {
+        let parts = str_split(host, ".");
+        if len(parts) >= 2 {
+            let oct2 = 0;
+            let ok2 = false;
+            try {
+                oct2 = to_int(parse_number(parts[1]));
+                ok2 = true;
+            } catch e {
+                ok2 = false;
+            }
+            if ok2 and oct2 >= 16 and oct2 <= 31 {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn _sg_extract_target_host(target_str) {
+    if str_contains(target_str, "://") {
+        let p = _sg_extract_url_parts(target_str);
+        if p["ok"] { return p["host"]; }
+    }
+    return _sg_norm_host(target_str);
+}
+
+fn _sg_scope_matches(rule_id, target_scope, target_str) {
+    let tgt = str_trim(str(target_str));
+    if tgt == "" { return true; }
+
+    // Non-overridable cloud metadata IMDS host check for all network/host scopes
+    if rule_id == "private_ip_ssrf" or rule_id == "http_plaintext" {
+        let th = _sg_extract_target_host(tgt);
+        if _sg_is_non_overridable_host(th) { return false; }
+    }
+    // Non-overridable OS credential path check for path overrides
+    if rule_id == "path_outside_workspace" {
+        if _sg_is_critical_cred_path(tgt) or str_contains(str_lower(tgt), "..") or str_contains(str_lower(tgt), "%2e%2e") {
+            return false;
+        }
+    }
+
+    if target_scope == "loopback_only" {
+        let h = _sg_extract_target_host(tgt);
+        return _sg_is_loopback_host(h);
+    }
+    if str_starts_with(target_scope, "lab_prefix:") {
+        let pfx = str_lower(str_slice(target_scope, 11, len(target_scope)));
+        let h = _sg_extract_target_host(tgt);
+        if _sg_is_non_overridable_host(h) { return false; }
+        return str_starts_with(h, pfx);
+    }
+    if str_starts_with(target_scope, "host:") {
+        let want = _sg_norm_host(str_slice(target_scope, 5, len(target_scope)));
+        let h = _sg_extract_target_host(tgt);
+        if _sg_is_non_overridable_host(h) { return false; }
+        return h == want;
+    }
+    if target_scope == "workspace_only" {
+        let np = _sg_norm_path(tgt);
+        if _sg_is_critical_cred_path(np) or str_contains(np, "..") { return false; }
+        return (not str_starts_with(np, "/")) or _sg_path_matches_prefix(np, "/tmp");
+    }
+    if str_starts_with(target_scope, "path_prefix:") {
+        let pp = _sg_norm_path(str_slice(target_scope, 12, len(target_scope)));
+        let np = _sg_norm_path(tgt);
+        if _sg_is_critical_cred_path(np) or str_contains(np, "..") { return false; }
+        return _sg_path_matches_prefix(np, pp);
+    }
+    if target_scope == "parser_test_only" {
+        return rule_id == "input_sqli_check" or rule_id == "input_xss_check" or rule_id == "input_xxe_check";
+    }
+    if str_starts_with(target_scope, "command_prefix:") {
+        let cp = str_lower(str_slice(target_scope, 15, len(target_scope)));
+        let nc = str_lower(_sg_collapse_spaces(tgt));
+        return str_starts_with(nc, cp);
+    }
+    if str_starts_with(target_scope, "payload_tag:") {
+        let pt = str_slice(target_scope, 12, len(target_scope));
+        return str_contains(tgt, pt);
+    }
+    return false;
+}
+
+fn guard_is_override_active(prof, rule_id, target_str = "", now_ms_override = nil) {
+    if not is_map(prof) or not is_string(rule_id) { return false; }
+    if not map_has(prof, "scoped_overrides") or not is_map(prof["scoped_overrides"]) {
+        return false;
+    }
+    let ovs = prof["scoped_overrides"];
+    if not map_has(ovs, rule_id) or not is_map(ovs[rule_id]) {
+        return false;
+    }
+    let ov = ovs[rule_id];
+    let now_ms = _sg_now_ms(now_ms_override);
+    let exp = map_get(ov, "expires_at_ms", 0);
+    if now_ms >= exp {
+        let sc_old = map_get(ov, "target_scope", "");
+        map_remove(ovs, rule_id);
+        prof["scoped_overrides"] = ovs;
+        _sg_append_audit(prof, "OVERRIDE_EXPIRED", rule_id, sc_old, "expired_at=" + str(exp), "TTL expired automatically (Fail-Closed)", now_ms);
+        return false;
+    }
+    let t_str = if target_str == nil { "" } else { str(target_str) };
+    return _sg_scope_matches(rule_id, map_get(ov, "target_scope", ""), t_str);
+}
+
+fn _sg_override_result(prof, rule_id, target_for_audit, reason_msg, safe_val, now_ms_override = nil) {
+    let ovs = prof["scoped_overrides"];
+    let sc = "";
+    if is_map(ovs) and map_has(ovs, rule_id) and is_map(ovs[rule_id]) {
+        sc = map_get(ovs[rule_id], "target_scope", "");
+    }
+    let ts_ms = _sg_now_ms(now_ms_override);
+    let ah = _sg_append_audit(prof, "OVERRIDE_USE", rule_id, sc, target_for_audit, reason_msg, ts_ms);
+    let res = _sg_result(true, "ALLOW_SCOPED_OVERRIDE", "LOW", reason_msg, "", safe_val);
+    res["override_rule"] = rule_id;
+    res["override_scope"] = sc;
+    res["audit_hash"] = ah;
+    return res;
+}
+
 // ============================================================================
 // 2. Check #1 — Path Guardrail (`guard_check_path`)
 // ============================================================================
 
-fn guard_check_path(prof, path, workspace_root = ".") {
+fn guard_check_path(prof, path, workspace_root = ".", now_ms_override = nil) {
     let mode = _sg_prof_mode(prof);
     if not is_string(path) or str_trim(path) == "" {
         return _sg_result(
@@ -316,7 +858,7 @@ fn guard_check_path(prof, path, workspace_root = ".") {
         si = si + 1;
     }
 
-    // Always block critical OS credential / SSH / cloud secret files
+    // Always block critical OS credential / SSH / cloud secret files (NON-OVERRIDABLE Fail-Closed!)
     let crit_paths = [
         "/etc/shadow",
         "/etc/passwd",
@@ -381,7 +923,19 @@ fn guard_check_path(prof, path, workspace_root = ".") {
         );
     }
 
-    // Temporary directory /tmp allowed seamlessly in friendly_dev & balanced_user
+    // Scoped time-bounded override for outside-workspace paths
+    if guard_is_override_active(prof, "path_outside_workspace", norm, now_ms_override) {
+        return _sg_override_result(
+            prof,
+            "path_outside_workspace",
+            norm,
+            "Outside-workspace path allowed via active scoped override.",
+            norm,
+            now_ms_override
+        );
+    }
+
+    // Temporary directory /tmp allowed seamlessly in friendly_dev, balanced_user & authorized_lab
     if _sg_path_matches_prefix(norm, "/tmp") {
         if mode == "strict_vault" {
             return _sg_result(
@@ -404,13 +958,13 @@ fn guard_check_path(prof, path, workspace_root = ".") {
     }
 
     // Other absolute paths outside workspace
-    if mode == "strict_vault" {
+    if mode == "strict_vault" or mode == "authorized_lab" {
         return _sg_result(
             false,
             "BLOCK",
             "HIGH",
-            "strict_vault requires explicit allowlisting for paths outside workspace: " + norm,
-            "Run `guard_allow_path_prefix(prof, \"" + norm + "\")` to authorize this directory.",
+            mode + " requires explicit allowlisting or a scoped override for paths outside workspace: " + norm,
+            "Run `guard_allow_path_prefix(prof, \"" + norm + "\")` or `guard_grant_scoped_override(prof, \"path_outside_workspace\", ...)`.",
             ""
         );
     }
@@ -438,86 +992,7 @@ fn guard_check_path(prof, path, workspace_root = ".") {
 // 3. Check #2 — URL & SSRF Guardrail (`guard_check_url`)
 // ============================================================================
 
-fn _sg_extract_url_parts(url_str) {
-    let raw = str_trim(url_str);
-    let low = str_lower(raw);
-    let colon = str_index_of(low, ":");
-    if colon <= 0 {
-        return map{ ok: false, scheme: "", host: "", has_creds: false };
-    }
-    let scheme = str_slice(low, 0, colon);
-    let rest = str_slice(raw, colon + 1, len(raw));
-    if str_starts_with(rest, "//") {
-        rest = str_slice(rest, 2, len(rest));
-    }
-    // Isolate authority before '/', '?', '#'
-    let auth_end = len(rest);
-    let s1 = str_index_of(rest, "/");
-    if s1 >= 0 and s1 < auth_end { auth_end = s1; }
-    let s2 = str_index_of(rest, "?");
-    if s2 >= 0 and s2 < auth_end { auth_end = s2; }
-    let s3 = str_index_of(rest, "#");
-    if s3 >= 0 and s3 < auth_end { auth_end = s3; }
-    let auth = str_slice(rest, 0, auth_end);
-
-    let has_creds = false;
-    let at_idx = str_last_index_of(auth, "@");
-    if at_idx >= 0 {
-        has_creds = true;
-        auth = str_slice(auth, at_idx + 1, len(auth));
-    }
-
-    let host = auth;
-    if str_starts_with(auth, "[") {
-        let rb = str_index_of(auth, "]");
-        if rb > 0 {
-            host = str_slice(auth, 1, rb);
-        }
-    } else {
-        let port_c = str_index_of(auth, ":");
-        if port_c >= 0 {
-            host = str_slice(auth, 0, port_c);
-        }
-    }
-    return map{ ok: true, scheme: scheme, host: _sg_norm_host(host), has_creds: has_creds };
-}
-
-fn _sg_is_metadata_host(host) {
-    if host == "169.254.169.254" or host == "169.254.170.2" { return true; }
-    if host == "metadata.google.internal" or host == "metadata.goog" { return true; }
-    if host == "100.100.100.200" { return true; }
-    return false;
-}
-
-fn _sg_is_loopback_host(host) {
-    if host == "localhost" or host == "::1" or host == "0.0.0.0" { return true; }
-    if str_starts_with(host, "127.") { return true; }
-    return false;
-}
-
-fn _sg_is_private_rfc1918(host) {
-    if str_starts_with(host, "10.") or str_starts_with(host, "192.168.") { return true; }
-    if str_starts_with(host, "169.254.") { return true; }
-    if str_starts_with(host, "172.") {
-        let parts = str_split(host, ".");
-        if len(parts) >= 2 {
-            let oct2 = 0;
-            let ok2 = false;
-            try {
-                oct2 = to_int(parse_number(parts[1]));
-                ok2 = true;
-            } catch e {
-                ok2 = false;
-            }
-            if ok2 and oct2 >= 16 and oct2 <= 31 {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-fn guard_check_url(prof, url_str) {
+fn guard_check_url(prof, url_str, now_ms_override = nil) {
     let mode = _sg_prof_mode(prof);
     if not is_string(url_str) or str_trim(url_str) == "" {
         return _sg_result(
@@ -594,7 +1069,7 @@ fn guard_check_url(prof, url_str) {
         );
     }
 
-    // Cloud metadata SSRF is ALWAYS blocked across ALL profiles
+    // Cloud metadata SSRF is ALWAYS blocked across ALL profiles (NON-OVERRIDABLE Fail-Closed!)
     if _sg_is_metadata_host(host) {
         return _sg_result(
             false,
@@ -620,6 +1095,16 @@ fn guard_check_url(prof, url_str) {
 
     // Loopback (localhost / 127.0.0.1)
     if _sg_is_loopback_host(host) {
+        if guard_is_override_active(prof, "private_ip_ssrf", clean_url, now_ms_override) {
+            return _sg_override_result(
+                prof,
+                "private_ip_ssrf",
+                clean_url,
+                "Loopback target ('" + host + "') allowed via active scoped override.",
+                clean_url,
+                now_ms_override
+            );
+        }
         if mode == "friendly_dev" {
             return _sg_result(
                 true,
@@ -635,13 +1120,23 @@ fn guard_check_url(prof, url_str) {
             "BLOCK",
             "HIGH",
             "Blocked loopback SSRF target ('" + host + "') under " + mode + ".",
-            "If this local service is intentional, run `guard_allow_host(prof, \"" + host + "\")` or use profile \"friendly_dev\".",
+            "If this local service is intentional, run `guard_allow_host(prof, \"" + host + "\")`, grant a scoped override, or use profile \"friendly_dev\".",
             ""
         );
     }
 
     // Private RFC1918 / link-local IP SSRF
     if _sg_is_private_rfc1918(host) {
+        if guard_is_override_active(prof, "private_ip_ssrf", clean_url, now_ms_override) {
+            return _sg_override_result(
+                prof,
+                "private_ip_ssrf",
+                clean_url,
+                "Private lab target ('" + host + "') allowed via active scoped override.",
+                clean_url,
+                now_ms_override
+            );
+        }
         if mode == "friendly_dev" {
             return _sg_result(
                 true,
@@ -657,13 +1152,23 @@ fn guard_check_url(prof, url_str) {
             "BLOCK",
             "HIGH",
             "Blocked private-network SSRF target ('" + host + "') under " + mode + ".",
-            "To explicitly allow this internal host, run `guard_allow_host(prof, \"" + host + "\")`.",
+            "To explicitly allow this internal host, run `guard_allow_host(prof, \"" + host + "\")` or grant a scoped `private_ip_ssrf` override.",
             ""
         );
     }
 
     // strict_vault blocks non-allowlisted outbound URLs and plain http
     if mode == "strict_vault" {
+        if scheme == http_scheme and guard_is_override_active(prof, "http_plaintext", clean_url, now_ms_override) {
+            return _sg_override_result(
+                prof,
+                "http_plaintext",
+                clean_url,
+                "Plaintext HTTP host ('" + host + "') allowed via active scoped override.",
+                clean_url,
+                now_ms_override
+            );
+        }
         return _sg_result(
             false,
             "BLOCK",
@@ -674,16 +1179,26 @@ fn guard_check_url(prof, url_str) {
         );
     }
 
-    // Unencrypted http:// to public host
+    // Unencrypted http:// to public/lab host
     if scheme == http_scheme {
+        if guard_is_override_active(prof, "http_plaintext", clean_url, now_ms_override) {
+            return _sg_override_result(
+                prof,
+                "http_plaintext",
+                clean_url,
+                "Plaintext HTTP target ('" + host + "') allowed via active scoped override.",
+                clean_url,
+                now_ms_override
+            );
+        }
         let upgraded = https_scheme + str_slice(clean_url, len(http_scheme), len(clean_url));
-        if mode == "balanced_user" {
+        if mode == "balanced_user" or mode == "authorized_lab" {
             return _sg_result(
                 true,
                 "WARN",
                 "LOW",
-                "Unencrypted plain HTTP URL detected for public host '" + host + "'.",
-                "Prefer HTTPS (`" + upgraded + "`) so traffic stays private in transit.",
+                "Unencrypted plain HTTP URL detected for host '" + host + "'.",
+                "Prefer HTTPS (`" + upgraded + "`) or grant a scoped `http_plaintext` override for lab tests.",
                 upgraded
             );
         }
@@ -836,7 +1351,7 @@ fn _sg_try_match_card(text, pos) {
     return -1;
 }
 
-fn guard_check_outbound(prof, payload_text) {
+fn guard_check_outbound(prof, payload_text, now_ms_override = nil) {
     let mode = _sg_prof_mode(prof);
     if not is_string(payload_text) {
         let empty_res = _sg_result(true, "ALLOW", "NONE", "No text payload to inspect.", "", "");
@@ -1027,6 +1542,25 @@ fn guard_check_outbound(prof, payload_text) {
     }
 
     let cat_summary = str_join(cats, ", ");
+
+    // Scoped override for authorized synthetic lab outbound payload testing (audit logs digest only, never raw secret!)
+    if guard_is_override_active(prof, "outbound_redact_warn", payload_text, now_ms_override) {
+        let audit_digest = "payload_sha256:" + str_slice(sha256(payload_text), 0, 16);
+        let ov_res = _sg_override_result(
+            prof,
+            "outbound_redact_warn",
+            audit_digest,
+            "Outbound payload with sensitive pattern(s) (" + cat_summary + ") allowed via active scoped override.",
+            payload_text,
+            now_ms_override
+        );
+        ov_res["categories"] = cats;
+        ov_res["findings_count"] = findings;
+        ov_res["has_raw_secret"] = has_raw_secret;
+        ov_res["redacted_value"] = out;
+        return ov_res;
+    }
+
     if mode == "strict_vault" and has_raw_secret {
         let blk = _sg_result(
             false,
@@ -1061,28 +1595,7 @@ fn guard_check_outbound(prof, payload_text) {
 // 5. Check #4 — Command Execution Guardrail (`guard_check_command`)
 // ============================================================================
 
-fn _sg_collapse_spaces(s) {
-    let n = len(s);
-    let out = "";
-    let prev_sp = false;
-    let i = 0;
-    while i < n {
-        let c = strcharcodeat(s, i);
-        if c == 32 or c == 9 {
-            if not prev_sp {
-                out = out + " ";
-                prev_sp = true;
-            }
-        } else {
-            out = out + str_slice(s, i, i + 1);
-            prev_sp = false;
-        }
-        i = i + 1;
-    }
-    return str_trim(out);
-}
-
-fn guard_check_command(prof, cmd_str) {
+fn guard_check_command(prof, cmd_str, now_ms_override = nil) {
     let mode = _sg_prof_mode(prof);
     if not is_string(cmd_str) or str_trim(cmd_str) == "" {
         return _sg_result(
@@ -1098,7 +1611,7 @@ fn guard_check_command(prof, cmd_str) {
     let norm = _sg_collapse_spaces(cmd_str);
     let low = str_lower(norm);
 
-    // 1. Always block catastrophic destructive commands across ALL profiles
+    // 1. Always block catastrophic destructive commands across ALL profiles (NON-OVERRIDABLE!)
     let is_rm_root = str_contains(low, "rm -rf /") or str_contains(low, "rm -fr /")
         or str_contains(low, "rm -rf /*") or str_contains(low, "rm -rf ~")
         or str_contains(low, "rm -r -f /");
@@ -1170,17 +1683,27 @@ fn guard_check_command(prof, cmd_str) {
         );
     }
 
-    // 2. Shell injection chains in balanced_user & strict_vault
+    // 2. Shell injection chains in balanced_user, strict_vault & authorized_lab
     let has_chain = str_contains(low, "; rm ") or str_contains(low, "&& rm ")
         or str_contains(low, "| sh") or str_contains(low, "| bash")
         or str_contains(norm, "`") or str_contains(norm, "$(");
     if has_chain and mode != "friendly_dev" {
+        if guard_is_override_active(prof, "shell_pattern_warn", norm, now_ms_override) {
+            return _sg_override_result(
+                prof,
+                "shell_pattern_warn",
+                norm,
+                "Shell pattern allowed via active scoped override.",
+                norm,
+                now_ms_override
+            );
+        }
         return _sg_result(
             false,
             "BLOCK",
             "HIGH",
             "Blocked shell command-injection chain (`; rm`, `| sh`, backticks, or `$(...)`) under " + mode + ".",
-            "Pass arguments directly as an array via `proc_spawn_wait(bin, [arg1, arg2])` without shell interpolation.",
+            "Pass arguments directly as an array via `proc_spawn_wait(bin, [arg1, arg2])` without shell interpolation, or grant a scoped `shell_pattern_warn` override.",
             ""
         );
     }
@@ -1196,7 +1719,7 @@ fn guard_check_command(prof, cmd_str) {
 }
 
 // ============================================================================
-// 6. Check #5 — Untrusted Input Safety Guardrail (`guard_check_input_safety`)
+// 6. Check #5 — Untrusted Input Safety Guardrail (`guard_check_input_safety` & `guard_check_input_with_profile`)
 // ============================================================================
 
 fn guard_check_input_safety(text) {
@@ -1272,6 +1795,66 @@ fn guard_check_input_safety(text) {
     res["threat_count"] = len(threats);
     res["sanitized"] = clean;
     return res;
+}
+
+fn guard_check_input_with_profile(prof, text, now_ms_override = nil) {
+    let base = guard_check_input_safety(text);
+    base["override_rule"] = "";
+    base["override_rules"] = [];
+    base["audit_hash"] = "";
+    if base["safe"] == true {
+        return base;
+    }
+
+    let threats = base["threats"];
+    let matched_rules = [];
+    let uncovered = [];
+    let ti = 0;
+    while ti < len(threats) {
+        let th = threats[ti];
+        let rule_for_th = "";
+        if th == "sqli" { rule_for_th = "input_sqli_check"; }
+        elif th == "xss" { rule_for_th = "input_xss_check"; }
+        elif th == "xxe" { rule_for_th = "input_xxe_check"; }
+
+        if rule_for_th != "" and guard_is_override_active(prof, rule_for_th, str(text), now_ms_override) {
+            push(matched_rules, rule_for_th);
+        } else {
+            push(uncovered, th);
+        }
+        ti = ti + 1;
+    }
+
+    if len(uncovered) == 0 and len(matched_rules) > 0 {
+        let primary_rule = matched_rules[0];
+        let ovs = prof["scoped_overrides"];
+        let sc = map_get(ovs[primary_rule], "target_scope", "parser_test_only");
+        let ts_ms = _sg_now_ms(now_ms_override);
+        let audit_target = "input_sha256:" + str_slice(sha256(str(text)), 0, 16);
+        let rules_csv = str_join(matched_rules, ",");
+        let ah = _sg_append_audit(
+            prof,
+            "OVERRIDE_USE",
+            rules_csv,
+            sc,
+            audit_target,
+            "Authorized parser/WAF test input allowed via active scoped override(s): " + rules_csv,
+            ts_ms
+        );
+        base["allowed"] = true;
+        base["decision"] = "ALLOW_SCOPED_OVERRIDE";
+        base["risk_level"] = "LOW";
+        base["reason"] = "Input pattern(s) (" + str_join(threats, ", ") + ") allowed via active scoped override(s): " + rules_csv + ".";
+        base["remediation"] = "";
+        base["safe_value"] = str(text);
+        base["override_rule"] = rules_csv;
+        base["override_rules"] = matched_rules;
+        base["audit_hash"] = ah;
+        return base;
+    }
+
+    base["uncovered_threats"] = uncovered;
+    return base;
 }
 
 // ============================================================================
@@ -1411,9 +1994,16 @@ export GUARDRAILS_VERSION;
 export guard_profile_new;
 export guard_allow_host;
 export guard_allow_path_prefix;
+export guard_grant_scoped_override;
+export guard_revoke_override;
+export guard_revoke_all_overrides;
+export guard_is_override_active;
+export guard_get_audit_log;
+export guard_verify_audit_chain;
 export guard_check_path;
 export guard_check_url;
 export guard_check_outbound;
 export guard_check_command;
 export guard_check_input_safety;
+export guard_check_input_with_profile;
 export guard_privacy_audit_code;
