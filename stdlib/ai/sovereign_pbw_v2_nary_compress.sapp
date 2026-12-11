@@ -1,0 +1,2456 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/ai/sovereign_pbw_v2_nary_compress.sapp — PBLang v5.17.0 PBW v2 Sovereign AI Substrate
+//
+// 100% Pure PBLang (0 C, 0 Python, 0 external stdlib imports — works in full runtime,
+// zero-stdlib environments, initrd, WASI, and bare-metal).
+//
+// Subsystems:
+//   1. PBW v2 On-the-Fly RAM/Disk Compression (PBZ2 Zero-Run + Byte-RLE + LZ77-Lite + Raw Passthrough,
+//      CRC32 + Fail-Closed SHA-256) + Binary <-> Hex <-> Nibble-Hex <-> Compressed Codecs +
+//      Budgeted In-RAM Compressed Tensor Store
+//   2. Adaptive N-ary Symmetric Uniform Quantization (N in {2..256}: Binary/Ternary/2-bit/Quinary/
+//      3-bit/INT4/INT8 + tight base-3/base-5/bitstream + PBZ2 packing) & Arbitrary ND Tensors +
+//      Universal Any-Language UTF-8 ND Embeddings (16D..1024D, 0 UNK)
+//   3. Smart Dynamic Subsystem/Expert/Layer Gate (ACTIVE / COMPRESSED_RAM / SLEEP_DISK / DISABLED,
+//      critical safety organ guard) + Memory Pressure Context Auto-Summarizer (>= 60% savings)
+//   4. Anti-Tamper RAPL Energy Validator (path/symlink sanity, monotonicity, <= 500 W TDP bound)
+//   5. Future Hardware Class 7-9 Codecs (Class 9 DNA Quaternary, Class 7 Neuromorphic LIF Spikes,
+//      Class 8 Quantum QPU OpenQASM 3.0 Emitter — strictly honest software labels)
+
+let PBW_V2_VERSION = "5.17.0";
+
+// ============================================================================
+// Internal Zero-Dependency Helpers (Byte Framing, Hex, CRC32, UTF-8, Hashing)
+// ============================================================================
+
+let _PBW2_HEX = [
+    "0", "1", "2", "3", "4", "5", "6", "7",
+    "8", "9", "a", "b", "c", "d", "e", "f"
+];
+
+let _PBW2_DNA_BASES = ["A", "C", "G", "T"];
+
+fn _pbw2_to_byte_arr(v) {
+    if is_bytes(v) {
+        return bytes_to_array(v);
+    }
+    if is_array(v) {
+        let out = [];
+        let n = len(v);
+        let i = 0;
+        while i < n {
+            push(out, bit_and(num_floor(v[i]), 255));
+            i = i + 1;
+        }
+        return out;
+    }
+    return [];
+}
+
+fn _pbw2_to_num_arr(v) {
+    if is_f64buf(v) {
+        return f64buf_to_array(v);
+    }
+    if is_array(v) {
+        return v;
+    }
+    return [];
+}
+
+fn _pbw2_hex_nibble(ch) {
+    if ch >= 48 and ch <= 57 { return ch - 48; }
+    if ch >= 97 and ch <= 102 { return ch - 87; }
+    if ch >= 65 and ch <= 70 { return ch - 55; }
+    return -1;
+}
+
+fn _pbw2_u32_le_push(out, val) {
+    let v = num_floor(val);
+    push(out, bit_and(v, 255));
+    push(out, bit_and(bit_shr(v, 8), 255));
+    push(out, bit_and(bit_shr(v, 16), 255));
+    push(out, bit_and(bit_shr(v, 24), 255));
+}
+
+fn _pbw2_u32_le_read(arr, off) {
+    let b0 = bit_and(num_floor(arr[off]), 255);
+    let b1 = bit_and(num_floor(arr[off + 1]), 255);
+    let b2 = bit_and(num_floor(arr[off + 2]), 255);
+    let b3 = bit_and(num_floor(arr[off + 3]), 255);
+    return b0 + b1 * 256 + b2 * 65536 + b3 * 16777216;
+}
+
+fn _pbw2_u32_hex(val) {
+    let v = num_mod(num_floor(val), 4294967296);
+    if v < 0 { v = v + 4294967296; }
+    let parts = [];
+    let shift = 28;
+    while shift >= 0 {
+        let nib = bit_and(bit_shr(v, shift), 15);
+        push(parts, _PBW2_HEX[nib]);
+        shift = shift - 4;
+    }
+    return str_join(parts, "");
+}
+
+// IEEE 802.3 CRC32 computed with 4-bit nibble step (fast, zero-table-init overhead)
+fn _pbw2_crc32_nibble_lut() {
+    return [
+        0, 498536548, 997073096, 651767980,
+        1994146192, 1802195444, 1303535960, 1503513956,
+        3988292384, 4195534292, 3604390888, 3403951116,
+        2607071920, 2415648020, 3007027912, 3207516212
+    ];
+}
+
+let _PBW2_CRC_LUT = _pbw2_crc32_nibble_lut();
+
+fn _pbw2_crc32(arr) {
+    let crc = 4294967295;
+    let n = len(arr);
+    let i = 0;
+    while i < n {
+        let bv = bit_and(num_floor(arr[i]), 255);
+        let idx1 = bit_and(bit_xor(crc, bv), 15);
+        crc = bit_xor(bit_shr(crc, 4), _PBW2_CRC_LUT[idx1]);
+        let idx2 = bit_and(bit_xor(crc, bit_shr(bv, 4)), 15);
+        crc = bit_xor(bit_shr(crc, 4), _PBW2_CRC_LUT[idx2]);
+        i = i + 1;
+    }
+    return bit_xor(crc, 4294967295);
+}
+
+fn _pbw2_parse_uint(s) {
+    if not is_string(s) { return -1; }
+    let t = str_trim(s);
+    let n = len(t);
+    if n == 0 { return -1; }
+    let acc = 0.0;
+    let i = 0;
+    while i < n {
+        let ch = str_char_code_at(t, i);
+        if ch < 48 or ch > 57 { return -1; }
+        acc = acc * 10.0 + (ch - 48);
+        i = i + 1;
+    }
+    return num_floor(acc);
+}
+
+fn _pbw2_fnv1a32_step(h, byte_val) {
+    let x = bit_xor(h, bit_and(byte_val, 255));
+    let lo = bit_and(x, 65535);
+    let hi = bit_shr(x, 16);
+    let p_lo = lo * 16777619;
+    let p_hi = num_mod(hi * 16777619, 65536) * 65536;
+    return num_mod(p_lo + p_hi, 4294967296);
+}
+
+fn _pbw2_hash32_bytes(byte_arr, seed) {
+    let h = seed;
+    let n = len(byte_arr);
+    let i = 0;
+    while i < n {
+        h = _pbw2_fnv1a32_step(h, byte_arr[i]);
+        i = i + 1;
+    }
+    h = bit_xor(h, bit_shr(h, 16));
+    let lo1 = bit_and(h, 65535);
+    let hi1 = bit_shr(h, 16);
+    h = num_mod(lo1 * 2246822519 + num_mod(hi1 * 2246822519, 65536) * 65536, 4294967296);
+    h = bit_xor(h, bit_shr(h, 13));
+    return h;
+}
+
+fn _pbw2_hash32_str(s, seed) {
+    return _pbw2_hash32_bytes(bytes_to_array(bytes_from_str(s)), seed);
+}
+
+fn _pbw2_is_pbz2_magic(arr) {
+    return len(arr) >= 45
+        and arr[0] == 80
+        and arr[1] == 66
+        and arr[2] == 90
+        and arr[3] == 50;
+}
+
+fn _pbw2_flush_literals(payload, lit_buf) {
+    let ln = len(lit_buf);
+    if ln == 0 { return; }
+    let pos = 0;
+    while pos < ln {
+        let chunk = ln - pos;
+        if chunk > 64 { chunk = 64; }
+        push(payload, 128 + (chunk - 1));
+        let k = 0;
+        while k < chunk {
+            push(payload, lit_buf[pos + k]);
+            k = k + 1;
+        }
+        pos = pos + chunk;
+    }
+}
+
+// ============================================================================
+// 1. PBW v2 On-the-Fly Compression + Binary <-> Hex <-> Nibble-Hex + RAM Store
+// ============================================================================
+
+fn pbw2_bytes_to_hex(bytes_arr) {
+    let arr = _pbw2_to_byte_arr(bytes_arr);
+    let n = len(arr);
+    let parts = [];
+    let i = 0;
+    while i < n {
+        let bv = arr[i];
+        push(parts, _PBW2_HEX[bit_shr(bv, 4)] + _PBW2_HEX[bit_and(bv, 15)]);
+        i = i + 1;
+    }
+    return str_join(parts, "");
+}
+
+fn pbw2_hex_to_bytes(hex_str) {
+    if not is_string(hex_str) {
+        return [];
+    }
+    let clean_parts = [];
+    let n = len(hex_str);
+    let i = 0;
+    while i < n {
+        let c = str_char_code_at(hex_str, i);
+        if c != 32 and c != 9 and c != 10 and c != 13 and c != 58 and c != 45 {
+            push(clean_parts, str_slice(hex_str, i, i + 1));
+        }
+        i = i + 1;
+    }
+    let clean = str_join(clean_parts, "");
+    if str_starts_with(clean, "0x") or str_starts_with(clean, "0X") {
+        clean = str_slice(clean, 2, len(clean));
+    }
+    let cn = len(clean);
+    if cn == 0 or num_mod(cn, 2) != 0 {
+        return [];
+    }
+    let out = [];
+    let p = 0;
+    while p < cn {
+        let hi = _pbw2_hex_nibble(str_char_code_at(clean, p));
+        let lo = _pbw2_hex_nibble(str_char_code_at(clean, p + 1));
+        if hi < 0 or lo < 0 {
+            return [];
+        }
+        push(out, hi * 16 + lo);
+        p = p + 2;
+    }
+    return out;
+}
+
+fn pbw2_compress_bytes(raw_bytes) {
+    if not is_array(raw_bytes) and not is_bytes(raw_bytes) {
+        return map{
+            ok: false,
+            codec: "ERROR",
+            original_bytes: 0,
+            compressed_bytes: 0,
+            ratio_x: 0.0,
+            sha256: "",
+            data: [],
+            error: "raw_bytes must be byte array or bytes"
+        };
+    }
+    let arr = _pbw2_to_byte_arr(raw_bytes);
+    let n = len(arr);
+    let orig_hex = pbw2_bytes_to_hex(arr);
+    let orig_sha = sha256(orig_hex);
+    let sha_bytes = pbw2_hex_to_bytes(orig_sha);
+    let crc = _pbw2_crc32(arr);
+
+    // Encode via adaptive Zero-Run + Byte-RLE + LZ77-Lite
+    let payload = [];
+    let lit_buf = [];
+    let lz_table = map{};
+    let i = 0;
+    while i < n {
+        let b0 = arr[i];
+
+        // 1) Zero-run check (1..319 zeros)
+        if b0 == 0 {
+            let zlen = 1;
+            while i + zlen < n and zlen < 319 and arr[i + zlen] == 0 {
+                zlen = zlen + 1;
+            }
+            if zlen >= 2 or len(lit_buf) == 0 {
+                _pbw2_flush_literals(payload, lit_buf);
+                lit_buf = [];
+                if zlen <= 63 {
+                    push(payload, zlen - 1);
+                } else {
+                    push(payload, 63);
+                    push(payload, zlen - 64);
+                }
+                i = i + zlen;
+            } else {
+                push(lit_buf, 0);
+                if len(lit_buf) >= 64 {
+                    _pbw2_flush_literals(payload, lit_buf);
+                    lit_buf = [];
+                }
+                i = i + 1;
+            }
+        } else {
+            // 2) Byte-RLE check (3..66 identical bytes)
+            let rlen = 1;
+            while i + rlen < n and rlen < 66 and arr[i + rlen] == b0 {
+                rlen = rlen + 1;
+            }
+            if rlen >= 3 {
+                _pbw2_flush_literals(payload, lit_buf);
+                lit_buf = [];
+                push(payload, 64 + (rlen - 3));
+                push(payload, b0);
+                i = i + rlen;
+            } else {
+                // 3) LZ77-Lite 4-byte hash match (window <= 4096, len 4..67)
+                let matched = false;
+                if i + 4 <= n {
+                    let k4 = str(arr[i]) + "," + str(arr[i + 1]) + "," + str(arr[i + 2]) + "," + str(arr[i + 3]);
+                    let prev_pos = map_get(lz_table, k4, -1);
+                    lz_table[k4] = i;
+                    if prev_pos >= 0 {
+                        let dist = i - prev_pos;
+                        if dist >= 1 and dist <= 4096 {
+                            let mlen = 0;
+                            while mlen < 67 and i + mlen < n and arr[prev_pos + mlen] == arr[i + mlen] {
+                                mlen = mlen + 1;
+                            }
+                            if mlen >= 4 {
+                                _pbw2_flush_literals(payload, lit_buf);
+                                lit_buf = [];
+                                push(payload, 192 + (mlen - 4));
+                                push(payload, bit_and(dist, 255));
+                                push(payload, bit_and(bit_shr(dist, 8), 255));
+                                i = i + mlen;
+                                matched = true;
+                            }
+                        }
+                    }
+                }
+                if not matched {
+                    push(lit_buf, b0);
+                    if len(lit_buf) >= 64 {
+                        _pbw2_flush_literals(payload, lit_buf);
+                        lit_buf = [];
+                    }
+                    i = i + 1;
+                }
+            }
+        }
+    }
+    _pbw2_flush_literals(payload, lit_buf);
+
+    // Automatic raw-passthrough when incompressible so payload never explodes
+    let codec_id = 1;
+    let codec_name = "PBZ2_ZERO_RLE_LZ77";
+    let final_payload = payload;
+    if len(payload) >= n {
+        codec_id = 0;
+        codec_name = "RAW_PASSTHROUGH";
+        final_payload = arr;
+    }
+
+    // Build authenticated PBZ2 binary frame:
+    //   [0..3]   Magic "PBZ2" (80, 66, 90, 50)
+    //   [4]      Codec ID (0 = RAW_PASSTHROUGH, 1 = PBZ2_ZERO_RLE_LZ77)
+    //   [5..8]   Original byte length (uint32 LE)
+    //   [9..12]  Original CRC32 (uint32 LE)
+    //   [13..44] Original SHA-256 raw digest (32 bytes)
+    //   [45..]   Payload bytes
+    let frame = [80, 66, 90, 50, codec_id];
+    _pbw2_u32_le_push(frame, n);
+    _pbw2_u32_le_push(frame, crc);
+    let si = 0;
+    while si < 32 {
+        push(frame, sha_bytes[si]);
+        si = si + 1;
+    }
+    let pi = 0;
+    while pi < len(final_payload) {
+        push(frame, final_payload[pi]);
+        pi = pi + 1;
+    }
+
+    let comp_len = len(frame);
+    let payload_len = len(final_payload);
+    let ratio = 1.0;
+    if comp_len > 0 and n > 0 {
+        ratio = n / (comp_len * 1.0);
+    }
+    let payload_ratio = 1.0;
+    if payload_len > 0 and n > 0 {
+        payload_ratio = n / (payload_len * 1.0);
+    }
+
+    return map{
+        ok: true,
+        codec: codec_name,
+        original_bytes: n,
+        compressed_bytes: comp_len,
+        payload_bytes: payload_len,
+        ratio_x: ratio,
+        payload_ratio_x: payload_ratio,
+        crc32: _pbw2_u32_hex(crc),
+        sha256: orig_sha,
+        frame_sha256: sha256(pbw2_bytes_to_hex(frame)),
+        data: frame
+    };
+}
+
+fn pbw2_decompress_bytes(comp_map_or_bytes) {
+    let frame = [];
+    let expected_map_sha = "";
+    let expected_frame_sha = "";
+    if is_map(comp_map_or_bytes) {
+        if not map_has(comp_map_or_bytes, "data") {
+            return map{ ok: false, bytes: [], verified: false, error: "missing data field in compressed map" };
+        }
+        frame = _pbw2_to_byte_arr(comp_map_or_bytes["data"]);
+        expected_map_sha = map_get(comp_map_or_bytes, "sha256", "");
+        expected_frame_sha = map_get(comp_map_or_bytes, "frame_sha256", "");
+    } elif is_array(comp_map_or_bytes) or is_bytes(comp_map_or_bytes) {
+        frame = _pbw2_to_byte_arr(comp_map_or_bytes);
+    } else {
+        return map{ ok: false, bytes: [], verified: false, error: "unsupported input type" };
+    }
+
+    if len(expected_frame_sha) == 64 {
+        let actual_fsha = sha256(pbw2_bytes_to_hex(frame));
+        if actual_fsha != expected_frame_sha {
+            return map{ ok: false, bytes: [], verified: false, error: "frame SHA-256 mismatch (tampered)" };
+        }
+    }
+
+    if not _pbw2_is_pbz2_magic(frame) {
+        return map{ ok: false, bytes: [], verified: false, error: "invalid PBZ2 header magic or truncated frame" };
+    }
+
+    let codec_id = frame[4];
+    let orig_len = _pbw2_u32_le_read(frame, 5);
+    let expected_crc = _pbw2_u32_le_read(frame, 9);
+    let header_sha_bytes = [];
+    let hi = 0;
+    while hi < 32 {
+        push(header_sha_bytes, frame[13 + hi]);
+        hi = hi + 1;
+    }
+    let header_sha = pbw2_bytes_to_hex(header_sha_bytes);
+
+    if len(expected_map_sha) == 64 and expected_map_sha != header_sha {
+        return map{ ok: false, bytes: [], verified: false, error: "map SHA-256 differs from PBZ2 header digest" };
+    }
+
+    let out = [];
+    let flen = len(frame);
+    let pos: num = 45;
+
+    if codec_id == 0 {
+        if flen - 45 != orig_len {
+            return map{ ok: false, bytes: [], verified: false, error: "raw passthrough length mismatch" };
+        }
+        while pos < flen {
+            push(out, frame[pos]);
+            pos = pos + 1;
+        }
+    } elif codec_id == 1 {
+        while pos < flen {
+            let tag = frame[pos];
+            pos = pos + 1;
+            if tag <= 62 {
+                let zc = tag + 1;
+                if len(out) + zc > orig_len {
+                    return map{ ok: false, bytes: [], verified: false, error: "zero-run overflow" };
+                }
+                let zi = 0;
+                while zi < zc {
+                    push(out, 0);
+                    zi = zi + 1;
+                }
+            } elif tag == 63 {
+                if pos >= flen {
+                    return map{ ok: false, bytes: [], verified: false, error: "truncated extended zero-run" };
+                }
+                let zc2 = 64 + frame[pos];
+                pos = pos + 1;
+                if len(out) + zc2 > orig_len {
+                    return map{ ok: false, bytes: [], verified: false, error: "extended zero-run overflow" };
+                }
+                let zi2 = 0;
+                while zi2 < zc2 {
+                    push(out, 0);
+                    zi2 = zi2 + 1;
+                }
+            } elif tag >= 64 and tag <= 127 {
+                if pos >= flen {
+                    return map{ ok: false, bytes: [], verified: false, error: "truncated RLE token" };
+                }
+                let rc = (tag - 64) + 3;
+                let rval = frame[pos];
+                pos = pos + 1;
+                if len(out) + rc > orig_len {
+                    return map{ ok: false, bytes: [], verified: false, error: "RLE expansion overflow" };
+                }
+                let ri = 0;
+                while ri < rc {
+                    push(out, rval);
+                    ri = ri + 1;
+                }
+            } elif tag >= 128 and tag <= 191 {
+                let lc = (tag - 128) + 1;
+                if pos + lc > flen or len(out) + lc > orig_len {
+                    return map{ ok: false, bytes: [], verified: false, error: "literal run out of bounds" };
+                }
+                let li = 0;
+                while li < lc {
+                    push(out, frame[pos + li]);
+                    li = li + 1;
+                }
+                pos = pos + lc;
+            } else {
+                if pos + 2 > flen {
+                    return map{ ok: false, bytes: [], verified: false, error: "truncated LZ77 back-reference" };
+                }
+                let mc = (tag - 192) + 4;
+                let dist = frame[pos] + frame[pos + 1] * 256;
+                pos = pos + 2;
+                if dist <= 0 or dist > len(out) or len(out) + mc > orig_len {
+                    return map{ ok: false, bytes: [], verified: false, error: "invalid LZ77 distance or overflow" };
+                }
+                let mi = 0;
+                while mi < mc {
+                    let src_idx = len(out) - dist;
+                    push(out, out[src_idx]);
+                    mi = mi + 1;
+                }
+            }
+        }
+    } else {
+        return map{ ok: false, bytes: [], verified: false, error: "unsupported PBZ2 codec id: " + str(codec_id) };
+    }
+
+    if len(out) != orig_len {
+        return map{ ok: false, bytes: [], verified: false, error: "decompressed length mismatch" };
+    }
+
+    let got_crc = _pbw2_crc32(out);
+    if got_crc != expected_crc {
+        return map{ ok: false, bytes: [], verified: false, error: "CRC32 integrity mismatch (tampered)" };
+    }
+
+    let got_sha = sha256(pbw2_bytes_to_hex(out));
+    if got_sha != header_sha {
+        return map{ ok: false, bytes: [], verified: false, error: "SHA-256 integrity mismatch (tampered)" };
+    }
+
+    let cname = "RAW_PASSTHROUGH";
+    if codec_id == 1 { cname = "PBZ2_ZERO_RLE_LZ77"; }
+
+    return map{
+        ok: true,
+        bytes: out,
+        verified: true,
+        codec: cname,
+        original_bytes: orig_len,
+        crc32: _pbw2_u32_hex(got_crc),
+        sha256: got_sha,
+        error: ""
+    };
+}
+
+fn pbw2_convert_repr(input_val, target_fmt, source_fmt = "auto") {
+    let raw = [];
+    let decoded_ok = true;
+    let err_msg = "";
+
+    // Normalize input into canonical raw bytes
+    if source_fmt == "compressed_bin" {
+        let d = pbw2_decompress_bytes(input_val);
+        if not d["ok"] { decoded_ok = false; err_msg = d["error"]; }
+        else { raw = d["bytes"]; }
+    } elif source_fmt == "compressed_hex" {
+        let fb = pbw2_hex_to_bytes(input_val);
+        let d = pbw2_decompress_bytes(fb);
+        if not d["ok"] { decoded_ok = false; err_msg = d["error"]; }
+        else { raw = d["bytes"]; }
+    } elif source_fmt == "hex" or source_fmt == "nibble_hex" {
+        raw = pbw2_hex_to_bytes(input_val);
+        if len(raw) == 0 and is_string(input_val) and len(str_trim(input_val)) > 0 {
+            decoded_ok = false;
+            err_msg = "invalid hex input";
+        }
+    } elif source_fmt == "binary" {
+        raw = _pbw2_to_byte_arr(input_val);
+    } else {
+        // Auto-detect input representation
+        if is_map(input_val) and map_has(input_val, "data") {
+            let infmt = map_get(input_val, "format", "");
+            if infmt == "binary" {
+                raw = _pbw2_to_byte_arr(input_val["data"]);
+            } elif infmt == "hex" or infmt == "nibble_hex" {
+                raw = pbw2_hex_to_bytes(input_val["data"]);
+            } elif infmt == "compressed_hex" {
+                let fb = pbw2_hex_to_bytes(input_val["data"]);
+                let d = pbw2_decompress_bytes(fb);
+                if not d["ok"] { decoded_ok = false; err_msg = d["error"]; }
+                else { raw = d["bytes"]; }
+            } else {
+                let d = pbw2_decompress_bytes(input_val);
+                if not d["ok"] { decoded_ok = false; err_msg = d["error"]; }
+                else { raw = d["bytes"]; }
+            }
+        } elif is_string(input_val) {
+            let hb = pbw2_hex_to_bytes(input_val);
+            if len(hb) == 0 and len(str_trim(input_val)) > 0 {
+                decoded_ok = false;
+                err_msg = "invalid hex string";
+            } elif _pbw2_is_pbz2_magic(hb) {
+                let d = pbw2_decompress_bytes(hb);
+                if d["ok"] { raw = d["bytes"]; }
+                else { raw = hb; }
+            } else {
+                raw = hb;
+            }
+        } elif is_array(input_val) or is_bytes(input_val) {
+            let ba = _pbw2_to_byte_arr(input_val);
+            if _pbw2_is_pbz2_magic(ba) {
+                let d = pbw2_decompress_bytes(ba);
+                if d["ok"] { raw = d["bytes"]; }
+                else { raw = ba; }
+            } else {
+                raw = ba;
+            }
+        } else {
+            decoded_ok = false;
+            err_msg = "unsupported input representation";
+        }
+    }
+
+    if not decoded_ok {
+        return map{ ok: false, format: target_fmt, data: nil, error: err_msg };
+    }
+
+    let raw_hex = pbw2_bytes_to_hex(raw);
+    let raw_sha = sha256(raw_hex);
+    let orig_len = len(raw);
+
+    if target_fmt == "binary" {
+        return map{
+            ok: true,
+            format: "binary",
+            data: raw,
+            original_bytes: orig_len,
+            repr_len: orig_len,
+            sha256: raw_sha
+        };
+    }
+    if target_fmt == "hex" {
+        return map{
+            ok: true,
+            format: "hex",
+            data: raw_hex,
+            original_bytes: orig_len,
+            repr_len: len(raw_hex),
+            sha256: raw_sha
+        };
+    }
+    if target_fmt == "nibble_hex" {
+        let nib_groups = [];
+        let ni = 0;
+        while ni < orig_len {
+            let bv = raw[ni];
+            push(nib_groups, _PBW2_HEX[bit_shr(bv, 4)] + _PBW2_HEX[bit_and(bv, 15)]);
+            ni = ni + 1;
+        }
+        let spaced = str_join(nib_groups, " ");
+        return map{
+            ok: true,
+            format: "nibble_hex",
+            data: spaced,
+            nibble_count: orig_len * 2,
+            original_bytes: orig_len,
+            repr_len: len(spaced),
+            sha256: raw_sha
+        };
+    }
+    if target_fmt == "compressed_bin" {
+        let c = pbw2_compress_bytes(raw);
+        if not c["ok"] { return map{ ok: false, format: target_fmt, data: nil, error: c["error"] }; }
+        return map{
+            ok: true,
+            format: "compressed_bin",
+            codec: c["codec"],
+            data: c["data"],
+            original_bytes: orig_len,
+            repr_len: c["compressed_bytes"],
+            ratio_x: c["ratio_x"],
+            sha256: raw_sha
+        };
+    }
+    if target_fmt == "compressed_hex" {
+        let c = pbw2_compress_bytes(raw);
+        if not c["ok"] { return map{ ok: false, format: target_fmt, data: nil, error: c["error"] }; }
+        let chex = pbw2_bytes_to_hex(c["data"]);
+        return map{
+            ok: true,
+            format: "compressed_hex",
+            codec: c["codec"],
+            data: chex,
+            original_bytes: orig_len,
+            compressed_bytes: c["compressed_bytes"],
+            repr_len: len(chex),
+            ratio_x: c["ratio_x"],
+            sha256: raw_sha
+        };
+    }
+
+    return map{
+        ok: false,
+        format: target_fmt,
+        data: nil,
+        error: "unsupported target_fmt: " + str(target_fmt)
+    };
+}
+
+fn _pbw2_order_remove(order_arr, target_key) {
+    let out = [];
+    let i = 0;
+    while i < len(order_arr) {
+        if order_arr[i] != target_key {
+            push(out, order_arr[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pbw2_ram_store_new(budget_bytes) {
+    let b = num_floor(budget_bytes);
+    if b < 64 { b = 64; }
+    return map{
+        ok: true,
+        budget_bytes: b,
+        used_bytes: 0,
+        raw_bytes_total: 0,
+        entries: map{},
+        order: [],
+        hits: 0,
+        misses: 0,
+        evictions: 0,
+        compress_ops: 0,
+        decompress_ops: 0
+    };
+}
+
+fn pbw2_ram_put(store, key, bytes_arr, compress_on_fly = true) {
+    if not is_map(store) or not is_string(key) or len(key) == 0 {
+        return map{ ok: false, error: "invalid store or key" };
+    }
+    let raw = _pbw2_to_byte_arr(bytes_arr);
+    let raw_len = len(raw);
+    let stored_data = raw;
+    let stored_codec = "RAW";
+    let is_comp = false;
+    let digest = "";
+
+    if compress_on_fly {
+        let c = pbw2_compress_bytes(raw);
+        if not c["ok"] {
+            return map{ ok: false, error: c["error"] };
+        }
+        stored_data = c["data"];
+        stored_codec = c["codec"];
+        is_comp = true;
+        digest = c["sha256"];
+        store["compress_ops"] = store["compress_ops"] + 1;
+    } else {
+        digest = sha256(pbw2_bytes_to_hex(raw));
+    }
+
+    let stored_len = len(stored_data);
+    if stored_len > store["budget_bytes"] {
+        return map{
+            ok: false,
+            error: "entry stored size (" + str(stored_len) + "B) exceeds budget_bytes (" + str(store["budget_bytes"]) + "B)"
+        };
+    }
+
+    let entries = store["entries"];
+    if map_has(entries, key) {
+        let old_e = entries[key];
+        store["used_bytes"] = store["used_bytes"] - old_e["stored_bytes"];
+        store["raw_bytes_total"] = store["raw_bytes_total"] - old_e["raw_bytes"];
+        store["order"] = _pbw2_order_remove(store["order"], key);
+        map_remove(entries, key);
+    }
+
+    // Evict LRU cold shards until within budget_bytes
+    while store["used_bytes"] + stored_len > store["budget_bytes"] and len(store["order"]) > 0 {
+        let ev_key = store["order"][0];
+        let new_ord = [];
+        let oi = 1;
+        while oi < len(store["order"]) {
+            push(new_ord, store["order"][oi]);
+            oi = oi + 1;
+        }
+        store["order"] = new_ord;
+        if map_has(entries, ev_key) {
+            let ev_e = entries[ev_key];
+            store["used_bytes"] = store["used_bytes"] - ev_e["stored_bytes"];
+            store["raw_bytes_total"] = store["raw_bytes_total"] - ev_e["raw_bytes"];
+            map_remove(entries, ev_key);
+            store["evictions"] = store["evictions"] + 1;
+        }
+    }
+
+    entries[key] = map{
+        key: key,
+        compressed: is_comp,
+        codec: stored_codec,
+        raw_bytes: raw_len,
+        stored_bytes: stored_len,
+        sha256: digest,
+        data: stored_data
+    };
+    push(store["order"], key);
+    store["used_bytes"] = store["used_bytes"] + stored_len;
+    store["raw_bytes_total"] = store["raw_bytes_total"] + raw_len;
+
+    let ratio = 1.0;
+    if stored_len > 0 and raw_len > 0 {
+        ratio = raw_len / (stored_len * 1.0);
+    }
+
+    return map{
+        ok: true,
+        key: key,
+        compressed: is_comp,
+        codec: stored_codec,
+        raw_bytes: raw_len,
+        stored_bytes: stored_len,
+        ratio_x: ratio,
+        used_bytes: store["used_bytes"],
+        budget_bytes: store["budget_bytes"],
+        evictions: store["evictions"]
+    };
+}
+
+fn pbw2_ram_get(store, key) {
+    if not is_map(store) or not is_string(key) {
+        return map{ ok: false, found: false, verified: false, bytes: [], error: "invalid store or key" };
+    }
+    let entries = store["entries"];
+    if not map_has(entries, key) {
+        store["misses"] = store["misses"] + 1;
+        return map{ ok: false, found: false, verified: false, bytes: [], error: "key not found" };
+    }
+    store["hits"] = store["hits"] + 1;
+    store["order"] = _pbw2_order_remove(store["order"], key);
+    push(store["order"], key);
+
+    let e = entries[key];
+    if e["compressed"] {
+        store["decompress_ops"] = store["decompress_ops"] + 1;
+        let dec = pbw2_decompress_bytes(e["data"]);
+        if not dec["ok"] or dec["sha256"] != e["sha256"] {
+            return map{
+                ok: false,
+                found: true,
+                verified: false,
+                bytes: [],
+                error: "on-the-fly RAM decompression integrity failure"
+            };
+        }
+        return map{
+            ok: true,
+            found: true,
+            verified: true,
+            bytes: dec["bytes"],
+            raw_bytes: e["raw_bytes"],
+            stored_bytes: e["stored_bytes"],
+            codec: e["codec"],
+            sha256: dec["sha256"]
+        };
+    }
+
+    let got_sha = sha256(pbw2_bytes_to_hex(e["data"]));
+    if got_sha != e["sha256"] {
+        return map{ ok: false, found: true, verified: false, bytes: [], error: "raw RAM entry SHA-256 mismatch" };
+    }
+    return map{
+        ok: true,
+        found: true,
+        verified: true,
+        bytes: e["data"],
+        raw_bytes: e["raw_bytes"],
+        stored_bytes: e["stored_bytes"],
+        codec: "RAW",
+        sha256: got_sha
+    };
+}
+
+fn pbw2_ram_stats(store) {
+    let used = store["used_bytes"];
+    let raw_tot = store["raw_bytes_total"];
+    let budget = store["budget_bytes"];
+    let saved = raw_tot - used;
+    if saved < 0 { saved = 0; }
+    let savings_pct = 0.0;
+    if raw_tot > 0 {
+        savings_pct = (saved * 100.0) / raw_tot;
+    }
+    let ratio = 1.0;
+    if used > 0 and raw_tot > 0 {
+        ratio = raw_tot / (used * 1.0);
+    }
+    let util_pct = 0.0;
+    if budget > 0 {
+        util_pct = (used * 100.0) / budget;
+    }
+    return map{
+        entry_count: len(store["order"]),
+        budget_bytes: budget,
+        used_bytes: used,
+        raw_bytes_total: raw_tot,
+        saved_bytes: saved,
+        savings_pct: savings_pct,
+        compression_ratio_x: ratio,
+        utilization_pct: util_pct,
+        hits: store["hits"],
+        misses: store["misses"],
+        evictions: store["evictions"],
+        compress_ops: store["compress_ops"],
+        decompress_ops: store["decompress_ops"]
+    };
+}
+
+// ============================================================================
+// 2. Adaptive N-ary Quantization (N in 2..256), ND Tensors & Any-Language ND Embedder
+// ============================================================================
+
+fn nary_quantize(weights_flat, levels_n = 3) {
+    let w = _pbw2_to_num_arr(weights_flat);
+    let n = len(w);
+    let lv = num_floor(levels_n);
+    if n == 0 {
+        return map{ ok: false, levels_n: lv, symbols: [], scale: 0.0, zero_ratio: 0.0, mse: 0.0, bits_per_weight: 0.0, error: "empty weights" };
+    }
+    if lv < 2 or lv > 256 or lv != levels_n {
+        return map{ ok: false, levels_n: lv, symbols: [], scale: 0.0, zero_ratio: 0.0, mse: 0.0, bits_per_weight: 0.0, error: "levels_n must be integer in 2..256" };
+    }
+
+    let max_abs = 0.0;
+    let abs_sum = 0.0;
+    let i = 0;
+    while i < n {
+        let a = num_abs(w[i]);
+        if a > max_abs { max_abs = a; }
+        abs_sum = abs_sum + a;
+        i = i + 1;
+    }
+    let absmean = abs_sum / (n * 1.0);
+    let center = (lv - 1) / 2.0;
+
+    // Symmetric uniform step size between adjacent levels
+    let scale = 0.0;
+    if max_abs > 0.0 {
+        if lv == 2 {
+            // Optimal L2 binary scale {-absmean, +absmean}
+            scale = 2.0 * absmean;
+        } else {
+            scale = (2.0 * max_abs) / ((lv - 1) * 1.0);
+        }
+    }
+
+    let is_odd = num_mod(lv, 2) == 1;
+    let mid_sym = num_floor(center);
+    let symbols = [];
+    let zero_count = 0;
+    let sq_err = 0.0;
+
+    i = 0;
+    while i < n {
+        let val = w[i];
+        let sym = mid_sym;
+        let recon = 0.0;
+        if scale > 0.0 {
+            if lv == 2 {
+                if val >= 0.0 { sym = 1; }
+                else { sym = 0; }
+                recon = (sym - 0.5) * scale;
+            } else {
+                let q = num_round(val / scale + center);
+                if q < 0 { q = 0; }
+                if q > lv - 1 { q = lv - 1; }
+                sym = num_floor(q);
+                recon = (sym - center) * scale;
+            }
+        }
+        push(symbols, sym);
+        if is_odd {
+            if sym == mid_sym { zero_count = zero_count + 1; }
+        } else {
+            if scale == 0.0 or num_abs(val) <= scale * 0.5 {
+                zero_count = zero_count + 1;
+            }
+        }
+        let diff = val - recon;
+        sq_err = sq_err + diff * diff;
+        i = i + 1;
+    }
+
+    return map{
+        ok: true,
+        levels_n: lv,
+        count: n,
+        symbols: symbols,
+        scale: scale,
+        center: center,
+        zero_ratio: zero_count / (n * 1.0),
+        mse: sq_err / (n * 1.0),
+        bits_per_weight: num_log2(lv * 1.0)
+    };
+}
+
+fn nary_dequantize(q_map) {
+    if not is_map(q_map) or not map_has(q_map, "symbols") or not map_has(q_map, "levels_n") {
+        return map{ ok: false, weights: [], count: 0, error: "invalid quantization map" };
+    }
+    let syms = q_map["symbols"];
+    let lv = num_floor(q_map["levels_n"]);
+    let scale = map_get(q_map, "scale", 0.0);
+    let center = (lv - 1) / 2.0;
+    let n = len(syms);
+    let out = [];
+    let i = 0;
+    while i < n {
+        let s = syms[i];
+        if s < 0 or s >= lv {
+            return map{ ok: false, weights: [], count: 0, error: "symbol out of range for levels_n" };
+        }
+        if scale == 0.0 {
+            push(out, 0.0);
+        } else {
+            push(out, (s - center) * scale);
+        }
+        i = i + 1;
+    }
+    return map{
+        ok: true,
+        levels_n: lv,
+        count: n,
+        scale: scale,
+        weights: out
+    };
+}
+
+fn _nary_bits_for_levels(lv) {
+    let b = 1;
+    let cap = 2;
+    while cap < lv {
+        cap = cap * 2;
+        b = b + 1;
+    }
+    return b;
+}
+
+fn nary_pack_compressed(q_map) {
+    if not is_map(q_map) or not map_get(q_map, "ok", false) {
+        return map{ ok: false, error: "invalid quantization map" };
+    }
+    let syms = q_map["symbols"];
+    let lv = num_floor(q_map["levels_n"]);
+    let n = len(syms);
+    let packed_raw = [];
+    let pack_mode = "BITSTREAM";
+
+    if lv == 3 {
+        // Base-3 dense packing: 5 ternary symbols per byte (3^5 = 243 <= 255 -> 1.60 bits/weight!)
+        pack_mode = "BASE3_5_PER_BYTE";
+        let i = 0;
+        while i < n {
+            let acc = 0;
+            let mult = 1;
+            let k = 0;
+            while k < 5 {
+                let sv = 0;
+                if i + k < n { sv = syms[i + k]; }
+                acc = acc + sv * mult;
+                mult = mult * 3;
+                k = k + 1;
+            }
+            push(packed_raw, acc);
+            i = i + 5;
+        }
+    } elif lv == 5 {
+        // Base-5 dense packing: 3 quinary symbols per byte (5^3 = 125 <= 255 -> 2.67 bits/weight!)
+        pack_mode = "BASE5_3_PER_BYTE";
+        let i = 0;
+        while i < n {
+            let acc = 0;
+            let mult = 1;
+            let k = 0;
+            while k < 3 {
+                let sv = 0;
+                if i + k < n { sv = syms[i + k]; }
+                acc = acc + sv * mult;
+                mult = mult * 5;
+                k = k + 1;
+            }
+            push(packed_raw, acc);
+            i = i + 3;
+        }
+    } else {
+        // Tight LSB-first bitstream packing at ceil(log2(levels_n)) bits/symbol
+        let bw = _nary_bits_for_levels(lv);
+        pack_mode = "BITSTREAM_" + str(bw) + "B";
+        let bit_buf = 0;
+        let bit_cnt = 0;
+        let i = 0;
+        while i < n {
+            bit_buf = bit_buf + bit_shl(syms[i], bit_cnt);
+            bit_cnt = bit_cnt + bw;
+            while bit_cnt >= 8 {
+                push(packed_raw, bit_and(bit_buf, 255));
+                bit_buf = bit_shr(bit_buf, 8);
+                bit_cnt = bit_cnt - 8;
+            }
+            i = i + 1;
+        }
+        if bit_cnt > 0 {
+            push(packed_raw, bit_and(bit_buf, 255));
+        }
+    }
+
+    let comp = pbw2_compress_bytes(packed_raw);
+    if not comp["ok"] {
+        return map{ ok: false, error: comp["error"] };
+    }
+
+    let raw_f64_b = n * 8;
+    let packed_b = len(packed_raw);
+    let comp_b = comp["compressed_bytes"];
+    let total_ratio = 1.0;
+    if comp_b > 0 { total_ratio = raw_f64_b / (comp_b * 1.0); }
+    let packed_ratio = 1.0;
+    if packed_b > 0 { packed_ratio = raw_f64_b / (packed_b * 1.0); }
+
+    return map{
+        ok: true,
+        levels_n: lv,
+        count: n,
+        scale: map_get(q_map, "scale", 0.0),
+        pack_mode: pack_mode,
+        raw_f64_bytes: raw_f64_b,
+        packed_bytes: packed_b,
+        compressed_bytes: comp_b,
+        packed_ratio_vs_f64: packed_ratio,
+        total_ratio_vs_f64: total_ratio,
+        codec: comp["codec"],
+        sha256: comp["sha256"],
+        compressed: comp
+    };
+}
+
+fn nary_unpack_compressed(packed) {
+    if not is_map(packed) or not map_has(packed, "compressed") {
+        return map{ ok: false, verified: false, symbols: [], weights: [], error: "invalid packed object" };
+    }
+    let dec = pbw2_decompress_bytes(packed["compressed"]);
+    if not dec["ok"] {
+        return map{ ok: false, verified: false, symbols: [], weights: [], error: dec["error"] };
+    }
+    let raw = dec["bytes"];
+    let lv = num_floor(packed["levels_n"]);
+    let count = num_floor(packed["count"]);
+    let scale = map_get(packed, "scale", 0.0);
+    let syms = [];
+
+    if lv == 3 {
+        let bi = 0;
+        while bi < len(raw) and len(syms) < count {
+            let v = raw[bi];
+            let k = 0;
+            while k < 5 and len(syms) < count {
+                push(syms, num_mod(v, 3));
+                v = num_floor(v / 3.0);
+                k = k + 1;
+            }
+            bi = bi + 1;
+        }
+    } elif lv == 5 {
+        let bi = 0;
+        while bi < len(raw) and len(syms) < count {
+            let v = raw[bi];
+            let k = 0;
+            while k < 3 and len(syms) < count {
+                push(syms, num_mod(v, 5));
+                v = num_floor(v / 5.0);
+                k = k + 1;
+            }
+            bi = bi + 1;
+        }
+    } else {
+        let bw = _nary_bits_for_levels(lv);
+        let mask = bit_shl(1, bw) - 1;
+        let bit_buf = 0;
+        let bit_cnt: num = 0;
+        let bi = 0;
+        while len(syms) < count {
+            while bit_cnt < bw and bi < len(raw) {
+                bit_buf = bit_buf + bit_shl(raw[bi], bit_cnt);
+                bit_cnt = bit_cnt + 8;
+                bi = bi + 1;
+            }
+            if bit_cnt < bw {
+                return map{ ok: false, verified: false, symbols: [], weights: [], error: "truncated packed bitstream" };
+            }
+            push(syms, bit_and(bit_buf, mask));
+            bit_buf = bit_shr(bit_buf, bw);
+            bit_cnt = bit_cnt - bw;
+        }
+    }
+
+    let deq = nary_dequantize(map{ levels_n: lv, symbols: syms, scale: scale });
+    if not deq["ok"] {
+        return map{ ok: false, verified: false, symbols: [], weights: [], error: deq["error"] };
+    }
+    return map{
+        ok: true,
+        verified: true,
+        levels_n: lv,
+        count: count,
+        scale: scale,
+        symbols: syms,
+        weights: deq["weights"],
+        sha256: dec["sha256"]
+    };
+}
+
+// ---- Arbitrary ND Tensors (Row-Major Strides, Bounds-Checked Fail-Closed) ----
+
+fn _tensor_compute_strides(shape) {
+    let nd = len(shape);
+    let strides = [];
+    let i = 0;
+    while i < nd {
+        push(strides, 1);
+        i = i + 1;
+    }
+    let k = nd - 2;
+    while k >= 0 {
+        strides[k] = strides[k + 1] * shape[k + 1];
+        k = k - 1;
+    }
+    return strides;
+}
+
+fn tensor_nd_new(shape_arr, fill_val = 0.0) {
+    if not is_array(shape_arr) or len(shape_arr) == 0 {
+        return map{ ok: false, error: "shape must be non-empty array of positive integers" };
+    }
+    let shape = [];
+    let total = 1;
+    let i = 0;
+    while i < len(shape_arr) {
+        let d = num_floor(shape_arr[i]);
+        if d < 1 or d != shape_arr[i] {
+            return map{ ok: false, error: "invalid dimension at axis " + str(i) };
+        }
+        total = total * d;
+        if total > 1000000 {
+            return map{ ok: false, error: "tensor size exceeds safe bound (1000000 elements)" };
+        }
+        push(shape, d);
+        i = i + 1;
+    }
+    let strides = _tensor_compute_strides(shape);
+    let data = [];
+    let di = 0;
+    while di < total {
+        push(data, fill_val);
+        di = di + 1;
+    }
+    return map{
+        ok: true,
+        shape: shape,
+        ndim: len(shape),
+        strides: strides,
+        size: total,
+        data: data
+    };
+}
+
+fn _tensor_flat_index(t, coords) {
+    if not is_map(t) or not map_get(t, "ok", false) or not is_array(coords) {
+        return map{ ok: false, index: -1, error: "invalid tensor or coords" };
+    }
+    let shape = t["shape"];
+    let strides = t["strides"];
+    let nd = t["ndim"];
+    if len(coords) != nd {
+        return map{ ok: false, index: -1, error: "rank mismatch: expected " + str(nd) + " coords, got " + str(len(coords)) };
+    }
+    let idx: num = 0;
+    let k = 0;
+    while k < nd {
+        let c = num_floor(coords[k]);
+        if c != coords[k] or c < 0 or c >= shape[k] {
+            return map{ ok: false, index: -1, error: "index out of bounds at axis " + str(k) };
+        }
+        idx = idx + c * strides[k];
+        k = k + 1;
+    }
+    return map{ ok: true, index: idx, error: "" };
+}
+
+fn tensor_nd_get(t, coords) {
+    let fi = _tensor_flat_index(t, coords);
+    if not fi["ok"] {
+        return map{ ok: false, value: nil, flat_index: -1, error: fi["error"] };
+    }
+    let idx = fi["index"];
+    return map{ ok: true, value: t["data"][idx], flat_index: idx, error: "" };
+}
+
+fn tensor_nd_set(t, coords, val) {
+    let fi = _tensor_flat_index(t, coords);
+    if not fi["ok"] {
+        return map{ ok: false, flat_index: -1, error: fi["error"] };
+    }
+    let idx = fi["index"];
+    t["data"][idx] = val;
+    return map{ ok: true, flat_index: idx, value: val, error: "" };
+}
+
+fn tensor_nd_reshape(t, new_shape) {
+    if not is_map(t) or not map_get(t, "ok", false) or not is_array(new_shape) or len(new_shape) == 0 {
+        return map{ ok: false, error: "invalid tensor or new_shape" };
+    }
+    let resolved = [];
+    let infer_axis = -1;
+    let known_prod = 1;
+    let i = 0;
+    while i < len(new_shape) {
+        let d = num_floor(new_shape[i]);
+        if d != new_shape[i] or (d < 1 and d != -1) {
+            return map{ ok: false, error: "invalid reshape dimension at axis " + str(i) };
+        }
+        if d == -1 {
+            if infer_axis >= 0 {
+                return map{ ok: false, error: "at most one inferred (-1) dimension allowed" };
+            }
+            infer_axis = i;
+            push(resolved, 1);
+        } else {
+            known_prod = known_prod * d;
+            push(resolved, d);
+        }
+        i = i + 1;
+    }
+    if infer_axis >= 0 {
+        if num_mod(t["size"], known_prod) != 0 {
+            return map{ ok: false, error: "cannot infer reshape dimension cleanly" };
+        }
+        resolved[infer_axis] = num_floor(t["size"] / (known_prod * 1.0));
+        known_prod = t["size"];
+    }
+    if known_prod != t["size"] {
+        return map{ ok: false, error: "reshape size mismatch: " + str(known_prod) + " != " + str(t["size"]) };
+    }
+    let data_copy = [];
+    let di = 0;
+    while di < t["size"] {
+        push(data_copy, t["data"][di]);
+        di = di + 1;
+    }
+    return map{
+        ok: true,
+        shape: resolved,
+        ndim: len(resolved),
+        strides: _tensor_compute_strides(resolved),
+        size: t["size"],
+        data: data_copy
+    };
+}
+
+// ---- Universal Any-Language UTF-8 ND Embedder (16D..1024D, Zero UNK) ----
+
+fn _utf8_decode_codepoints(byte_arr) {
+    let cps = [];
+    let n = len(byte_arr);
+    let i = 0;
+    while i < n {
+        let b0 = byte_arr[i];
+        if b0 < 128 {
+            // Fold ASCII uppercase A-Z -> a-z
+            let cp = b0;
+            if cp >= 65 and cp <= 90 { cp = cp + 32; }
+            push(cps, cp);
+            i = i + 1;
+        } elif b0 >= 192 and b0 < 224 and i + 1 < n {
+            let b1 = byte_arr[i + 1];
+            let cp = bit_shl(bit_and(b0, 31), 6) + bit_and(b1, 63);
+            // Fold Greek uppercase (0x0391..0x03A9) & Cyrillic uppercase (0x0410..0x042F)
+            if cp >= 913 and cp <= 937 { cp = cp + 32; }
+            elif cp >= 1040 and cp <= 1071 { cp = cp + 32; }
+            push(cps, cp);
+            i = i + 2;
+        } elif b0 >= 224 and b0 < 240 and i + 2 < n {
+            let b1 = byte_arr[i + 1];
+            let b2 = byte_arr[i + 2];
+            let cp = bit_shl(bit_and(b0, 15), 12) + bit_shl(bit_and(b1, 63), 6) + bit_and(b2, 63);
+            push(cps, cp);
+            i = i + 3;
+        } elif b0 >= 240 and b0 < 248 and i + 3 < n {
+            let b1 = byte_arr[i + 1];
+            let b2 = byte_arr[i + 2];
+            let b3 = byte_arr[i + 3];
+            let cp = bit_shl(bit_and(b0, 7), 18) + bit_shl(bit_and(b1, 63), 12)
+                + bit_shl(bit_and(b2, 63), 6) + bit_and(b3, 63);
+            push(cps, cp);
+            i = i + 4;
+        } else {
+            // Byte-safe fallback: never emits UNK
+            push(cps, 57344 + b0);
+            i = i + 1;
+        }
+    }
+    return cps;
+}
+
+fn _cp_is_sep(cp) {
+    return cp == 32 or cp == 9 or cp == 10 or cp == 13
+        or cp == 44 or cp == 46 or cp == 59 or cp == 58
+        or cp == 33 or cp == 63 or cp == 40 or cp == 41
+        or cp == 91 or cp == 93 or cp == 123 or cp == 125
+        or cp == 34 or cp == 39 or cp == 47 or cp == 12288
+        or cp == 12289 or cp == 12290 or cp == 1548 or cp == 1567;
+}
+
+fn _vec_add_proj(vec, dim_n, feat_str, weight) {
+    let h1 = _pbw2_hash32_str(feat_str, 2166136261);
+    let h2 = _pbw2_hash32_str(feat_str, 3735928559);
+    let idx = num_mod(h1, dim_n);
+    let sgn = 1.0;
+    if bit_and(h2, 1) == 1 { sgn = -1.0; }
+    vec[idx] = vec[idx] + sgn * weight;
+}
+
+fn vec_embed_nd(text, dim_n = 64) {
+    let d = num_floor(dim_n);
+    if d < 16 { d = 16; }
+    if d > 1024 { d = 1024; }
+    let vec = [];
+    let i = 0;
+    while i < d {
+        push(vec, 0.0);
+        i = i + 1;
+    }
+    if not is_string(text) or len(text) == 0 {
+        return vec;
+    }
+
+    let raw_bytes = bytes_to_array(bytes_from_str(text));
+    let cps = _utf8_decode_codepoints(raw_bytes);
+    let ncp = len(cps);
+    if ncp == 0 {
+        return vec;
+    }
+
+    // 1) Universal codepoint word tokens (any script with separators)
+    let cur_tok = [];
+    i = 0;
+    while i <= ncp {
+        if i == ncp or _cp_is_sep(cps[i]) {
+            if len(cur_tok) > 0 {
+                let tok_sig = str_join(cur_tok, ".");
+                _vec_add_proj(vec, d, "W:" + tok_sig, 1.5);
+                cur_tok = [];
+            }
+        } else {
+            push(cur_tok, str(cps[i]));
+        }
+        i = i + 1;
+    }
+
+    // 2) Codepoint unigrams, bigrams, trigrams (works identically on CJK, Arabic, Hindi, Tibetan, Greek, Latin, Welsh, Swahili)
+    i = 0;
+    while i < ncp {
+        let c0 = cps[i];
+        if not _cp_is_sep(c0) {
+            _vec_add_proj(vec, d, "C1:" + str(c0), 0.7);
+            let blk = num_floor(c0 / 128.0);
+            _vec_add_proj(vec, d, "SB:" + str(blk), 0.15);
+            if i + 1 < ncp and not _cp_is_sep(cps[i + 1]) {
+                _vec_add_proj(vec, d, "C2:" + str(c0) + ":" + str(cps[i + 1]), 1.0);
+            }
+            if i + 2 < ncp and not _cp_is_sep(cps[i + 1]) and not _cp_is_sep(cps[i + 2]) {
+                _vec_add_proj(vec, d, "C3:" + str(c0) + ":" + str(cps[i + 1]) + ":" + str(cps[i + 2]), 1.2);
+            }
+        }
+        i = i + 1;
+    }
+
+    // 3) Byte-level 3-grams for complete UTF-8 resilience (0 UNK guarantee)
+    let nb = len(raw_bytes);
+    if nb >= 3 {
+        i = 0;
+        while i <= nb - 3 {
+            let bk = "B3:" + str(raw_bytes[i]) + "," + str(raw_bytes[i + 1]) + "," + str(raw_bytes[i + 2]);
+            _vec_add_proj(vec, d, bk, 0.35);
+            i = i + 1;
+        }
+    }
+
+    // L2 normalize to unit vector
+    let norm_sq = 0.0;
+    i = 0;
+    while i < d {
+        norm_sq = norm_sq + vec[i] * vec[i];
+        i = i + 1;
+    }
+    if norm_sq > 0.0 {
+        let inv = 1.0 / num_sqrt(norm_sq);
+        i = 0;
+        while i < d {
+            vec[i] = vec[i] * inv;
+            i = i + 1;
+        }
+    }
+    return vec;
+}
+
+fn vec_cosine_nd(va, vb) {
+    let a = _pbw2_to_num_arr(va);
+    let b = _pbw2_to_num_arr(vb);
+    let n = len(a);
+    if n == 0 or n != len(b) {
+        return 0.0;
+    }
+    let dot = 0.0;
+    let na = 0.0;
+    let nb = 0.0;
+    let i = 0;
+    while i < n {
+        dot = dot + a[i] * b[i];
+        na = na + a[i] * a[i];
+        nb = nb + b[i] * b[i];
+        i = i + 1;
+    }
+    if na <= 0.0 or nb <= 0.0 {
+        return 0.0;
+    }
+    return dot / (num_sqrt(na) * num_sqrt(nb));
+}
+
+// ============================================================================
+// 3. Smart Dynamic Subsystem/Expert/Layer Gate + Memory Pressure Auto-Summarizer
+// ============================================================================
+
+fn _gate_effective_ram(base_ram_kb, st) {
+    if st == "ACTIVE" { return base_ram_kb; }
+    if st == "COMPRESSED_RAM" { return num_ceil(base_ram_kb * 0.25); }
+    if st == "SLEEP_DISK" { return num_ceil(base_ram_kb * 0.02); }
+    if st == "DISABLED" { return 0; }
+    return base_ram_kb;
+}
+
+fn _gate_valid_state(st) {
+    return st == "ACTIVE" or st == "COMPRESSED_RAM" or st == "SLEEP_DISK" or st == "DISABLED";
+}
+
+fn _gate_is_protected_id(pid) {
+    let lo = str_lower(pid);
+    return lo == "pbruler" or lo == "safety_guard" or lo == "security_gate";
+}
+
+fn _gate_recompute_ram(ctrl) {
+    let parts = ctrl["parts"];
+    let ord = ctrl["part_order"];
+    let active_tot = 0;
+    let base_tot = 0;
+    let i = 0;
+    while i < len(ord) {
+        let p = parts[ord[i]];
+        base_tot = base_tot + p["ram_kb"];
+        active_tot = active_tot + p["effective_ram_kb"];
+        i = i + 1;
+    }
+    ctrl["total_base_ram_kb"] = base_tot;
+    ctrl["active_ram_kb"] = active_tot;
+    return active_tot;
+}
+
+fn gate_controller_new(parts_list) {
+    let parts = map{};
+    let order = [];
+    if is_array(parts_list) {
+        let i = 0;
+        while i < len(parts_list) {
+            let item = parts_list[i];
+            let pid = "";
+            let ram_kb = 1024;
+            let st = "ACTIVE";
+            let crit = false;
+            let prio = 5;
+            if is_string(item) {
+                pid = item;
+            } elif is_map(item) {
+                pid = str(map_get(item, "id", ""));
+                ram_kb = num_floor(map_get(item, "ram_kb", 1024));
+                st = str(map_get(item, "state", "ACTIVE"));
+                crit = map_get(item, "critical", false) == true;
+                prio = num_floor(map_get(item, "priority", 5));
+            }
+            if len(pid) > 0 and not map_has(parts, pid) {
+                if not _gate_valid_state(st) { st = "ACTIVE"; }
+                if ram_kb < 0 { ram_kb = 0; }
+                if _gate_is_protected_id(pid) { crit = true; }
+                parts[pid] = map{
+                    id: pid,
+                    state: st,
+                    ram_kb: ram_kb,
+                    effective_ram_kb: _gate_effective_ram(ram_kb, st),
+                    last_used_seq: 0,
+                    access_count: 0,
+                    critical: crit,
+                    priority: prio,
+                    transitions: 0
+                };
+                push(order, pid);
+            }
+            i = i + 1;
+        }
+    }
+    let ctrl = map{
+        ok: true,
+        seq: 0,
+        parts: parts,
+        part_order: order,
+        total_base_ram_kb: 0,
+        active_ram_kb: 0
+    };
+    _gate_recompute_ram(ctrl);
+    return ctrl;
+}
+
+fn gate_set_state(ctrl, part_id, new_state, opts = nil) {
+    if not is_map(ctrl) or not map_has(ctrl, "parts") or not is_string(part_id) {
+        return map{ ok: false, blocked: false, reason: "invalid controller or part_id" };
+    }
+    if not _gate_valid_state(new_state) {
+        return map{ ok: false, blocked: false, reason: "invalid state: " + str(new_state) };
+    }
+    let parts = ctrl["parts"];
+    if not map_has(parts, part_id) {
+        return map{ ok: false, blocked: false, reason: "unknown part_id: " + part_id };
+    }
+    let p = parts[part_id];
+    let force_ov = is_map(opts) and map_get(opts, "force_override", false) == true;
+
+    // Critical safety organs (e.g., pbruler) cannot be disabled or slept without explicit force_override
+    if p["critical"] and (new_state == "DISABLED" or new_state == "SLEEP_DISK") and not force_ov {
+        return map{
+            ok: false,
+            blocked: true,
+            part_id: part_id,
+            current_state: p["state"],
+            requested_state: new_state,
+            reason: "critical safety organ '" + part_id + "' protected (pass force_override: true to override)"
+        };
+    }
+
+    let prev_st = p["state"];
+    let old_eff = p["effective_ram_kb"];
+    ctrl["seq"] = ctrl["seq"] + 1;
+    p["state"] = new_state;
+    p["effective_ram_kb"] = _gate_effective_ram(p["ram_kb"], new_state);
+    if prev_st != new_state {
+        p["transitions"] = p["transitions"] + 1;
+    }
+    if new_state == "ACTIVE" {
+        p["last_used_seq"] = ctrl["seq"];
+        p["access_count"] = p["access_count"] + 1;
+    }
+    let cur_ram = _gate_recompute_ram(ctrl);
+
+    return map{
+        ok: true,
+        blocked: false,
+        part_id: part_id,
+        prev_state: prev_st,
+        new_state: new_state,
+        ram_delta_kb: p["effective_ram_kb"] - old_eff,
+        active_ram_kb: cur_ram,
+        reason: ""
+    };
+}
+
+fn gate_auto_optimize(ctrl, free_ram_pct, needed_parts = []) {
+    if not is_map(ctrl) or not map_has(ctrl, "parts") {
+        return map{ ok: false, error: "invalid controller" };
+    }
+    let ram_before = _gate_recompute_ram(ctrl);
+    let needed_map = map{};
+    let actions = [];
+
+    // 1) Activate all explicitly needed parts
+    if is_array(needed_parts) {
+        let ni = 0;
+        while ni < len(needed_parts) {
+            let np = str(needed_parts[ni]);
+            needed_map[np] = true;
+            if map_has(ctrl["parts"], np) {
+                let prev = ctrl["parts"][np]["state"];
+                let res = gate_set_state(ctrl, np, "ACTIVE");
+                if res["ok"] and prev != "ACTIVE" {
+                    push(actions, map{ part_id: np, from: prev, to: "ACTIVE", reason: "needed" });
+                }
+            }
+            ni = ni + 1;
+        }
+    }
+
+    let pressure = "HEALTHY";
+    if free_ram_pct < 15.0 {
+        pressure = "CRITICAL";
+    } elif free_ram_pct < 30.0 {
+        pressure = "MODERATE";
+    }
+
+    // 2) Demote idle non-needed parts according to RAM pressure
+    if pressure != "HEALTHY" {
+        let ord = ctrl["part_order"];
+        let parts = ctrl["parts"];
+        let i = 0;
+        while i < len(ord) {
+            let pid = ord[i];
+            if not map_has(needed_map, pid) {
+                let p = parts[pid];
+                let st = p["state"];
+                if pressure == "CRITICAL" {
+                    if not p["critical"] and (st == "ACTIVE" or st == "COMPRESSED_RAM") {
+                        let res = gate_set_state(ctrl, pid, "SLEEP_DISK");
+                        if res["ok"] {
+                            push(actions, map{ part_id: pid, from: st, to: "SLEEP_DISK", reason: "ram_critical" });
+                        }
+                    } elif p["critical"] and st == "ACTIVE" {
+                        // Critical organs stay resident, compressed in RAM under extreme pressure
+                        let res = gate_set_state(ctrl, pid, "COMPRESSED_RAM");
+                        if res["ok"] {
+                            push(actions, map{ part_id: pid, from: st, to: "COMPRESSED_RAM", reason: "ram_critical_safe_compress" });
+                        }
+                    }
+                } elif pressure == "MODERATE" {
+                    if not p["critical"] and st == "ACTIVE" {
+                        let res = gate_set_state(ctrl, pid, "COMPRESSED_RAM");
+                        if res["ok"] {
+                            push(actions, map{ part_id: pid, from: st, to: "COMPRESSED_RAM", reason: "ram_moderate" });
+                        }
+                    }
+                }
+            }
+            i = i + 1;
+        }
+    }
+
+    let ram_after = _gate_recompute_ram(ctrl);
+    let ram_saved = ram_before - ram_after;
+    if ram_saved < 0 { ram_saved = 0; }
+    let saved_vs_base = ctrl["total_base_ram_kb"] - ram_after;
+    if saved_vs_base < 0 { saved_vs_base = 0; }
+
+    return map{
+        ok: true,
+        pressure: pressure,
+        free_ram_pct: free_ram_pct,
+        ram_before_kb: ram_before,
+        ram_after_kb: ram_after,
+        ram_saved_kb: ram_saved,
+        total_saved_vs_base_kb: saved_vs_base,
+        summarize_recommended: free_ram_pct < 15.0,
+        actions_count: len(actions),
+        actions: actions
+    };
+}
+
+// ---- Memory Pressure Context Auto-Summarizer ----
+
+fn _mem_extract_msg_text(m) {
+    if is_string(m) { return m; }
+    if is_map(m) { return str(map_get(m, "content", "")); }
+    return str(m);
+}
+
+fn _mem_msg_bytes(m) {
+    return len(bytes_to_array(bytes_from_str(_mem_extract_msg_text(m))));
+}
+
+fn _mem_clean_word(w) {
+    let n = len(w);
+    let a = 0;
+    let b = n;
+    while a < b {
+        let c = str_char_code_at(w, a);
+        if c == 40 or c == 91 or c == 34 or c == 39 or c == 44 or c == 46 or c == 59 or c == 58 {
+            a = a + 1;
+        } else {
+            break;
+        }
+    }
+    while b > a {
+        let c = str_char_code_at(w, b - 1);
+        if c == 41 or c == 93 or c == 34 or c == 39 or c == 44 or c == 46 or c == 59 or c == 58 or c == 33 or c == 63 {
+            b = b - 1;
+        } else {
+            break;
+        }
+    }
+    return str_slice(w, a, b);
+}
+
+fn _mem_has_digit(w) {
+    let i = 0;
+    while i < len(w) {
+        let c = str_char_code_at(w, i);
+        if c >= 48 and c <= 57 { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn _mem_is_entity_token(w) {
+    let wn = len(w);
+    if wn < 2 { return false; }
+    let c0 = str_char_code_at(w, 0);
+    // Uppercase start or technical identifier containing _ or / or -
+    let has_sym = str_contains(w, "_") or str_contains(w, "-") or str_contains(w, "/");
+    if (c0 >= 65 and c0 <= 90) or has_sym {
+        let lo = str_lower(w);
+        if lo == "the" or lo == "this" or lo == "that" or lo == "please" or lo == "when" or lo == "also" or lo == "note" {
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+fn _mem_is_decision_word(lo) {
+    return lo == "decided" or lo == "decision" or lo == "must" or lo == "keep"
+        or lo == "enable" or lo == "disable" or lo == "use" or lo == "switch"
+        or lo == "require" or lo == "approved" or lo == "rejected" or lo == "limit"
+        or lo == "budget" or lo == "target" or lo == "fixed";
+}
+
+fn mem_summarize_context(messages_arr, max_keep_recent = 4) {
+    if not is_array(messages_arr) {
+        return map{ ok: false, error: "messages_arr must be an array" };
+    }
+    let total = len(messages_arr);
+    let keep = num_floor(max_keep_recent);
+    if keep < 0 { keep = 0; }
+    if keep > total { keep = total; }
+
+    let orig_bytes = 0;
+    let i = 0;
+    while i < total {
+        orig_bytes = orig_bytes + _mem_msg_bytes(messages_arr[i]);
+        i = i + 1;
+    }
+
+    let older_count = total - keep;
+    if older_count <= 0 {
+        return map{
+            ok: true,
+            original_turns: total,
+            kept_recent: total,
+            summarized_turns: 0,
+            summary_text: "",
+            bullets: [],
+            preserved_entities: [],
+            preserved_numbers: [],
+            messages: messages_arr,
+            original_bytes: orig_bytes,
+            summarized_bytes: orig_bytes,
+            reduction_pct: 0.0
+        };
+    }
+
+    let ent_seen = map{};
+    let entities = [];
+    let num_seen = map{};
+    let numbers = [];
+    let dec_seen = map{};
+    let bullets = [];
+
+    i = 0;
+    while i < older_count {
+        let txt = _mem_extract_msg_text(messages_arr[i]);
+        let words = str_split(txt, " ");
+        let turn_ents = [];
+        let turn_nums = [];
+        let turn_decs = [];
+        let wi = 0;
+        while wi < len(words) {
+            let cw = _mem_clean_word(words[wi]);
+            if len(cw) > 0 {
+                let lo = str_lower(cw);
+                if _mem_has_digit(cw) {
+                    if not map_has(num_seen, cw) and len(numbers) < 24 {
+                        num_seen[cw] = true;
+                        push(numbers, cw);
+                    }
+                    if len(turn_nums) < 3 { push(turn_nums, cw); }
+                } elif _mem_is_entity_token(cw) {
+                    if not map_has(ent_seen, cw) and len(entities) < 24 {
+                        ent_seen[cw] = true;
+                        push(entities, cw);
+                    }
+                    if len(turn_ents) < 3 { push(turn_ents, cw); }
+                }
+                if _mem_is_decision_word(lo) and len(turn_decs) < 2 {
+                    push(turn_decs, lo);
+                }
+            }
+            wi = wi + 1;
+        }
+        // Build ultra-compact fact bullet for this turn if it carries signal
+        let fact_parts = [];
+        if len(turn_decs) > 0 { push(fact_parts, str_join(turn_decs, "/")); }
+        if len(turn_ents) > 0 { push(fact_parts, str_join(turn_ents, ",")); }
+        if len(turn_nums) > 0 { push(fact_parts, str_join(turn_nums, ",")); }
+        if len(fact_parts) > 0 {
+            let b_str = str_join(fact_parts, ":");
+            if not map_has(dec_seen, b_str) and len(bullets) < 12 {
+                dec_seen[b_str] = true;
+                push(bullets, "- " + b_str);
+            }
+        }
+        i = i + 1;
+    }
+
+    let summary_body = str_join(bullets, "; ");
+    if len(summary_body) == 0 {
+        summary_body = "- compressed " + str(older_count) + " older turns";
+    }
+    let summary_text = "[MEM_SUM turns=" + str(older_count) + "] " + summary_body;
+
+    let out_msgs = [map{ role: "system", content: summary_text }];
+    let ri = older_count;
+    while ri < total {
+        push(out_msgs, messages_arr[ri]);
+        ri = ri + 1;
+    }
+
+    let sum_bytes = 0;
+    let oi = 0;
+    while oi < len(out_msgs) {
+        sum_bytes = sum_bytes + _mem_msg_bytes(out_msgs[oi]);
+        oi = oi + 1;
+    }
+
+    let red_pct = 0.0;
+    if orig_bytes > 0 {
+        red_pct = ((orig_bytes - sum_bytes) * 100.0) / orig_bytes;
+    }
+
+    return map{
+        ok: true,
+        original_turns: total,
+        kept_recent: keep,
+        summarized_turns: older_count,
+        summary_text: summary_text,
+        bullets: bullets,
+        preserved_entities: entities,
+        preserved_numbers: numbers,
+        messages: out_msgs,
+        original_bytes: orig_bytes,
+        summarized_bytes: sum_bytes,
+        reduction_pct: red_pct
+    };
+}
+
+// ============================================================================
+// 4. Anti-Tamper RAPL Energy Validator
+// ============================================================================
+
+fn _rapl_path_is_sane(p) {
+    if not is_string(p) or len(p) == 0 { return false; }
+    if not str_starts_with(p, "/sys/class/powercap/") { return false; }
+    if str_contains(p, "..") or str_contains(p, "//") or str_contains(p, " ") or str_contains(p, "\n") {
+        return false;
+    }
+    if not str_ends_with(p, "/energy_uj") { return false; }
+    return true;
+}
+
+fn rapl_validate_and_measure(opts = nil) {
+    let cfg: any = map{};
+    if is_map(opts) { cfg = opts; }
+    let path = str(map_get(cfg, "path", "/sys/class/powercap/intel-rapl:0/energy_uj"));
+    let is_sym = map_get(cfg, "is_symlink", false) == true;
+    let lat_ms = map_get(cfg, "lat_ms", 10.0);
+    if lat_ms <= 0.0 { lat_ms = 1.0; }
+    let max_tdp_w = map_get(cfg, "max_tdp_watts", 500.0);
+    if max_tdp_w <= 0.0 { max_tdp_w = 500.0; }
+    let est_w = map_get(cfg, "estimated_watts", 15.0);
+    let est_mj = est_w * lat_ms;
+
+    // 1) Symlink & sysfs path sanity check
+    if is_sym {
+        return map{
+            ok: true,
+            source: "RAPL_TAMPER_REJECTED_FALLBACK_EST",
+            tamper_flag: true,
+            tamper_reason: "symlink_rejected",
+            rapl_available: false,
+            path: path,
+            energy_mj: est_mj,
+            watts: est_w,
+            lat_ms: lat_ms,
+            max_tdp_watts: max_tdp_w
+        };
+    }
+    if not _rapl_path_is_sane(path) {
+        return map{
+            ok: true,
+            source: "RAPL_TAMPER_REJECTED_FALLBACK_EST",
+            tamper_flag: true,
+            tamper_reason: "invalid_sysfs_powercap_path",
+            rapl_available: false,
+            path: path,
+            energy_mj: est_mj,
+            watts: est_w,
+            lat_ms: lat_ms,
+            max_tdp_watts: max_tdp_w
+        };
+    }
+
+    // 2) Obtain start/end microjoule readings (supplied or live sysfs read)
+    let has_supplied = map_has(cfg, "start_uj") and map_has(cfg, "end_uj");
+    let start_uj = -1;
+    let end_uj = -1;
+    if has_supplied {
+        start_uj = cfg["start_uj"];
+        end_uj = cfg["end_uj"];
+    } else {
+        let raw1 = "";
+        let raw2 = "";
+        let read_ok = false;
+        try {
+            raw1 = fs_read(path);
+            raw2 = fs_read(path);
+            read_ok = true;
+        } catch e {
+            read_ok = false;
+        }
+        if not read_ok {
+            return map{
+                ok: true,
+                source: "ESTIMATED",
+                tamper_flag: false,
+                tamper_reason: "",
+                rapl_available: false,
+                path: path,
+                energy_mj: est_mj,
+                watts: est_w,
+                lat_ms: lat_ms,
+                max_tdp_watts: max_tdp_w
+            };
+        }
+        start_uj = _pbw2_parse_uint(raw1);
+        end_uj = _pbw2_parse_uint(raw2);
+        if start_uj < 0 or end_uj < 0 {
+            return map{
+                ok: true,
+                source: "RAPL_TAMPER_REJECTED_FALLBACK_EST",
+                tamper_flag: true,
+                tamper_reason: "corrupted_non_numeric_rapl_value",
+                rapl_available: false,
+                path: path,
+                energy_mj: est_mj,
+                watts: est_w,
+                lat_ms: lat_ms,
+                max_tdp_watts: max_tdp_w
+            };
+        }
+    }
+
+    // 3) Monotonicity & non-negative check
+    if start_uj < 0 or end_uj < 0 or end_uj < start_uj {
+        return map{
+            ok: true,
+            source: "RAPL_TAMPER_REJECTED_FALLBACK_EST",
+            tamper_flag: true,
+            tamper_reason: "non_monotonic_or_negative_counter",
+            rapl_available: false,
+            path: path,
+            energy_mj: est_mj,
+            watts: est_w,
+            lat_ms: lat_ms,
+            max_tdp_watts: max_tdp_w
+        };
+    }
+
+    // 4) Physical TDP plausibility bound (implied_watts <= 500 W)
+    let delta_uj = end_uj - start_uj;
+    let implied_w = delta_uj / (lat_ms * 1000.0);
+    if implied_w > max_tdp_w {
+        return map{
+            ok: true,
+            source: "RAPL_TAMPER_REJECTED_FALLBACK_EST",
+            tamper_flag: true,
+            tamper_reason: "tdp_plausibility_bound_exceeded",
+            rapl_available: false,
+            path: path,
+            delta_uj: delta_uj,
+            implied_watts: implied_w,
+            energy_mj: est_mj,
+            watts: est_w,
+            lat_ms: lat_ms,
+            max_tdp_watts: max_tdp_w
+        };
+    }
+
+    return map{
+        ok: true,
+        source: "RAPL_HW",
+        tamper_flag: false,
+        tamper_reason: "",
+        rapl_available: true,
+        path: path,
+        delta_uj: delta_uj,
+        energy_mj: delta_uj / 1000.0,
+        watts: implied_w,
+        lat_ms: lat_ms,
+        max_tdp_watts: max_tdp_w
+    };
+}
+
+// ============================================================================
+// 5. Future Hardware Class 7-9 Codecs & Simulators (Honest Software Implementations)
+// ============================================================================
+
+// ---- Class 9: Biological / DNA Quaternary Codec (00->A, 01->C, 10->G, 11->T) ----
+
+fn dna_quaternary_encode_bytes(bytes_arr) {
+    let raw = _pbw2_to_byte_arr(bytes_arr);
+    let n = len(raw);
+    let parts = [];
+    let ca = 0;
+    let cc = 0;
+    let cg = 0;
+    let ct = 0;
+    let prev_b = -1;
+    let cur_run = 0;
+    let max_run = 0;
+
+    let i = 0;
+    while i < n {
+        let bv = raw[i];
+        let sh = 6;
+        while sh >= 0 {
+            let pair = bit_and(bit_shr(bv, sh), 3);
+            push(parts, _PBW2_DNA_BASES[pair]);
+            if pair == 0 { ca = ca + 1; }
+            elif pair == 1 { cc = cc + 1; }
+            elif pair == 2 { cg = cg + 1; }
+            else { ct = ct + 1; }
+            if pair == prev_b {
+                cur_run = cur_run + 1;
+            } else {
+                prev_b = pair;
+                cur_run = 1;
+            }
+            if cur_run > max_run { max_run = cur_run; }
+            sh = sh - 2;
+        }
+        i = i + 1;
+    }
+
+    let dna_str = str_join(parts, "");
+    let total_bases = n * 4;
+    let gc_pct = 0.0;
+    if total_bases > 0 {
+        gc_pct = ((cg + cc) * 100.0) / total_bases;
+    }
+    let gc_bal = gc_pct >= 35.0 and gc_pct <= 65.0;
+    let orig_sha = sha256(pbw2_bytes_to_hex(raw));
+
+    return map{
+        ok: true,
+        hardware_class: 9,
+        execution_mode: "DNA_QUATERNARY_SW_CODEC",
+        dna: dna_str,
+        base_count: total_bases,
+        original_bytes: n,
+        bits_per_base: 2.0,
+        gc_content_pct: gc_pct,
+        gc_balanced: gc_bal,
+        max_homopolymer: max_run,
+        counts: map{ A: ca, C: cc, G: cg, T: ct },
+        sha256: orig_sha
+    };
+}
+
+fn _dna_base_to_bits(ch) {
+    if ch == 65 or ch == 97 { return 0; }
+    if ch == 67 or ch == 99 { return 1; }
+    if ch == 71 or ch == 103 { return 2; }
+    if ch == 84 or ch == 116 { return 3; }
+    return -1;
+}
+
+fn dna_quaternary_decode_bytes(dna_input) {
+    let dna_str = "";
+    let expected_sha = "";
+    if is_map(dna_input) and map_has(dna_input, "dna") {
+        dna_str = str(dna_input["dna"]);
+        expected_sha = map_get(dna_input, "sha256", "");
+    } elif is_string(dna_input) {
+        dna_str = dna_input;
+    } else {
+        return map{ ok: false, verified: false, bytes: [], error: "expected DNA string or encoded map" };
+    }
+
+    let dn = len(dna_str);
+    if num_mod(dn, 4) != 0 {
+        return map{ ok: false, verified: false, bytes: [], error: "DNA base length must be multiple of 4" };
+    }
+
+    let out = [];
+    let i = 0;
+    while i < dn {
+        let p0 = _dna_base_to_bits(str_char_code_at(dna_str, i));
+        let p1 = _dna_base_to_bits(str_char_code_at(dna_str, i + 1));
+        let p2 = _dna_base_to_bits(str_char_code_at(dna_str, i + 2));
+        let p3 = _dna_base_to_bits(str_char_code_at(dna_str, i + 3));
+        if p0 < 0 or p1 < 0 or p2 < 0 or p3 < 0 {
+            return map{ ok: false, verified: false, bytes: [], error: "invalid nucleobase character in DNA stream" };
+        }
+        let bv = p0 * 64 + p1 * 16 + p2 * 4 + p3;
+        push(out, bv);
+        i = i + 4;
+    }
+
+    let got_sha = sha256(pbw2_bytes_to_hex(out));
+    if len(expected_sha) == 64 and got_sha != expected_sha {
+        return map{ ok: false, verified: false, bytes: [], error: "DNA SHA-256 mismatch (mutation detected)" };
+    }
+
+    return map{
+        ok: true,
+        verified: true,
+        bytes: out,
+        byte_count: len(out),
+        sha256: got_sha,
+        error: ""
+    };
+}
+
+// ---- Class 7: Neuromorphic Spike-Train Codec (Honest LIF Rate Coding) ----
+
+fn snn_encode_rate_spikes(values_arr, steps = 8) {
+    let vals = _pbw2_to_num_arr(values_arr);
+    let n = len(vals);
+    let st = num_floor(steps);
+    if n == 0 or st < 1 or st > 256 {
+        return map{ ok: false, error: "values_arr must be non-empty and steps in 1..256" };
+    }
+
+    let vmin = vals[0];
+    let vmax = vals[0];
+    let i = 1;
+    while i < n {
+        if vals[i] < vmin { vmin = vals[i]; }
+        if vals[i] > vmax { vmax = vals[i]; }
+        i = i + 1;
+    }
+
+    let unit_range = vmin >= 0.0 and vmax <= 1.0;
+    let lo = vmin;
+    let hi = vmax;
+    if unit_range {
+        lo = 0.0;
+        hi = 1.0;
+    }
+    let span = hi - lo;
+
+    let trains = [];
+    let total_spikes = 0;
+    i = 0;
+    while i < n {
+        let rate = 0.0;
+        if span > 0.0 {
+            rate = (vals[i] - lo) / span;
+        }
+        if rate < 0.0 { rate = 0.0; }
+        if rate > 1.0 { rate = 1.0; }
+
+        // Deterministic Integrate-and-Fire neuron (centered phase v_mem = 0.5 for exact nearest-rate coding)
+        let v_mem = 0.5;
+        let train = [];
+        let t = 0;
+        while t < st {
+            v_mem = v_mem + rate;
+            if v_mem >= 1.0 {
+                push(train, 1);
+                v_mem = v_mem - 1.0;
+                total_spikes = total_spikes + 1;
+            } else {
+                push(train, 0);
+            }
+            t = t + 1;
+        }
+        push(trains, train);
+        i = i + 1;
+    }
+
+    let total_slots = n * st;
+    let sparsity_pct = ((total_slots - total_spikes) * 100.0) / total_slots;
+
+    return map{
+        ok: true,
+        hardware_class: 7,
+        execution_mode: "NEUROMORPHIC_LIF_SW_SIM",
+        steps: st,
+        neuron_count: n,
+        v_min: lo,
+        v_max: hi,
+        trains: trains,
+        total_spikes: total_spikes,
+        sparsity_pct: sparsity_pct
+    };
+}
+
+fn snn_decode_rate_spikes(trains_or_map) {
+    let trains = [];
+    let lo = 0.0;
+    let hi = 1.0;
+    if is_map(trains_or_map) and map_has(trains_or_map, "trains") {
+        trains = trains_or_map["trains"];
+        lo = map_get(trains_or_map, "v_min", 0.0);
+        hi = map_get(trains_or_map, "v_max", 1.0);
+    } elif is_array(trains_or_map) {
+        trains = trains_or_map;
+    } else {
+        return map{ ok: false, values: [], rates: [], error: "invalid spike trains input" };
+    }
+
+    let n = len(trains);
+    if n == 0 {
+        return map{ ok: false, values: [], rates: [], error: "empty spike trains" };
+    }
+    let span = hi - lo;
+    let rates = [];
+    let vals = [];
+    let steps = 0;
+    let i = 0;
+    while i < n {
+        let tr = trains[i];
+        let st = len(tr);
+        if i == 0 { steps = st; }
+        let sp = 0;
+        let t = 0;
+        while t < st {
+            if tr[t] != 0 { sp = sp + 1; }
+            t = t + 1;
+        }
+        let r = 0.0;
+        if st > 0 { r = sp / (st * 1.0); }
+        push(rates, r);
+        push(vals, lo + r * span);
+        i = i + 1;
+    }
+
+    return map{
+        ok: true,
+        neuron_count: n,
+        steps: steps,
+        rates: rates,
+        values: vals
+    };
+}
+
+// ---- Class 8: Quantum QPU OpenQASM 3.0 Circuit Emitter (Honest Emit-Only) ----
+
+fn qpu_emit_qasm3_bell_or_ghz(qubits = 2) {
+    let q = num_floor(qubits);
+    if q < 2 or q > 64 or q != qubits {
+        return map{ ok: false, error: "qubits must be integer in 2..64" };
+    }
+    let ctype = "BELL_PHI_PLUS";
+    if q > 2 {
+        ctype = "GHZ_" + str(q);
+    }
+    let lines = [
+        "OPENQASM 3.0;",
+        "include \"stdgates.inc\";",
+        "qubit[" + str(q) + "] q;",
+        "bit[" + str(q) + "] c;",
+        "h q[0];"
+    ];
+    let i = 0;
+    while i < q - 1 {
+        push(lines, "cx q[" + str(i) + "], q[" + str(i + 1) + "];");
+        i = i + 1;
+    }
+    push(lines, "c = measure q;");
+    let qasm_str = str_join(lines, "\n") + "\n";
+
+    return map{
+        ok: true,
+        hardware_class: 8,
+        execution_mode: "QPU_CIRCUIT_EMIT_ONLY",
+        hardware_executed: false,
+        qasm_version: "3.0",
+        circuit_type: ctype,
+        qubits: q,
+        gate_count: q,
+        depth: q,
+        qasm3: qasm_str,
+        sha256: sha256(qasm_str)
+    };
+}
+
+// ============================================================================
+// Exports
+// ============================================================================
+
+export PBW_V2_VERSION;
+export pbw2_compress_bytes;
+export pbw2_decompress_bytes;
+export pbw2_bytes_to_hex;
+export pbw2_hex_to_bytes;
+export pbw2_convert_repr;
+export pbw2_ram_store_new;
+export pbw2_ram_put;
+export pbw2_ram_get;
+export pbw2_ram_stats;
+export nary_quantize;
+export nary_dequantize;
+export nary_pack_compressed;
+export nary_unpack_compressed;
+export tensor_nd_new;
+export tensor_nd_get;
+export tensor_nd_set;
+export tensor_nd_reshape;
+export vec_embed_nd;
+export vec_cosine_nd;
+export gate_controller_new;
+export gate_set_state;
+export gate_auto_optimize;
+export mem_summarize_context;
+export rapl_validate_and_measure;
+export dna_quaternary_encode_bytes;
+export dna_quaternary_decode_bytes;
+export snn_encode_rate_spikes;
+export snn_decode_rate_spikes;
+export qpu_emit_qasm3_bell_or_ghz;

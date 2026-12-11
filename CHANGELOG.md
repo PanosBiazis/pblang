@@ -1,3 +1,14 @@
+## [5.17.0] - 2026-12-11
+
+### Added (100% Pure `PBLang` `.sapp` — Zero New C Feature Logic)
+- **Sovereign `PBW v2` On-the-Fly Compression, Adaptive N-ary/ND, Smart Model Gate, Anti-Tamper RAPL & Future HW Class 7–9 Codecs (`stdlib/ai/sovereign_pbw_v2_nary_compress.sapp`, `0` imports, `36/36 PASS`)**:
+  - `PBZ2` Zero-Run + RLE + LZ77-Lite + CRC32 + SHA-256 on-the-fly RAM & disk compression (`4.35×` sparse weights, `10.75×` structured blocks, `93.5%` / `15.41×` in-RAM compressed store savings, `87.9×` Base-3+PBZ2 ternary vs f64, 1-bit tamper rejection) + lossless Binary ↔ Hex ↔ Nibble-Hex conversions.
+  - Adaptive N-ary quantization ($N \in \{2,3,4,5,8,16,256\}$), arbitrary `ND` tensors (`[d0..dk]`), and universal any-language UTF-8 `ND` embeddings (`0` UNK across 10+ script families).
+  - Smart Dynamic Subsystem/Expert/Layer Gate (`ACTIVE / COMPRESSED_RAM / SLEEP_DISK / DISABLED`, protecting `pbruler`, saving `12.4 MB` on `16.9 MB` budget) + Memory Pressure Auto-Summarizer (`74.9%` context byte reduction).
+  - Anti-Tamper RAPL validator (rejects path traversal, symlinks, rollbacks & `> 500 W` spoofed spikes).
+  - Honest Class 7–9 software codecs: Biological DNA quaternary (`A/C/G/T`) lossless storage codec, Neuromorphic LIF spike codec & Quantum OpenQASM 3.0 emitter.
+- **Stage-4 Zero-C `v5.17.0-stage4-pure` (`167,669 B` static ELF64, `9/9 PASS`)**, `tools/pbdoctor.sapp` (`5.17.0`), and full `36`-asset Universal Release (`23/23` emulated verify PASS).
+
 ## [5.16.0] - 2026-12-11
 
 ### Added (100% Pure `PBLang` `.sapp` — Zero New C Feature Logic)
