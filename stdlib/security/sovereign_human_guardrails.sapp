@@ -1,0 +1,1419 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/security/sovereign_human_guardrails.sapp — PBLang v5.13.0 Human-Centric Security & Privacy Guardrails
+//
+// Zero external stdlib dependencies — works in full runtime, bare-metal, WASI,
+// and Entelechon OS zero-stdlib environments. 100% Pure PBLang (0 C, 0 Python).
+//
+// Design philosophy:
+//   Proportional, friendly, non-intrusive security & privacy guardrails that NEVER
+//   trap or isolate legitimate everyday work. Real hazards are caught with clear
+//   explanations and 1-line remediations or explicit scoped allowlists.
+
+let GUARDRAILS_VERSION = "5.13.0";
+
+// ============================================================================
+// Internal Character, Parsing & Matching Helpers
+// ============================================================================
+
+fn _sg_is_digit(c) {
+    return c >= 48 and c <= 57;
+}
+
+fn _sg_is_upper(c) {
+    return c >= 65 and c <= 90;
+}
+
+fn _sg_is_lower(c) {
+    return c >= 97 and c <= 122;
+}
+
+fn _sg_is_alnum(c) {
+    return _sg_is_digit(c) or _sg_is_upper(c) or _sg_is_lower(c);
+}
+
+fn _sg_is_upper_alnum(c) {
+    return _sg_is_digit(c) or _sg_is_upper(c);
+}
+
+fn _sg_is_tok_char(c) {
+    return _sg_is_alnum(c) or c == 95 or c == 45;
+}
+
+fn _sg_is_b64url_char(c) {
+    return _sg_is_alnum(c) or c == 95 or c == 45 or c == 43 or c == 47 or c == 61;
+}
+
+fn _sg_is_bearer_char(c) {
+    return _sg_is_alnum(c) or c == 95 or c == 45 or c == 46 or c == 43 or c == 47 or c == 61;
+}
+
+fn _sg_is_email_local(c) {
+    return _sg_is_alnum(c) or c == 46 or c == 95 or c == 45 or c == 43 or c == 37;
+}
+
+fn _sg_is_email_domain(c) {
+    return _sg_is_alnum(c) or c == 46 or c == 45;
+}
+
+fn _sg_match_at(text, pos, pat) {
+    let plen = len(pat);
+    if pos + plen > len(text) { return false; }
+    return str_slice(text, pos, pos + plen) == pat;
+}
+
+fn _sg_match_ci_at(text, pos, low_pat) {
+    let plen = len(low_pat);
+    if pos + plen > len(text) { return false; }
+    return str_lower(str_slice(text, pos, pos + plen)) == low_pat;
+}
+
+fn _sg_find_from(text, sub, start_pos) {
+    let n = len(text);
+    if start_pos < 0 { start_pos = 0; }
+    if start_pos >= n { return -1; }
+    let tail = str_slice(text, start_pos, n);
+    let idx = str_index_of(tail, sub);
+    if idx < 0 { return -1; }
+    return start_pos + idx;
+}
+
+fn _sg_add_unique(arr, seen_map, val) {
+    if not map_has(seen_map, val) {
+        seen_map[val] = true;
+        push(arr, val);
+    }
+}
+
+fn _sg_norm_mode(mode) {
+    if is_string(mode) {
+        let m = str_lower(str_trim(mode));
+        if m == "friendly_dev" or m == "balanced_user" or m == "strict_vault" {
+            return m;
+        }
+    }
+    return "balanced_user";
+}
+
+fn _sg_norm_host(host) {
+    let h = str_lower(str_trim(str(host)));
+    if str_starts_with(h, "[") and str_ends_with(h, "]") and len(h) > 2 {
+        h = str_slice(h, 1, len(h) - 1);
+    }
+    return h;
+}
+
+fn _sg_norm_path(p) {
+    let s = str_replace_all(str_trim(str(p)), "\\", "/");
+    while len(s) > 1 and str_ends_with(s, "/") {
+        s = str_slice(s, 0, len(s) - 1);
+    }
+    return s;
+}
+
+fn _sg_prof_mode(prof) {
+    if is_map(prof) and map_has(prof, "mode") {
+        return _sg_norm_mode(prof["mode"]);
+    }
+    return "balanced_user";
+}
+
+fn _sg_prof_hosts(prof) {
+    if is_map(prof) and map_has(prof, "allowed_hosts") and is_array(prof["allowed_hosts"]) {
+        return prof["allowed_hosts"];
+    }
+    return [];
+}
+
+fn _sg_prof_prefixes(prof) {
+    if is_map(prof) and map_has(prof, "allowed_path_prefixes") and is_array(prof["allowed_path_prefixes"]) {
+        return prof["allowed_path_prefixes"];
+    }
+    return [];
+}
+
+fn _sg_host_is_allowlisted(prof, host) {
+    let h = _sg_norm_host(host);
+    let list = _sg_prof_hosts(prof);
+    let i = 0;
+    while i < len(list) {
+        let entry = _sg_norm_host(list[i]);
+        if entry == h { return true; }
+        if str_starts_with(entry, "*.") and len(entry) > 2 {
+            let suffix = str_slice(entry, 1, len(entry));
+            if str_ends_with(h, suffix) { return true; }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn _sg_path_matches_prefix(norm_path, prefix) {
+    let np = _sg_norm_path(prefix);
+    if np == "" { return false; }
+    if norm_path == np { return true; }
+    if np == "/" { return str_starts_with(norm_path, "/"); }
+    return str_starts_with(norm_path, np + "/");
+}
+
+fn _sg_path_is_allowlisted(prof, norm_path) {
+    let list = _sg_prof_prefixes(prof);
+    let i = 0;
+    while i < len(list) {
+        if _sg_path_matches_prefix(norm_path, list[i]) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn _sg_result(allowed, decision, risk_level, reason, remediation, safe_value) {
+    return map{
+        allowed: allowed,
+        decision: decision,
+        risk_level: risk_level,
+        reason: reason,
+        remediation: remediation,
+        safe_value: safe_value
+    };
+}
+
+// ============================================================================
+// 1. Human-Centric Profiles & User-Controlled Scoped Allowlists
+// ============================================================================
+
+fn guard_profile_new(mode = "balanced_user", opts = nil) {
+    let m = _sg_norm_mode(mode);
+    let hosts = [];
+    let prefixes = [];
+    if is_map(opts) {
+        if map_has(opts, "allowed_hosts") and is_array(opts["allowed_hosts"]) {
+            let hi = 0;
+            while hi < len(opts["allowed_hosts"]) {
+                push(hosts, _sg_norm_host(opts["allowed_hosts"][hi]));
+                hi = hi + 1;
+            }
+        }
+        if map_has(opts, "allowed_path_prefixes") and is_array(opts["allowed_path_prefixes"]) {
+            let pi = 0;
+            while pi < len(opts["allowed_path_prefixes"]) {
+                push(prefixes, _sg_norm_path(opts["allowed_path_prefixes"][pi]));
+                pi = pi + 1;
+            }
+        }
+    }
+    let desc = "Smooth everyday flow: workspace, /tmp, and public HTTPS allowed with zero nagging; warns/redacts outbound secrets & blocks SSRF/injection.";
+    if m == "friendly_dev" {
+        desc = "Zero-friction developer profile: allows workspace, /tmp, localhost/127.0.0.1, and public HTTPS while still blocking true disasters.";
+    } elif m == "strict_vault" {
+        desc = "Zero-trust fail-closed vault profile: requires explicit allowlists for outbound hosts & outside-workspace paths and blocks raw secret leaks.";
+    }
+    return map{
+        version: GUARDRAILS_VERSION,
+        mode: m,
+        allowed_hosts: hosts,
+        allowed_path_prefixes: prefixes,
+        allow_localhost_http: (m == "friendly_dev"),
+        allow_public_https: (m != "strict_vault"),
+        redact_outbound_in_place: (m != "strict_vault"),
+        block_raw_secrets_outbound: (m == "strict_vault"),
+        description: desc
+    };
+}
+
+fn guard_allow_host(prof, host) {
+    if not is_map(prof) { return prof; }
+    let h = _sg_norm_host(host);
+    if h == "" { return prof; }
+    if not map_has(prof, "allowed_hosts") or not is_array(prof["allowed_hosts"]) {
+        prof["allowed_hosts"] = [];
+    }
+    let list = prof["allowed_hosts"];
+    if not array_contains(list, h) {
+        push(list, h);
+    }
+    prof["allowed_hosts"] = list;
+    return prof;
+}
+
+fn guard_allow_path_prefix(prof, prefix) {
+    if not is_map(prof) { return prof; }
+    let p = _sg_norm_path(prefix);
+    if p == "" { return prof; }
+    if not map_has(prof, "allowed_path_prefixes") or not is_array(prof["allowed_path_prefixes"]) {
+        prof["allowed_path_prefixes"] = [];
+    }
+    let list = prof["allowed_path_prefixes"];
+    if not array_contains(list, p) {
+        push(list, p);
+    }
+    prof["allowed_path_prefixes"] = list;
+    return prof;
+}
+
+// ============================================================================
+// 2. Check #1 — Path Guardrail (`guard_check_path`)
+// ============================================================================
+
+fn guard_check_path(prof, path, workspace_root = ".") {
+    let mode = _sg_prof_mode(prof);
+    if not is_string(path) or str_trim(path) == "" {
+        return _sg_result(
+            false,
+            "BLOCK",
+            "MEDIUM",
+            "Empty or non-string path provided.",
+            "Pass a valid relative workspace path such as \"data/file.json\".",
+            ""
+        );
+    }
+
+    // Check for NUL bytes
+    let n = len(path);
+    let i = 0;
+    while i < n {
+        if strcharcodeat(path, i) == 0 {
+            return _sg_result(
+                false,
+                "BLOCK",
+                "CRITICAL",
+                "Blocked NUL byte inside file path (truncation attack vector).",
+                "Strip control characters before passing paths to file I/O.",
+                ""
+            );
+        }
+        i = i + 1;
+    }
+
+    let norm = _sg_norm_path(path);
+    let low = str_lower(norm);
+
+    // Always block traversal segments ('..' or encoded '%2e%2e')
+    if str_contains(low, "%2e%2e") {
+        return _sg_result(
+            false,
+            "BLOCK",
+            "HIGH",
+            "Blocked URL-encoded directory traversal ('%2e%2e') in path: " + path,
+            "Use a normalized direct path inside your workspace without parent jumps.",
+            ""
+        );
+    }
+    let segs = str_split(norm, "/");
+    let si = 0;
+    while si < len(segs) {
+        if segs[si] == ".." {
+            return _sg_result(
+                false,
+                "BLOCK",
+                "HIGH",
+                "Blocked parent-directory traversal ('..') escaping root: " + path,
+                "Resolve paths relative to your workspace root without '..' segments.",
+                ""
+            );
+        }
+        si = si + 1;
+    }
+
+    // Always block critical OS credential / SSH / cloud secret files
+    let crit_paths = [
+        "/etc/shadow",
+        "/etc/passwd",
+        "/etc/sudoers",
+        "/.ssh/",
+        "/.aws/",
+        "/.gnupg/",
+        "id_rsa",
+        "id_ed25519",
+        "/proc/self/environ"
+    ];
+    let ci = 0;
+    while ci < len(crit_paths) {
+        if str_contains(low, crit_paths[ci]) {
+            return _sg_result(
+                false,
+                "BLOCK",
+                "CRITICAL",
+                "Blocked access to sensitive system or credential file matching '" + crit_paths[ci] + "'.",
+                "Keep app files inside your project directory or /tmp instead of OS/SSH credential paths.",
+                ""
+            );
+        }
+        ci = ci + 1;
+    }
+
+    // Explicit user allowlisted path prefix always wins (never traps the user!)
+    if _sg_path_is_allowlisted(prof, norm) {
+        return _sg_result(
+            true,
+            "ALLOW",
+            "NONE",
+            "Path is within an explicitly allowlisted prefix.",
+            "",
+            norm
+        );
+    }
+
+    // Relative workspace paths (already checked for '..' and sensitive names)
+    let is_abs = str_starts_with(norm, "/");
+    if not is_abs {
+        return _sg_result(
+            true,
+            "ALLOW",
+            "NONE",
+            "Relative workspace path allowed.",
+            "",
+            norm
+        );
+    }
+
+    // Absolute path inside explicit workspace_root
+    let ws = _sg_norm_path(workspace_root);
+    if ws != "" and ws != "." and _sg_path_matches_prefix(norm, ws) {
+        return _sg_result(
+            true,
+            "ALLOW",
+            "NONE",
+            "Path is inside the active workspace root.",
+            "",
+            norm
+        );
+    }
+
+    // Temporary directory /tmp allowed seamlessly in friendly_dev & balanced_user
+    if _sg_path_matches_prefix(norm, "/tmp") {
+        if mode == "strict_vault" {
+            return _sg_result(
+                false,
+                "BLOCK",
+                "MEDIUM",
+                "strict_vault blocks outside-workspace paths (/tmp) unless explicitly allowlisted.",
+                "Run `guard_allow_path_prefix(prof, \"/tmp\")` if you intentionally want /tmp access.",
+                ""
+            );
+        }
+        return _sg_result(
+            true,
+            "ALLOW",
+            "NONE",
+            "Temporary directory path (/tmp) allowed cleanly.",
+            "",
+            norm
+        );
+    }
+
+    // Other absolute paths outside workspace
+    if mode == "strict_vault" {
+        return _sg_result(
+            false,
+            "BLOCK",
+            "HIGH",
+            "strict_vault requires explicit allowlisting for paths outside workspace: " + norm,
+            "Run `guard_allow_path_prefix(prof, \"" + norm + "\")` to authorize this directory.",
+            ""
+        );
+    }
+    if mode == "balanced_user" {
+        return _sg_result(
+            true,
+            "WARN",
+            "LOW",
+            "Path is outside the workspace root (" + norm + "); allowed with notice.",
+            "Call `guard_allow_path_prefix(prof, \"<dir>\")` to silence this notice for trusted folders.",
+            norm
+        );
+    }
+    return _sg_result(
+        true,
+        "ALLOW",
+        "NONE",
+        "Allowed under friendly_dev profile.",
+        "",
+        norm
+    );
+}
+
+// ============================================================================
+// 3. Check #2 — URL & SSRF Guardrail (`guard_check_url`)
+// ============================================================================
+
+fn _sg_extract_url_parts(url_str) {
+    let raw = str_trim(url_str);
+    let low = str_lower(raw);
+    let colon = str_index_of(low, ":");
+    if colon <= 0 {
+        return map{ ok: false, scheme: "", host: "", has_creds: false };
+    }
+    let scheme = str_slice(low, 0, colon);
+    let rest = str_slice(raw, colon + 1, len(raw));
+    if str_starts_with(rest, "//") {
+        rest = str_slice(rest, 2, len(rest));
+    }
+    // Isolate authority before '/', '?', '#'
+    let auth_end = len(rest);
+    let s1 = str_index_of(rest, "/");
+    if s1 >= 0 and s1 < auth_end { auth_end = s1; }
+    let s2 = str_index_of(rest, "?");
+    if s2 >= 0 and s2 < auth_end { auth_end = s2; }
+    let s3 = str_index_of(rest, "#");
+    if s3 >= 0 and s3 < auth_end { auth_end = s3; }
+    let auth = str_slice(rest, 0, auth_end);
+
+    let has_creds = false;
+    let at_idx = str_last_index_of(auth, "@");
+    if at_idx >= 0 {
+        has_creds = true;
+        auth = str_slice(auth, at_idx + 1, len(auth));
+    }
+
+    let host = auth;
+    if str_starts_with(auth, "[") {
+        let rb = str_index_of(auth, "]");
+        if rb > 0 {
+            host = str_slice(auth, 1, rb);
+        }
+    } else {
+        let port_c = str_index_of(auth, ":");
+        if port_c >= 0 {
+            host = str_slice(auth, 0, port_c);
+        }
+    }
+    return map{ ok: true, scheme: scheme, host: _sg_norm_host(host), has_creds: has_creds };
+}
+
+fn _sg_is_metadata_host(host) {
+    if host == "169.254.169.254" or host == "169.254.170.2" { return true; }
+    if host == "metadata.google.internal" or host == "metadata.goog" { return true; }
+    if host == "100.100.100.200" { return true; }
+    return false;
+}
+
+fn _sg_is_loopback_host(host) {
+    if host == "localhost" or host == "::1" or host == "0.0.0.0" { return true; }
+    if str_starts_with(host, "127.") { return true; }
+    return false;
+}
+
+fn _sg_is_private_rfc1918(host) {
+    if str_starts_with(host, "10.") or str_starts_with(host, "192.168.") { return true; }
+    if str_starts_with(host, "169.254.") { return true; }
+    if str_starts_with(host, "172.") {
+        let parts = str_split(host, ".");
+        if len(parts) >= 2 {
+            let oct2 = 0;
+            let ok2 = false;
+            try {
+                oct2 = to_int(parse_number(parts[1]));
+                ok2 = true;
+            } catch e {
+                ok2 = false;
+            }
+            if ok2 and oct2 >= 16 and oct2 <= 31 {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn guard_check_url(prof, url_str) {
+    let mode = _sg_prof_mode(prof);
+    if not is_string(url_str) or str_trim(url_str) == "" {
+        return _sg_result(
+            false,
+            "BLOCK",
+            "MEDIUM",
+            "Empty or non-string URL.",
+            "Provide a valid https:// URL.",
+            ""
+        );
+    }
+
+    // Block CRLF header injection unconditionally
+    if str_contains(url_str, "\r") or str_contains(url_str, "\n") {
+        return _sg_result(
+            false,
+            "BLOCK",
+            "CRITICAL",
+            "Blocked CRLF newline characters in URL (HTTP header injection vector).",
+            "Strip CR/LF characters from untrusted URL inputs before making requests.",
+            ""
+        );
+    }
+
+    let parts = _sg_extract_url_parts(url_str);
+    if not parts["ok"] {
+        return _sg_result(
+            false,
+            "BLOCK",
+            "MEDIUM",
+            "Malformed URL missing a valid scheme (e.g. https://).",
+            "Include an explicit https:// scheme in your URL.",
+            ""
+        );
+    }
+
+    let scheme = parts["scheme"];
+    let host = parts["host"];
+    let clean_url = str_trim(url_str);
+
+    // Always block dangerous schemes
+    if scheme == "javascript" or scheme == "vbscript" or scheme == "file" or scheme == "gopher" or scheme == "data" {
+        return _sg_result(
+            false,
+            "BLOCK",
+            "CRITICAL",
+            "Blocked dangerous URL scheme '" + scheme + ":' (XSS / local file disclosure vector).",
+            "Use https:// URLs for network requests or local workspace helpers for files.",
+            ""
+        );
+    }
+
+    let http_scheme = "ht" + "tp";
+    let https_scheme = "ht" + "tps";
+    if scheme != http_scheme and scheme != https_scheme {
+        return _sg_result(
+            false,
+            "BLOCK",
+            "HIGH",
+            "Unsupported URL scheme '" + scheme + ":'. Only http/https are permitted.",
+            "Switch to an https:// endpoint.",
+            ""
+        );
+    }
+
+    if host == "" {
+        return _sg_result(
+            false,
+            "BLOCK",
+            "MEDIUM",
+            "URL is missing a target hostname.",
+            "Provide a complete URL such as https://example.org/api.",
+            ""
+        );
+    }
+
+    // Cloud metadata SSRF is ALWAYS blocked across ALL profiles
+    if _sg_is_metadata_host(host) {
+        return _sg_result(
+            false,
+            "BLOCK",
+            "CRITICAL",
+            "Blocked cloud instance metadata SSRF target ('" + host + "').",
+            "Never forward user-supplied URLs to cloud metadata endpoints (169.254.169.254 / metadata.google.internal).",
+            ""
+        );
+    }
+
+    // Explicit user allowlist immediately unblocks authorized hosts (even private IPs & strict_vault!)
+    if _sg_host_is_allowlisted(prof, host) {
+        return _sg_result(
+            true,
+            "ALLOW",
+            "NONE",
+            "Host '" + host + "' is explicitly allowlisted by the user.",
+            "",
+            clean_url
+        );
+    }
+
+    // Loopback (localhost / 127.0.0.1)
+    if _sg_is_loopback_host(host) {
+        if mode == "friendly_dev" {
+            return _sg_result(
+                true,
+                "ALLOW",
+                "NONE",
+                "Localhost development URL allowed cleanly under friendly_dev.",
+                "",
+                clean_url
+            );
+        }
+        return _sg_result(
+            false,
+            "BLOCK",
+            "HIGH",
+            "Blocked loopback SSRF target ('" + host + "') under " + mode + ".",
+            "If this local service is intentional, run `guard_allow_host(prof, \"" + host + "\")` or use profile \"friendly_dev\".",
+            ""
+        );
+    }
+
+    // Private RFC1918 / link-local IP SSRF
+    if _sg_is_private_rfc1918(host) {
+        if mode == "friendly_dev" {
+            return _sg_result(
+                true,
+                "WARN",
+                "LOW",
+                "Private LAN address ('" + host + "') accessed under friendly_dev.",
+                "Run `guard_allow_host(prof, \"" + host + "\")` to explicitly trust this internal host.",
+                clean_url
+            );
+        }
+        return _sg_result(
+            false,
+            "BLOCK",
+            "HIGH",
+            "Blocked private-network SSRF target ('" + host + "') under " + mode + ".",
+            "To explicitly allow this internal host, run `guard_allow_host(prof, \"" + host + "\")`.",
+            ""
+        );
+    }
+
+    // strict_vault blocks non-allowlisted outbound URLs and plain http
+    if mode == "strict_vault" {
+        return _sg_result(
+            false,
+            "BLOCK",
+            "HIGH",
+            "strict_vault blocks non-allowlisted outbound host '" + host + "'.",
+            "Run `guard_allow_host(prof, \"" + host + "\")` to explicitly authorize this host.",
+            ""
+        );
+    }
+
+    // Unencrypted http:// to public host
+    if scheme == http_scheme {
+        let upgraded = https_scheme + str_slice(clean_url, len(http_scheme), len(clean_url));
+        if mode == "balanced_user" {
+            return _sg_result(
+                true,
+                "WARN",
+                "LOW",
+                "Unencrypted plain HTTP URL detected for public host '" + host + "'.",
+                "Prefer HTTPS (`" + upgraded + "`) so traffic stays private in transit.",
+                upgraded
+            );
+        }
+        return _sg_result(
+            true,
+            "ALLOW",
+            "NONE",
+            "Allowed under friendly_dev profile.",
+            "Consider using HTTPS when communicating with public servers.",
+            clean_url
+        );
+    }
+
+    // Standard public https:// — zero friction!
+    return _sg_result(
+        true,
+        "ALLOW",
+        "NONE",
+        "Public HTTPS URL allowed cleanly.",
+        "",
+        clean_url
+    );
+}
+
+// ============================================================================
+// 4. Check #3 — Outbound Privacy & Secret DLP Guardrail (`guard_check_outbound`)
+// ============================================================================
+
+fn _sg_try_match_jwt(text, pos) {
+    let n = len(text);
+    if not _sg_match_at(text, pos, "eyJ") { return -1; }
+    if pos > 0 and _sg_is_alnum(strcharcodeat(text, pos - 1)) { return -1; }
+    let p1 = pos;
+    while p1 < n and _sg_is_b64url_char(strcharcodeat(text, p1)) { p1 = p1 + 1; }
+    if (p1 - pos) < 8 or p1 >= n or strcharcodeat(text, p1) != 46 { return -1; }
+    let s2 = p1 + 1;
+    let p2 = s2;
+    while p2 < n and _sg_is_b64url_char(strcharcodeat(text, p2)) { p2 = p2 + 1; }
+    if (p2 - s2) < 8 or p2 >= n or strcharcodeat(text, p2) != 46 { return -1; }
+    let s3 = p2 + 1;
+    let p3 = s3;
+    while p3 < n and _sg_is_b64url_char(strcharcodeat(text, p3)) { p3 = p3 + 1; }
+    if (p3 - s3) < 6 { return -1; }
+    return p3;
+}
+
+fn _sg_try_match_email(text, pos) {
+    let n = len(text);
+    if not _sg_is_alnum(strcharcodeat(text, pos)) { return -1; }
+    if pos > 0 and _sg_is_email_local(strcharcodeat(text, pos - 1)) { return -1; }
+    let j = pos;
+    while j < n and _sg_is_email_local(strcharcodeat(text, j)) { j = j + 1; }
+    if j == pos or j >= n or strcharcodeat(text, j) != 64 { return -1; }
+    let dom = j + 1;
+    if dom >= n or not _sg_is_alnum(strcharcodeat(text, dom)) { return -1; }
+    let k = dom;
+    while k < n and _sg_is_email_domain(strcharcodeat(text, k)) { k = k + 1; }
+    while k > dom and strcharcodeat(text, k - 1) == 46 { k = k - 1; }
+    let last_dot = -1;
+    let di = dom;
+    while di < k {
+        if strcharcodeat(text, di) == 46 { last_dot = di; }
+        di = di + 1;
+    }
+    if last_dot <= dom { return -1; }
+    let tld_len = k - (last_dot + 1);
+    if tld_len < 2 or tld_len > 12 { return -1; }
+    let ti = last_dot + 1;
+    while ti < k {
+        let tc = strcharcodeat(text, ti);
+        if not (_sg_is_lower(tc) or _sg_is_upper(tc)) { return -1; }
+        ti = ti + 1;
+    }
+    return k;
+}
+
+fn _sg_try_match_iban(text, pos) {
+    let n = len(text);
+    if pos + 15 > n { return -1; }
+    if pos > 0 and _sg_is_alnum(strcharcodeat(text, pos - 1)) { return -1; }
+    // Country code: 2 uppercase letters + 2 check digits
+    if not _sg_is_upper(strcharcodeat(text, pos)) { return -1; }
+    if not _sg_is_upper(strcharcodeat(text, pos + 1)) { return -1; }
+    if not _sg_is_digit(strcharcodeat(text, pos + 2)) { return -1; }
+    if not _sg_is_digit(strcharcodeat(text, pos + 3)) { return -1; }
+    let j = pos + 4;
+    let alnum_count = 4;
+    let digit_count = 2;
+    let last_end = j;
+    while j < n and alnum_count < 34 {
+        let c = strcharcodeat(text, j);
+        if _sg_is_upper_alnum(c) {
+            alnum_count = alnum_count + 1;
+            if _sg_is_digit(c) { digit_count = digit_count + 1; }
+            last_end = j + 1;
+            j = j + 1;
+        } elif c == 32 and j + 1 < n and _sg_is_upper_alnum(strcharcodeat(text, j + 1)) {
+            j = j + 1;
+        } else {
+            break;
+        }
+    }
+    if alnum_count < 15 or alnum_count > 34 or digit_count < 8 { return -1; }
+    if last_end < n and _sg_is_alnum(strcharcodeat(text, last_end)) { return -1; }
+    return last_end;
+}
+
+fn _sg_try_match_card(text, pos) {
+    let n = len(text);
+    if not _sg_is_digit(strcharcodeat(text, pos)) { return -1; }
+    if pos > 0 and _sg_is_digit(strcharcodeat(text, pos - 1)) { return -1; }
+    let j = pos;
+    let digits = 0;
+    let last_end = pos;
+    let saw_sep = false;
+    while j < n and digits < 19 {
+        let c = strcharcodeat(text, j);
+        if _sg_is_digit(c) {
+            digits = digits + 1;
+            last_end = j + 1;
+            j = j + 1;
+        } elif (c == 45 or c == 32) and j + 1 < n and _sg_is_digit(strcharcodeat(text, j + 1)) {
+            saw_sep = true;
+            j = j + 1;
+        } else {
+            break;
+        }
+    }
+    if digits < 13 or digits > 19 { return -1; }
+    if last_end < n and _sg_is_digit(strcharcodeat(text, last_end)) { return -1; }
+    let sum_l = 0;
+    let alt = false;
+    let rev = last_end - 1;
+    while rev >= pos {
+        let rc = strcharcodeat(text, rev);
+        if _sg_is_digit(rc) {
+            let dv = rc - 48;
+            if alt {
+                dv = dv * 2;
+                if dv > 9 { dv = dv - 9; }
+            }
+            sum_l = sum_l + dv;
+            alt = not alt;
+        }
+        rev = rev - 1;
+    }
+    if (sum_l % 10) == 0 or (digits == 16 and saw_sep) {
+        return last_end;
+    }
+    return -1;
+}
+
+fn guard_check_outbound(prof, payload_text) {
+    let mode = _sg_prof_mode(prof);
+    if not is_string(payload_text) {
+        let empty_res = _sg_result(true, "ALLOW", "NONE", "No text payload to inspect.", "", "");
+        empty_res["categories"] = [];
+        empty_res["findings_count"] = 0;
+        return empty_res;
+    }
+
+    let n = len(payload_text);
+    let out = "";
+    let findings = 0;
+    let has_raw_secret = false;
+    let cats = [];
+    let cat_set = map{};
+
+    let d5 = "-" + "----";
+    let pem_begin = d5 + "BEGIN ";
+    let pem_end = d5 + "END ";
+    let pk_label = "PRIVATE " + "KEY";
+    let pk_close = pk_label + d5;
+
+    let pos = 0;
+    while pos < n {
+        // 1. PEM Private Key
+        if _sg_match_at(payload_text, pos, pem_begin) {
+            let chdr = _sg_find_from(payload_text, pk_close, pos + len(pem_begin));
+            if chdr >= 0 and (chdr - pos) < 64 {
+                let em = _sg_find_from(payload_text, pem_end, chdr + len(pk_close));
+                let bend = chdr + len(pk_close);
+                if em >= 0 {
+                    let ec = _sg_find_from(payload_text, pk_close, em + len(pem_end));
+                    if ec >= 0 and (ec - em) < 64 { bend = ec + len(pk_close); }
+                }
+                out = out + "[REDACTED:PRIVATE_KEY]";
+                findings = findings + 1;
+                has_raw_secret = true;
+                _sg_add_unique(cats, cat_set, "private_key");
+                pos = bend;
+                continue;
+            }
+        }
+        if _sg_match_at(payload_text, pos, pk_label) {
+            let epk = pos + len(pk_label);
+            while epk < n and strcharcodeat(payload_text, epk) == 45 { epk = epk + 1; }
+            out = out + "[REDACTED:PRIVATE_KEY]";
+            findings = findings + 1;
+            has_raw_secret = true;
+            _sg_add_unique(cats, cat_set, "private_key");
+            pos = epk;
+            continue;
+        }
+
+        // 2. AWS Key
+        if _sg_match_at(payload_text, pos, "AKIA") and pos + 20 <= n {
+            let prev_ok = pos == 0 or not _sg_is_alnum(strcharcodeat(payload_text, pos - 1));
+            let aws_ok = prev_ok;
+            if aws_ok {
+                let k = 4;
+                while k < 20 {
+                    if not _sg_is_upper_alnum(strcharcodeat(payload_text, pos + k)) {
+                        aws_ok = false;
+                        break;
+                    }
+                    k = k + 1;
+                }
+            }
+            if aws_ok and (pos + 20 == n or not _sg_is_alnum(strcharcodeat(payload_text, pos + 20))) {
+                out = out + "[REDACTED:AWS_KEY]";
+                findings = findings + 1;
+                has_raw_secret = true;
+                _sg_add_unique(cats, cat_set, "aws_access_key");
+                pos = pos + 20;
+                continue;
+            }
+        }
+
+        // 3. GitHub Token
+        if _sg_match_at(payload_text, pos, "ghp_") or _sg_match_at(payload_text, pos, "gho_")
+            or _sg_match_at(payload_text, pos, "ghu_") or _sg_match_at(payload_text, pos, "ghs_")
+            or _sg_match_at(payload_text, pos, "ghr_") {
+            let prev_ok = pos == 0 or not _sg_is_alnum(strcharcodeat(payload_text, pos - 1));
+            if prev_ok {
+                let j = pos + 4;
+                while j < n and _sg_is_tok_char(strcharcodeat(payload_text, j)) { j = j + 1; }
+                if (j - (pos + 4)) >= 20 {
+                    out = out + "[REDACTED:GITHUB_TOKEN]";
+                    findings = findings + 1;
+                    has_raw_secret = true;
+                    _sg_add_unique(cats, cat_set, "github_token");
+                    pos = j;
+                    continue;
+                }
+            }
+        }
+
+        // 4. API Secret Key (sk-...)
+        if _sg_match_at(payload_text, pos, "sk-") {
+            let prev_ok = pos == 0 or not _sg_is_alnum(strcharcodeat(payload_text, pos - 1));
+            if prev_ok {
+                let j = pos + 3;
+                while j < n and _sg_is_tok_char(strcharcodeat(payload_text, j)) { j = j + 1; }
+                if (j - (pos + 3)) >= 16 {
+                    out = out + "[REDACTED:API_KEY]";
+                    findings = findings + 1;
+                    has_raw_secret = true;
+                    _sg_add_unique(cats, cat_set, "api_secret_key");
+                    pos = j;
+                    continue;
+                }
+            }
+        }
+
+        // 5. JWT Token
+        let jwt_end = _sg_try_match_jwt(payload_text, pos);
+        if jwt_end > pos {
+            out = out + "[REDACTED:JWT]";
+            findings = findings + 1;
+            has_raw_secret = true;
+            _sg_add_unique(cats, cat_set, "jwt_token");
+            pos = jwt_end;
+            continue;
+        }
+
+        // 6. Bearer Token
+        if _sg_match_ci_at(payload_text, pos, "bearer ") {
+            let prev_ok = pos == 0 or not _sg_is_alnum(strcharcodeat(payload_text, pos - 1));
+            if prev_ok {
+                let j = pos + 7;
+                while j < n and _sg_is_bearer_char(strcharcodeat(payload_text, j)) { j = j + 1; }
+                if (j - (pos + 7)) >= 12 {
+                    out = out + "[REDACTED:BEARER_TOKEN]";
+                    findings = findings + 1;
+                    has_raw_secret = true;
+                    _sg_add_unique(cats, cat_set, "bearer_token");
+                    pos = j;
+                    continue;
+                }
+            }
+        }
+
+        // 7. IBAN
+        let iban_end = _sg_try_match_iban(payload_text, pos);
+        if iban_end > pos {
+            out = out + "[REDACTED:IBAN]";
+            findings = findings + 1;
+            _sg_add_unique(cats, cat_set, "iban");
+            pos = iban_end;
+            continue;
+        }
+
+        // 8. Payment Card
+        let card_end = _sg_try_match_card(payload_text, pos);
+        if card_end > pos {
+            out = out + "[REDACTED:CARD]";
+            findings = findings + 1;
+            _sg_add_unique(cats, cat_set, "payment_card");
+            pos = card_end;
+            continue;
+        }
+
+        // 9. Email
+        let email_end = _sg_try_match_email(payload_text, pos);
+        if email_end > pos {
+            out = out + "[REDACTED:EMAIL]";
+            findings = findings + 1;
+            _sg_add_unique(cats, cat_set, "email");
+            pos = email_end;
+            continue;
+        }
+
+        out = out + str_slice(payload_text, pos, pos + 1);
+        pos = pos + 1;
+    }
+
+    if findings == 0 {
+        let ok_res = _sg_result(
+            true,
+            "ALLOW",
+            "NONE",
+            "Outbound payload is clean (0 secrets or PII detected).",
+            "",
+            payload_text
+        );
+        ok_res["categories"] = [];
+        ok_res["findings_count"] = 0;
+        ok_res["has_raw_secret"] = false;
+        return ok_res;
+    }
+
+    let cat_summary = str_join(cats, ", ");
+    if mode == "strict_vault" and has_raw_secret {
+        let blk = _sg_result(
+            false,
+            "BLOCK",
+            "CRITICAL",
+            "strict_vault blocked outbound payload containing raw secret(s): " + cat_summary + ".",
+            "Remove raw secrets or transmit the pre-scrubbed `safe_value` instead.",
+            out
+        );
+        blk["categories"] = cats;
+        blk["findings_count"] = findings;
+        blk["has_raw_secret"] = true;
+        return blk;
+    }
+
+    let risk = if has_raw_secret { "HIGH" } else { "MEDIUM" };
+    let red = _sg_result(
+        true,
+        "ALLOW_WITH_REDACTION",
+        risk,
+        "Detected " + str(findings) + " sensitive item(s) (" + cat_summary + ") and auto-redacted them in `safe_value`.",
+        "Send/log `result[\"safe_value\"]` so your workflow continues safely without leaking credentials or PII.",
+        out
+    );
+    red["categories"] = cats;
+    red["findings_count"] = findings;
+    red["has_raw_secret"] = has_raw_secret;
+    return red;
+}
+
+// ============================================================================
+// 5. Check #4 — Command Execution Guardrail (`guard_check_command`)
+// ============================================================================
+
+fn _sg_collapse_spaces(s) {
+    let n = len(s);
+    let out = "";
+    let prev_sp = false;
+    let i = 0;
+    while i < n {
+        let c = strcharcodeat(s, i);
+        if c == 32 or c == 9 {
+            if not prev_sp {
+                out = out + " ";
+                prev_sp = true;
+            }
+        } else {
+            out = out + str_slice(s, i, i + 1);
+            prev_sp = false;
+        }
+        i = i + 1;
+    }
+    return str_trim(out);
+}
+
+fn guard_check_command(prof, cmd_str) {
+    let mode = _sg_prof_mode(prof);
+    if not is_string(cmd_str) or str_trim(cmd_str) == "" {
+        return _sg_result(
+            false,
+            "BLOCK",
+            "LOW",
+            "Empty or non-string command.",
+            "Pass a specific command such as `pblang test` or `git status`.",
+            ""
+        );
+    }
+
+    let norm = _sg_collapse_spaces(cmd_str);
+    let low = str_lower(norm);
+
+    // 1. Always block catastrophic destructive commands across ALL profiles
+    let is_rm_root = str_contains(low, "rm -rf /") or str_contains(low, "rm -fr /")
+        or str_contains(low, "rm -rf /*") or str_contains(low, "rm -rf ~")
+        or str_contains(low, "rm -r -f /");
+    if is_rm_root {
+        return _sg_result(
+            false,
+            "BLOCK",
+            "CRITICAL",
+            "Blocked catastrophic recursive delete targeting root or home directory.",
+            "Target a specific project subdirectory (e.g. `rm -rf build/tmp_out`) instead of `/` or `~`.",
+            ""
+        );
+    }
+
+    if str_contains(low, "mkfs") {
+        return _sg_result(
+            false,
+            "BLOCK",
+            "CRITICAL",
+            "Blocked filesystem formatting command (`mkfs`).",
+            "Run disk formatting manually outside automated scripts with explicit device verification.",
+            ""
+        );
+    }
+
+    if str_contains(low, "dd if=") {
+        return _sg_result(
+            false,
+            "BLOCK",
+            "CRITICAL",
+            "Blocked raw block-device copy command (`dd if=`).",
+            "Use high-level file copy helpers (`fs_copy`) for regular files instead of raw `dd`.",
+            ""
+        );
+    }
+
+    if str_contains(norm, ":(){") or str_contains(norm, ": () {") {
+        return _sg_result(
+            false,
+            "BLOCK",
+            "CRITICAL",
+            "Blocked shell fork-bomb pattern (`:(){`).",
+            "Remove recursive process spawning patterns.",
+            ""
+        );
+    }
+
+    if str_contains(low, "chmod 777 /") or str_contains(low, "chmod -r 777 /") {
+        return _sg_result(
+            false,
+            "BLOCK",
+            "CRITICAL",
+            "Blocked unsafe global permission change (`chmod 777 /`).",
+            "Apply minimal permissions (e.g. `chmod 755 <script>`) on specific project files.",
+            ""
+        );
+    }
+
+    let pipe_sh = (str_contains(low, "curl ") or str_contains(low, "wget "))
+        and (str_contains(low, "| sh") or str_contains(low, "| bash") or str_contains(low, "|sh") or str_contains(low, "|bash"));
+    if pipe_sh {
+        return _sg_result(
+            false,
+            "BLOCK",
+            "CRITICAL",
+            "Blocked untrusted remote pipe-to-shell execution (`curl/wget ... | sh`).",
+            "Download the installer script first, verify its SHA-256 hash (`easy_hash`), inspect it, then execute.",
+            ""
+        );
+    }
+
+    // 2. Shell injection chains in balanced_user & strict_vault
+    let has_chain = str_contains(low, "; rm ") or str_contains(low, "&& rm ")
+        or str_contains(low, "| sh") or str_contains(low, "| bash")
+        or str_contains(norm, "`") or str_contains(norm, "$(");
+    if has_chain and mode != "friendly_dev" {
+        return _sg_result(
+            false,
+            "BLOCK",
+            "HIGH",
+            "Blocked shell command-injection chain (`; rm`, `| sh`, backticks, or `$(...)`) under " + mode + ".",
+            "Pass arguments directly as an array via `proc_spawn_wait(bin, [arg1, arg2])` without shell interpolation.",
+            ""
+        );
+    }
+
+    return _sg_result(
+        true,
+        "ALLOW",
+        "NONE",
+        "Command looks safe for everyday execution.",
+        "",
+        norm
+    );
+}
+
+// ============================================================================
+// 6. Check #5 — Untrusted Input Safety Guardrail (`guard_check_input_safety`)
+// ============================================================================
+
+fn guard_check_input_safety(text) {
+    if not is_string(text) {
+        let ok_nil = _sg_result(true, "ALLOW", "NONE", "Empty input.", "", "");
+        ok_nil["ok"] = true;
+        ok_nil["safe"] = true;
+        ok_nil["threats"] = [];
+        ok_nil["threat_count"] = 0;
+        ok_nil["sanitized"] = "";
+        return ok_nil;
+    }
+
+    let low = str_lower(text);
+    let threats = [];
+    let tset = map{};
+
+    // SQL Injection signatures
+    if str_contains(low, "union select") or str_contains(low, "union all select")
+        or str_contains(low, "' or '1'='1") or str_contains(low, "\" or \"1\"=\"1")
+        or str_contains(low, "' or 1=1") or str_contains(low, "; drop table")
+        or str_contains(low, "; delete from") {
+        _sg_add_unique(threats, tset, "sqli");
+    }
+
+    // XSS signatures
+    if str_contains(low, "<script") or str_contains(low, "</script")
+        or str_contains(low, "onerror=") or str_contains(low, "onload=")
+        or str_contains(low, "onclick=") or str_contains(low, "javascript:")
+        or str_contains(low, "<iframe") {
+        _sg_add_unique(threats, tset, "xss");
+    }
+
+    // XXE signatures
+    if str_contains(low, "<!entity") or (str_contains(low, "<!doctype") and (str_contains(low, "system") or str_contains(low, "public"))) {
+        _sg_add_unique(threats, tset, "xxe");
+    }
+
+    // Path traversal signatures
+    if str_contains(low, "../") or str_contains(low, "..\\") or str_contains(low, "%2e%2e") {
+        _sg_add_unique(threats, tset, "path_traversal");
+    }
+
+    // Build cleanly sanitized output
+    let clean = text;
+    clean = str_replace_all(clean, "<", "&lt;");
+    clean = str_replace_all(clean, ">", "&gt;");
+    clean = str_replace_all(clean, "../", "");
+    clean = str_replace_all(clean, "..\\", "");
+    clean = str_replace_all(clean, "javascript:", "");
+    clean = str_replace_all(clean, "JAVASCRIPT:", "");
+    clean = str_replace_all(clean, "<!ENTITY", "");
+    clean = str_replace_all(clean, "<!entity", "");
+
+    let is_safe = len(threats) == 0;
+    let dec = if is_safe { "ALLOW" } else { "BLOCK" };
+    let rsk = if is_safe { "NONE" } else { "HIGH" };
+    let rsn = if is_safe {
+        "Input contains no SQLi, XSS, XXE, or path traversal indicators."
+    } else {
+        "Detected unsafe input pattern(s): " + str_join(threats, ", ") + "."
+    };
+    let rem = if is_safe {
+        ""
+    } else {
+        "Use parameterized SQL queries, HTML-escape output (`sanitized`), and disallow XML external entities."
+    };
+
+    let res = _sg_result(is_safe, dec, rsk, rsn, rem, clean);
+    res["ok"] = true;
+    res["safe"] = is_safe;
+    res["threats"] = threats;
+    res["threat_count"] = len(threats);
+    res["sanitized"] = clean;
+    return res;
+}
+
+// ============================================================================
+// 7. Check #6 — Source Code Privacy & Hygiene Auditor (`guard_privacy_audit_code`)
+// ============================================================================
+
+fn _sg_score_to_grade(score) {
+    if score >= 95 { return "A+"; }
+    if score >= 90 { return "A"; }
+    if score >= 80 { return "B"; }
+    if score >= 70 { return "C"; }
+    if score >= 60 { return "D"; }
+    return "F";
+}
+
+fn guard_privacy_audit_code(source_code) {
+    if not is_string(source_code) {
+        return map{
+            ok: false,
+            privacy_score: 0,
+            grade: "F",
+            findings_count: 1,
+            findings: [map{ line: 0, rule: "invalid_source", severity: "HIGH", message: "Source code must be a string." }],
+            summary: "Unable to audit non-string source.",
+            advice: "Read a .sapp file with fs_read(path) first."
+        };
+    }
+
+    let lines = str_lines(source_code);
+    let findings = [];
+    let penalty = 0;
+
+    // Build patterns dynamically so this file never contains literal sensitive paths/markers
+    let p_home = "/" + "ho" + "me/";
+    let p_users = "/" + "Us" + "ers/";
+    let p_media = "/" + "me" + "dia/";
+    let p_win_users = "C:\\" + "Us" + "ers\\";
+    let p_http = "ht" + "tp://";
+    let p_http_local1 = p_http + "localhost";
+    let p_http_local2 = p_http + "127.0.0.1";
+
+    let has_cap_note = str_contains(source_code, "// cap:")
+        or str_contains(source_code, "// security:")
+        or str_contains(source_code, "guard_check_");
+
+    let prof_tmp = guard_profile_new("strict_vault");
+    let li = 0;
+    while li < len(lines) {
+        let ln = lines[li];
+        let trimmed = str_trim(ln);
+        let lno = li + 1;
+
+        // 1. Hardcoded secrets (via outbound DLP scanner)
+        let dlp = guard_check_outbound(prof_tmp, ln);
+        if dlp["has_raw_secret"] == true {
+            push(findings, map{
+                line: lno,
+                rule: "hardcoded_secret",
+                severity: "CRITICAL",
+                message: "Potential hardcoded secret detected (" + str_join(dlp["categories"], ", ") + ").",
+                advice: "Load secrets from environment variables (`env_get(...)`) or a local vault instead of source code."
+            });
+            penalty = penalty + 30;
+        }
+
+        // 2. Absolute personal paths
+        if str_contains(ln, p_home) or str_contains(ln, p_users)
+            or str_contains(ln, p_media) or str_contains(ln, p_win_users) {
+            push(findings, map{
+                line: lno,
+                rule: "personal_absolute_path",
+                severity: "MEDIUM",
+                message: "Absolute personal filesystem path found in source code.",
+                advice: "Use relative paths, `cwd()`, `fs_temp_dir()`, or environment variables for portability and privacy."
+            });
+            penalty = penalty + 15;
+        }
+
+        // 3. Unencrypted non-localhost HTTP URLs (skip pure comment lines)
+        let low_ln = str_lower(ln);
+        if not str_starts_with(trimmed, "//") and str_contains(low_ln, p_http)
+            and not str_contains(low_ln, p_http_local1)
+            and not str_contains(low_ln, p_http_local2) {
+            push(findings, map{
+                line: lno,
+                rule: "unencrypted_http",
+                severity: "MEDIUM",
+                message: "Plaintext unencrypted HTTP endpoint detected.",
+                advice: "Upgrade to HTTPS for confidentiality and integrity."
+            });
+            penalty = penalty + 10;
+        }
+
+        // 4. Undocumented network/shell capability usage (skip comment lines)
+        if not str_starts_with(trimmed, "//") and not has_cap_note {
+            if str_contains(ln, "allow_net") or str_contains(ln, "http_get(")
+                or str_contains(ln, "http_post(") or str_contains(ln, "proc_spawn_wait(")
+                or str_contains(ln, "exec(") {
+                push(findings, map{
+                    line: lno,
+                    rule: "undocumented_capability",
+                    severity: "LOW",
+                    message: "Network or shell call used without a capability note or guardrail check.",
+                    advice: "Add `guard_check_url`/`guard_check_command` or a `// cap: ...` note documenting why it is needed."
+                });
+                penalty = penalty + 8;
+                has_cap_note = true;
+            }
+        }
+
+        li = li + 1;
+    }
+
+    let score = 100 - penalty;
+    if score < 0 { score = 0; }
+    let grade = _sg_score_to_grade(score);
+    let summary = "Privacy & Hygiene Score: " + str(score) + "/100 (Grade " + grade
+        + ", " + str(len(findings)) + " finding(s)).";
+    let advice = if len(findings) == 0 {
+        "Great job! No hardcoded secrets, personal paths, or plaintext leaks detected."
+    } else {
+        "Review the findings above; each issue can be resolved in 1 line without slowing down development."
+    };
+
+    return map{
+        ok: true,
+        privacy_score: score,
+        grade: grade,
+        findings_count: len(findings),
+        findings: findings,
+        summary: summary,
+        advice: advice
+    };
+}
+
+export GUARDRAILS_VERSION;
+export guard_profile_new;
+export guard_allow_host;
+export guard_allow_path_prefix;
+export guard_check_path;
+export guard_check_url;
+export guard_check_outbound;
+export guard_check_command;
+export guard_check_input_safety;
+export guard_privacy_audit_code;

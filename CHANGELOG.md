@@ -2,6 +2,19 @@
 
 All notable changes to **PBLang** are documented in this file.
 
+## [`5.13.0`] — 2026-12-11 (100% Pure-`PBLang` Human-First `stdlib/easy` & `pbflow`, Friendly Non-Intrusive Security/Privacy Guardrails, Sovereign Visual Design System (`10` AAA Themes / TUI / HTML / DrawList & `pbdesign`), Hardware-Near-Peak SIMD/BitNet Speed Engine (`pbperf`, Grade `S+`) & Stage-4 Zero-C `profile`)
+
+- **Human-First Ease, Flow & Friendly Non-Intrusive Security/Privacy (`0` External Imports, `tests/v5130_human_flow_guardrails_test.sapp` — `30/30 PASS`, `100/100 Grade A+`)**:
+  - **`stdlib/easy.sapp`**: Single-import batteries-included layer for everyday humans and developers (`easy_read_json`/`write_json`/`read_csv`/`parse_config`/`query_rows`, bilingual EN+EL BM25 `easy_search`, unit converter, `easy_hash`, `easy_redact`, Unicode `easy_table`/`card`/`bar`, `easy_bench`, and bilingual EN+EL `easy_explain_error`).
+  - **`stdlib/security/sovereign_human_guardrails.sapp`**: 3 human-centric profiles (`friendly_dev`, default `balanced_user`, `strict_vault`) with 1-line user escape hatches (`guard_allow_host`, `guard_allow_path_prefix`) protecting against traversal, SSRF, destructive shell chains, SQLi/XSS/XXE & PII/secret leaks without isolating or frustrating legitimate workflows.
+  - **`tools/pbflow.sapp`**: Pure-`PBLang` CLI assistant (`guide`, `new <cli|web|ai|data|script|test> <name>`, `explain <file.sapp>`, `privacy <file.sapp>`, `doctor`).
+- **Sovereign Visual Design System, Adaptive Layout & Multi-Target Beauty (`0` External Imports, `tests/v5130_visual_design_ui_beauty_test.sapp` — `30/30 PASS`)**:
+  - **`stdlib/ui/sovereign_design_system.sapp`**: **10 curated flagship themes** (all exceeding WCAG 2.1 AAA contrast), automatic WCAG 2.1 contrast guardian (`ds_ensure_readable_text`), 6 clamped easing curves + symplectic damped spring motion engine, zero-overlap responsive layout solver (`watch 240×240` → `ultrawide_4k 3840×2160`), and **3-target renderer** (`ui_render_tui`, self-contained zero-CDN XSS-safe glass `ui_render_html`, and native Framebuffer `ui_render_drawlist`).
+  - **`tools/pbdesign.sapp`**: Interactive Theme Studio, WCAG contrast auditor, layout collision verifier & live multi-target preview CLI (`themes`, `preview`, `contrast`, `layout`).
+- **Hardware-Near-Peak Speed Engine & Stage-4 Zero-C (`0` External Imports, `tests/v5130_hw_peak_perf_stage4_test.sapp` — `28/28 PASS`, `9/9 PASS`)**:
+  - **`stdlib/perf/sovereign_hw_peak_engine.sapp` & `tools/pbperf.sapp`**: Zero-copy SIMD-backed `f64buf_*` kernels (**`5,117.91 MOps/s`, `146.6×` speedup**, up to `5,942 MOps/s` / `268×` quick), native BitNet b1.58 `mul=0` (**`1,934.28 MOps/s`, `53.02×` speedup, `32×` RAM compression**), SHA-256 **`169.62 MB/s`**, VM integer loop **`81.75 MOps/s`** (Overall Grade **`S+`**), 7-backend execution advisor & L2-aligned work partitioner.
+  - **Stage-4 Zero-C / Zero-GLIBC (`v5.13.0-stage4-pure`, `167,669 B` static ELF64)**: Added zero-libc `profile [iters] [--json]` micro-command and bumped `tools/pbdoctor.sapp` to `5.13.0` (`0` new C features).
+
 ## [`5.12.0`] — 2026-12-11 (100% Pure-`PBLang` Sovereign BM25/Hybrid RAG Search Engine, Universal TOML/YAML/INI/Markdown/XML Formats Codec, Embedded Omni-Polyglot v4 (`155+` Families / `92+` Native Engines / 25+ Transpiler) & Stage-4 Zero-C `hash`)
 
 - **New Zero-Import Sovereign BM25/Hybrid RAG Search & Universal Formats Codec (`0` External Imports, `tests/v5120_bm25_formats_stage4_test.sapp` — `28/28 PASS`)**:

@@ -1,31 +1,32 @@
-# Security & Privacy Policy (`PBLang 5.12.0`)
+# Security & Privacy Policy (`PBLang 5.13.0`)
 
 ## Supported Versions
 
 | Version | Channel | Supported | Security Updates |
 | :--- | :--- | :--- | :--- |
-| **`5.12.x`** | **`stable`** | ✅ **Yes** | Active support — **100% Pure-`PBLang` Embedded Omni-Polyglot v4 (`155+` families / `92+` zero-subprocess native engines + XSS-safe Mustache + 25+ language transpiler)**, **Zero-Import Sovereign BM25/Hybrid RAG Search (`stdlib/search/sovereign_bm25_rag_index.sapp`) & Universal Formats Codec (`stdlib/formats/sovereign_formats_codec.sapp`, Fail-Closed XML XXE/`<script>` blocker)**, Stage-4 Zero-C `hash`/`info`, plus all `5.11` Zero-Trust/PQC/Sandbox/Taint protections |
-| `5.11.x` | `maintenance` | ✅ Yes | Previous `5.11` Omni-Polyglot v3 & 7 Stdlib Pillars series; upgrade to `5.12.0` recommended |
-| `5.10.x` | `maintenance` | ✅ Yes | Previous `5.10` Omni-Polyglot v2, UI Kit & Linear Algebra/DSP series; upgrade to `5.12.0` recommended |
-| `5.9.x` | `maintenance` | ✅ Yes | Previous `5.9` Omni-Polyglot & Pure CLI Tools series; upgrade to `5.12.0` recommended |
-| `5.8.x` | `maintenance` | ✅ Yes | Previous `5.8` Ergonomics, BitNet & Prelude series; upgrade to `5.12.0` recommended |
-| `5.7.x` | `maintenance` | ✅ Yes | Previous `5.7` Quantum Perception & Synthetic Data series; upgrade to `5.12.0` recommended |
-| `5.6.x` | `maintenance` | ✅ Yes | Previous `5.6` High-Performance Perception & Weights series; upgrade to `5.12.0` recommended |
-| `5.5.x` | `maintenance` | ✅ Yes | Previous `5.5` Multimodal Perception & Weights series; upgrade to `5.12.0` recommended |
-| `5.4.x` | `maintenance` | ✅ Yes | Previous `5.4` Universal RAM Governor & Stage-4 Pure Runtime series; upgrade to `5.12.0` recommended |
-| `5.3.x` | `maintenance` | ✅ Yes | Previous `5.3` Quantum-Native `Q-MORPH` & Physics-Bound Crypto release; upgrade to `5.12.0` recommended |
-| `5.2.x` | `maintenance` | ✅ Yes | Previous `5.2` Post-Transformer release; upgrade to `5.12.0` recommended |
-| `5.1.x` | `maintenance` | ✅ Yes | Previous `5.1` pure-microkernel release; upgrade to `5.12.0` recommended |
-| `5.0.x` | `maintenance` | ✅ Yes | Sovereign `5.0` series; upgrade to `5.12.0` recommended |
-| `4.0.x – 4.2.x` | `maintenance` | ⚠️ Security fixes only | `4.x` Dual-Lock / Closed-Shield series; upgrade to `5.12.0` recommended |
-| `2.0.x – 3.0.x` | `legacy` | ❌ No | Superseded by `5.12.0` |
+| **`5.13.x`** | **`stable`** | ✅ **Yes** | Active support — **100% Pure-`PBLang` Friendly Non-Intrusive Security & Privacy Guardrails (`stdlib/security/sovereign_human_guardrails.sapp`: 3 profiles `friendly_dev`/`balanced_user`/`strict_vault`, 1-line `guard_allow_host`/`guard_allow_path_prefix` escape hatches, path/SSRF/outbound-DLP/shell/SQLi-XSS-XXE & code privacy audit)**, **Zero-CDN XSS-Safe Sovereign Visual Design System (`stdlib/ui/sovereign_design_system.sapp`, 10 AAA themes)**, **Human-First `stdlib/easy.sapp` & `tools/pbflow.sapp`**, **Hardware-Near-Peak Speed Engine (`tools/pbperf.sapp`)**, Stage-4 Zero-C `profile`/`hash`, plus all `5.12` BM25/Formats/Omni-Polyglot v4/Zero-Trust/PQC protections |
+| `5.12.x` | `maintenance` | ✅ Yes | Previous `5.12` BM25/RAG, Formats Codec & Omni-Polyglot v4 series; upgrade to `5.13.0` recommended |
+| `5.11.x` | `maintenance` | ✅ Yes | Previous `5.11` Omni-Polyglot v3 & 7 Stdlib Pillars series; upgrade to `5.13.0` recommended |
+| `5.10.x` | `maintenance` | ✅ Yes | Previous `5.10` Omni-Polyglot v2, UI Kit & Linear Algebra/DSP series; upgrade to `5.13.0` recommended |
+| `5.9.x` | `maintenance` | ✅ Yes | Previous `5.9` Omni-Polyglot & Pure CLI Tools series; upgrade to `5.13.0` recommended |
+| `5.8.x` | `maintenance` | ✅ Yes | Previous `5.8` Ergonomics, BitNet & Prelude series; upgrade to `5.13.0` recommended |
+| `5.7.x` | `maintenance` | ✅ Yes | Previous `5.7` Quantum Perception & Synthetic Data series; upgrade to `5.13.0` recommended |
+| `5.6.x` | `maintenance` | ✅ Yes | Previous `5.6` High-Performance Perception & Weights series; upgrade to `5.13.0` recommended |
+| `5.5.x` | `maintenance` | ✅ Yes | Previous `5.5` Multimodal Perception & Weights series; upgrade to `5.13.0` recommended |
+| `5.4.x` | `maintenance` | ✅ Yes | Previous `5.4` Universal RAM Governor & Stage-4 Pure Runtime series; upgrade to `5.13.0` recommended |
+| `5.3.x` | `maintenance` | ✅ Yes | Previous `5.3` Quantum-Native `Q-MORPH` & Physics-Bound Crypto release; upgrade to `5.13.0` recommended |
+| `5.2.x` | `maintenance` | ✅ Yes | Previous `5.2` Post-Transformer release; upgrade to `5.13.0` recommended |
+| `5.1.x` | `maintenance` | ✅ Yes | Previous `5.1` pure-microkernel release; upgrade to `5.13.0` recommended |
+| `5.0.x` | `maintenance` | ✅ Yes | Sovereign `5.0` series; upgrade to `5.13.0` recommended |
+| `4.0.x – 4.2.x` | `maintenance` | ⚠️ Security fixes only | `4.x` Dual-Lock / Closed-Shield series; upgrade to `5.13.0` recommended |
+| `2.0.x – 3.0.x` | `legacy` | ❌ No | Superseded by `5.13.0` |
 | `< 2.0.0` | `legacy` | ❌ No | Unsupported historical series |
 
 ---
 
-## Built-In Security Architecture (`PBLang 5.12.0`)
+## Built-In Security Architecture (`PBLang 5.13.0`)
 
-PBLang `5.12.0` is engineered around **100% Pure-PBLang Sovereign Auditable Subsystems**, **Zero-Trust Capability Isolation**, **Unprivileged OS Kernel Sandboxing**, **Constant-Time & Post-Quantum Cryptography**, and **By-Default Supply-Chain & Public Privacy Hardening**:
+PBLang `5.13.0` is engineered around **100% Pure-PBLang Sovereign Auditable Subsystems**, **Friendly Non-Intrusive Security & Privacy Guardrails**, **Zero-Trust Capability Isolation**, **Unprivileged OS Kernel Sandboxing**, **Constant-Time & Post-Quantum Cryptography**, and **By-Default Supply-Chain & Public Privacy Hardening**:
 
 1. **Capability-Gated Execution & Unprivileged OS Kernel Sandbox (`--sandbox`, `stdlib/vm/sovereign_pure_microkernel.sapp`, `stdlib/concurrency/green_fibers_doh_sandbox.sapp`)**:
    - `pblang run script.sapp --sandbox` permits canonicalized, symlink-free `stdlib:...` imports while denying ambient file system (`--deny-fs`), network (`--deny-net`), HTTP (`--deny-http`), SQLite, subprocess (`--deny-exec`), environment, and native FFI (`--deny-ffi`) capabilities unless explicitly granted.
