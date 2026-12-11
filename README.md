@@ -2,12 +2,12 @@
 
 <img src="assets/brand/icon.svg" width="96" height="96" alt="PBLang icon" />
 
-# PBLang `5.11.0`
+# PBLang `5.12.0`
 
 **Self-Hosting, Zero-Dependency Universal Programming Language (`.sapp`)**  
 *One clean language from `8-bit` MCUs and bare-metal `Ring-0` OS kernels to Desktop, Mobile, Web, AI & Quantum (`Q0 → Q3`).*
 
-[![Release](https://img.shields.io/badge/release-v5.11.0-0A84FF?style=for-the-badge)](https://github.com/PanosBiazis/pblang/releases/tag/v5.11.0)
+[![Release](https://img.shields.io/badge/release-v5.12.0-0A84FF?style=for-the-badge)](https://github.com/PanosBiazis/pblang/releases/tag/v5.12.0)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0_%2B_NOTICE-2EA043?style=for-the-badge)](LICENSE)
 [![Cheat Sheet](https://img.shields.io/badge/Cheat_Sheet-Humans_%26_LLMs-10B981?style=for-the-badge)](CHEATSHEET.md)
 [![Targets](https://img.shields.io/badge/Targets-64%2F32%2F16%2F8--bit_%7C_Mobile_%7C_WASM_%7C_Ring--0-8A2BE2?style=for-the-badge)](#universal-target-matrix)
@@ -37,7 +37,7 @@ pblang --version
 pblang doctor --json
 
 # 2. Run inline or start the interactive REPL
-pblang -e 'println("Hello from PBLang 5.11.0!");'
+pblang -e 'println("Hello from PBLang 5.12.0!");'
 pblang repl
 
 # 3. Type-check, lint, run, test, benchmark, or compile a .sapp program
@@ -59,7 +59,7 @@ Pure-`PBLang` compiler driver (`tools/pbc.sapp`), pure CLI tools (`tools/pbdocto
 
 ```pblang
 // 1. Variables, arrays & maps (maps ALWAYS use map{ ... }!)
-let name = str_replace("PBLang-5.11", "-", " ");
+let name = str_replace("PBLang-5.12", "-", " ");
 let nums = [1, 2, 3];
 push(nums, 4);
 let cfg = map{ host: "127.0.0.1", port: 8080, tls: true };
@@ -85,10 +85,10 @@ if map_has(cfg, "tls") and not (len(text) == 0) {
 
 | Domain | Highlights | Key Stdlib Modules |
 | :--- | :--- | :--- |
-| **Ergonomics, Prelude v5.11 & Universal OS/Device** | `475+` native builtins, functional combinators (`arr_map`/`filter`/`reduce`/`sort_by_key`), Unicode `fmt_table`/`fmt_box`/`fmt_sparkline`/`fmt_progress_bar`, bounded memo cache, `7×8` Cross-OS/Device Adapter, Levenshtein *"did you mean"* diagnostics, `pblang lint` & `doctor --json`. | `stdlib/prelude.sapp`, `stdlib/os/universal_device_adapter.sapp`, `stdlib/collections/sovereign_collections.sapp`, `stdlib/core/sovereign_datetime_workflow.sapp` |
-| **Embedded Omni-Polyglot v3** | `150` canonical language families (`499` IDs), **`86` zero-subprocess Pure-`PBLang` native engines** (Python, JS/TS, C/Rust/Go/Zig, Lua, Ruby, AWK, R, Julia, Elixir, Perl Fail-Closed, Clojure, SQL, JQ, INI/DotEnv, Regex/Glob, Cron, BitNet DSL) + **20+ language Transpiler-to-Pure-`PBLang`** & batch migrator. | `stdlib/polyglot.sapp`, `stdlib/polyglot_universal.sapp` |
-| **AI, Native BitNet b1.58, Probabilistic Bayes & Datasets** | Native zero-copy `f64buf_*` & zero-multiply **`bitnet_pack_ternary` / `bitnet_matvec` (`mul=0`)**, Temperature Softmax, Shannon/KL/JS divergence, Dirichlet OOD, Bayes theorem, Top-P nucleus sampling, ECE/Brier calibration, Markov LM, RFC-4180 CSV/JSONL dataset pipelines, TF-IDF search & weights programming. | `stdlib/ai/sovereign_bitnet_tensor.sapp`, `stdlib/ai/sovereign_probabilistic_bayes.sapp`, `stdlib/data/sovereign_dataset_pipeline.sapp`, `stdlib/ai/weights_programming_and_labeling.sapp` |
-| **Systems, OS, UI Kit & Linear Algebra/DSP** | Self-hosting native `x86_64` / `ARM64` / `PE32+` AOT compilers, Stage-4 Zero-C runtime (`info`/`bench`/`version`), `@nogc` Ring-0 OS & UEFI `MorphBoot`, `.pbicon` WCAG 2.1 UI Icon/Theme Kit, LU/Cholesky/Eigen/Radix-2 FFT/FIR/Kalman/Adam DSP & CODATA Physics/SI Units/Chemistry. | `stdlib/devtools/sovereign_pure_runtime.sapp`, `stdlib/ui/sovereign_icon_theme_kit.sapp`, `stdlib/math/sovereign_signal_linear_algebra.sapp`, `stdlib/science/sovereign_physics_units_chem.sapp` |
+| **Ergonomics, Prelude & Universal OS/Device** | `475+` native builtins, functional combinators (`arr_map`/`filter`/`reduce`/`sort_by_key`), Unicode `fmt_table`/`fmt_box`/`fmt_sparkline`/`fmt_progress_bar`, bounded memo cache, `7×8` Cross-OS/Device Adapter, Levenshtein *"did you mean"* diagnostics, `pblang lint` & `doctor --json`. | `stdlib/prelude.sapp`, `stdlib/os/universal_device_adapter.sapp`, `stdlib/collections/sovereign_collections.sapp`, `stdlib/core/sovereign_datetime_workflow.sapp` |
+| **Embedded Omni-Polyglot v4** | `155+` canonical language families, **`92+` zero-subprocess Pure-`PBLang` native engines** (`+Forth`, `+Prolog`, `+Mustache/Handlebars` XSS-safe, `+SemVer`, `+Markdown Query`, `+Calc DSL`, Python, JS/TS, C/Rust/Go/Zig, Lua, Ruby, AWK, R, Julia, Elixir, Perl, Clojure, SQL, JQ, INI/DotEnv, Regex/Glob, Cron, BitNet DSL) + **25+ language Transpiler-to-Pure-`PBLang`**. | `stdlib/polyglot.sapp`, `stdlib/polyglot_universal.sapp` |
+| **AI, Native BitNet b1.58, BM25/RAG & Datasets** | Native zero-copy `f64buf_*` & zero-multiply **`bitnet_pack_ternary` / `bitnet_matvec` (`mul=0`)**, sub-ms bilingual **Okapi BM25 + RRF Hybrid RAG**, Temperature Softmax, Shannon/KL/JS divergence, Dirichlet OOD, Bayes theorem, Top-P nucleus sampling, ECE/Brier, Markov LM, RFC-4180 CSV/JSONL pipelines & Universal TOML/YAML/INI/Markdown/XML Codecs. | `stdlib/search/sovereign_bm25_rag_index.sapp`, `stdlib/formats/sovereign_formats_codec.sapp`, `stdlib/ai/sovereign_bitnet_tensor.sapp`, `stdlib/ai/sovereign_probabilistic_bayes.sapp`, `stdlib/data/sovereign_dataset_pipeline.sapp` |
+| **Systems, OS, UI Kit & Linear Algebra/DSP** | Self-hosting native `x86_64` / `ARM64` / `PE32+` AOT compilers, Stage-4 Zero-C runtime (`hash`/`info`/`bench`/`version`), `@nogc` Ring-0 OS & UEFI `MorphBoot`, `.pbicon` WCAG 2.1 UI Icon/Theme Kit, LU/Cholesky/Eigen/Radix-2 FFT/FIR/Kalman/Adam DSP & CODATA Physics/SI Units/Chemistry. | `stdlib/devtools/sovereign_pure_runtime.sapp`, `stdlib/ui/sovereign_icon_theme_kit.sapp`, `stdlib/math/sovereign_signal_linear_algebra.sapp`, `stdlib/science/sovereign_physics_units_chem.sapp` |
 | **Security & Post-Quantum Crypto** | Capability `--sandbox`, Zero-Trust kit (constant-time eq, password entropy, Base64URL, Fail-Closed JWT `alg:none`-block, default-deny RBAC, 7-category DLP redactor), `TLS 1.3` + `X25519MLKEM768` (`ML-KEM-768`), `PBSH-v1` & `Ed25519`. | `stdlib/security/sovereign_zero_trust_kit.sapp`, `stdlib/pqc_mlkem768.sapp`, `stdlib/tls.sapp`, `stdlib/safety_guard.sapp` |
 | **Networking, Web/API & Databases** | Native `HTTP/1.1` / `HTTP/2` / `HTTP/3` (`QUIC`, `DoH`/`DoQ`), Fail-Closed URL parser, `:param` HTTP router, A+ security headers, token-bucket rate limiter, sovereign ACID `PBDB`, and wire drivers for PostgreSQL/MSSQL/MySQL. | `stdlib/net/sovereign_web_api_kit.sapp`, `stdlib/net/http2_http3_adaptive.sapp`, `stdlib/db/sovereign_unified_db.sapp` |
 | **Mathematics & Quantum (`Q0 → Q3`)** | Complete `MSC2020` symbolic CAS (`90K+` LOC), `CAD` & `CIC` proof kernel, `9D SI` dimensional analysis, statevector/Clifford/QEC quantum simulation, `OpenQASM 3.0`, and `Cirq`/`Qiskit` bridges. | `stdlib/mathematics.sapp`, `stdlib/quantum_computing.sapp`, `stdlib/quantum/reversible_qmorph_compiler.sapp` |

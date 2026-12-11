@@ -1,0 +1,1299 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/formats/sovereign_formats_codec.sapp — PBLang v5.12.0 Universal Formats Codec
+//
+// Zero external stdlib dependencies — works in full runtime, bare-metal, initrd, WASI,
+// and Entelechon OS zero-stdlib environments. 100% Pure PBLang (0 C, 0 Python).
+//
+// Capabilities:
+//   - TOML parser & deterministic serializer (`fmt_parse_toml`, `fmt_to_toml`)
+//   - YAML-lite indentation map/list parser & serializer (`fmt_parse_yaml_lite`, `fmt_to_yaml_lite`)
+//   - INI parser & serializer (`fmt_parse_ini`, `fmt_to_ini`)
+//   - Markdown structured document extractor (`fmt_parse_markdown_doc`: headings, code_blocks, tables, links, word_count, plain_text)
+//   - Fail-Closed XML-lite balanced tag tree parser (`fmt_parse_xml_lite`: mismatch/unclosed detection + XXE `<!ENTITY` & `<script>` rejection)
+
+let SFC_VERSION = "5.12.0";
+
+// ============================================================================
+// Internal Zero-Dependency Helpers
+// ============================================================================
+
+fn _sfc_sort_strings(arr) {
+    let out = [];
+    let i = 0;
+    while i < len(arr) {
+        push(out, str(arr[i]));
+        i = i + 1;
+    }
+    let j = 1;
+    while j < len(out) {
+        let cur = out[j];
+        let k = j - 1;
+        while k >= 0 and out[k] > cur {
+            out[k + 1] = out[k];
+            k = k - 1;
+        }
+        out[k + 1] = cur;
+        j = j + 1;
+    }
+    return out;
+}
+
+fn _sfc_split_lines(text) {
+    let s = str_replace_all(str(text), "\r\n", "\n");
+    s = str_replace_all(s, "\r", "\n");
+    return str_split(s, "\n");
+}
+
+fn _sfc_strip_comment(line, allow_semicolon) {
+    let n = len(line);
+    let in_dq = false;
+    let in_sq = false;
+    let i = 0;
+    while i < n {
+        let c = strcharcodeat(line, i);
+        if in_dq {
+            if c == 92 and i + 1 < n {
+                i = i + 2;
+            } else {
+                if c == 34 { in_dq = false; }
+                i = i + 1;
+            }
+        } elif in_sq {
+            if c == 39 { in_sq = false; }
+            i = i + 1;
+        } else {
+            if c == 34 {
+                in_dq = true;
+                i = i + 1;
+            } elif c == 39 {
+                in_sq = true;
+                i = i + 1;
+            } elif c == 35 or (allow_semicolon and c == 59) {
+                return str_slice(line, 0, i);
+            } else {
+                i = i + 1;
+            }
+        }
+    }
+    return line;
+}
+
+fn _sfc_find_top_char(s, target_code) {
+    let n = len(s);
+    let in_dq = false;
+    let in_sq = false;
+    let depth = 0;
+    let i = 0;
+    while i < n {
+        let c = strcharcodeat(s, i);
+        if in_dq {
+            if c == 92 and i + 1 < n {
+                i = i + 2;
+            } else {
+                if c == 34 { in_dq = false; }
+                i = i + 1;
+            }
+        } elif in_sq {
+            if c == 39 { in_sq = false; }
+            i = i + 1;
+        } else {
+            if c == 34 {
+                in_dq = true;
+            } elif c == 39 {
+                in_sq = true;
+            } elif c == 91 or c == 123 {
+                depth = depth + 1;
+            } elif c == 93 or c == 125 {
+                if depth > 0 { depth = depth - 1; }
+            } elif depth == 0 and c == target_code {
+                return i;
+            }
+            i = i + 1;
+        }
+    }
+    return -1;
+}
+
+fn _sfc_unescape_dq(raw) {
+    let n = len(raw);
+    let parts = [];
+    let i = 0;
+    while i < n {
+        let c = strcharcodeat(raw, i);
+        if c == 92 and i + 1 < n {
+            let nx = strcharcodeat(raw, i + 1);
+            if nx == 110 { push(parts, "\n"); }
+            elif nx == 116 { push(parts, "\t"); }
+            elif nx == 114 { push(parts, "\r"); }
+            elif nx == 34 { push(parts, "\""); }
+            elif nx == 92 { push(parts, "\\"); }
+            else { push(parts, str_slice(raw, i + 1, i + 2)); }
+            i = i + 2;
+        } else {
+            push(parts, str_slice(raw, i, i + 1));
+            i = i + 1;
+        }
+    }
+    return str_join(parts, "");
+}
+
+fn _sfc_escape_dq(s) {
+    let src = str(s);
+    let n = len(src);
+    let parts = [];
+    let i = 0;
+    while i < n {
+        let c = strcharcodeat(src, i);
+        if c == 92 { push(parts, "\\\\"); }
+        elif c == 34 { push(parts, "\\\""); }
+        elif c == 10 { push(parts, "\\n"); }
+        elif c == 13 { push(parts, "\\r"); }
+        elif c == 9 { push(parts, "\\t"); }
+        else { push(parts, str_slice(src, i, i + 1)); }
+        i = i + 1;
+    }
+    return "\"" + str_join(parts, "") + "\"";
+}
+
+fn _sfc_is_numeric_str(raw) {
+    let s = str_trim(raw);
+    let n = len(s);
+    if n == 0 { return false; }
+    let i = 0;
+    let c0 = strcharcodeat(s, 0);
+    if c0 == 45 or c0 == 43 {
+        i = 1;
+        if i >= n { return false; }
+    }
+    let saw_digit = false;
+    let saw_dot = false;
+    while i < n {
+        let c = strcharcodeat(s, i);
+        if c >= 48 and c <= 57 {
+            saw_digit = true;
+        } elif c == 46 and not saw_dot {
+            saw_dot = true;
+        } else {
+            return false;
+        }
+        i = i + 1;
+    }
+    return saw_digit;
+}
+
+fn _sfc_split_top_csv(inner) {
+    let items = [];
+    let n = len(inner);
+    let in_dq = false;
+    let in_sq = false;
+    let depth = 0;
+    let start = 0;
+    let i = 0;
+    while i < n {
+        let c = strcharcodeat(inner, i);
+        if in_dq {
+            if c == 92 and i + 1 < n {
+                i = i + 2;
+            } else {
+                if c == 34 { in_dq = false; }
+                i = i + 1;
+            }
+        } elif in_sq {
+            if c == 39 { in_sq = false; }
+            i = i + 1;
+        } else {
+            if c == 34 { in_dq = true; }
+            elif c == 39 { in_sq = true; }
+            elif c == 91 or c == 123 { depth = depth + 1; }
+            elif c == 93 or c == 125 { if depth > 0 { depth = depth - 1; } }
+            elif depth == 0 and c == 44 {
+                push(items, str_trim(str_slice(inner, start, i)));
+                start = i + 1;
+            }
+            i = i + 1;
+        }
+    }
+    let tail = str_trim(str_slice(inner, start, n));
+    if len(tail) > 0 {
+        push(items, tail);
+    }
+    return items;
+}
+
+fn _sfc_parse_scalar_val(raw, allow_unquoted_str) {
+    let s = str_trim(raw);
+    let n = len(s);
+    if n == 0 {
+        if allow_unquoted_str { return map{ ok: true, value: "" }; }
+        return map{ ok: false, error: "empty value" };
+    }
+    let first = strcharcodeat(s, 0);
+    let last = strcharcodeat(s, n - 1);
+
+    // Double-quoted string
+    if first == 34 {
+        if n < 2 or last != 34 {
+            return map{ ok: false, error: "unclosed double-quoted string" };
+        }
+        return map{ ok: true, value: _sfc_unescape_dq(str_slice(s, 1, n - 1)) };
+    }
+    // Single-quoted literal string
+    if first == 39 {
+        if n < 2 or last != 39 {
+            return map{ ok: false, error: "unclosed single-quoted string" };
+        }
+        return map{ ok: true, value: str_slice(s, 1, n - 1) };
+    }
+    // Array literal [...]
+    if first == 91 {
+        if n < 2 or last != 93 {
+            return map{ ok: false, error: "unclosed array literal" };
+        }
+        let inner = str_trim(str_slice(s, 1, n - 1));
+        if len(inner) == 0 {
+            return map{ ok: true, value: [] };
+        }
+        let parts = _sfc_split_top_csv(inner);
+        let arr = [];
+        let pi = 0;
+        while pi < len(parts) {
+            let pr = _sfc_parse_scalar_val(parts[pi], allow_unquoted_str);
+            if not pr["ok"] { return pr; }
+            push(arr, pr["value"]);
+            pi = pi + 1;
+        }
+        return map{ ok: true, value: arr };
+    }
+    // Inline flow map {...}
+    if first == 123 {
+        if n < 2 or last != 125 {
+            return map{ ok: false, error: "unclosed inline map" };
+        }
+        let inner_m = str_trim(str_slice(s, 1, n - 1));
+        let m = map{};
+        if len(inner_m) == 0 {
+            return map{ ok: true, value: m };
+        }
+        let entries = _sfc_split_top_csv(inner_m);
+        let ei = 0;
+        while ei < len(entries) {
+            let ent = entries[ei];
+            let sep = _sfc_find_top_char(ent, 61); // '='
+            if sep < 0 { sep = _sfc_find_top_char(ent, 58); } // ':'
+            if sep <= 0 {
+                return map{ ok: false, error: "invalid inline map entry: " + ent };
+            }
+            let ek = str_trim(str_slice(ent, 0, sep));
+            if len(ek) >= 2 and ((strcharcodeat(ek, 0) == 34 and strcharcodeat(ek, len(ek) - 1) == 34) or (strcharcodeat(ek, 0) == 39 and strcharcodeat(ek, len(ek) - 1) == 39)) {
+                ek = str_slice(ek, 1, len(ek) - 1);
+            }
+            let ev_raw = str_trim(str_slice(ent, sep + 1, len(ent)));
+            let ev = _sfc_parse_scalar_val(ev_raw, allow_unquoted_str);
+            if not ev["ok"] { return ev; }
+            m[ek] = ev["value"];
+            ei = ei + 1;
+        }
+        return map{ ok: true, value: m };
+    }
+
+    if s == "true" { return map{ ok: true, value: true }; }
+    if s == "false" { return map{ ok: true, value: false }; }
+    if allow_unquoted_str and (s == "null" or s == "~") { return map{ ok: true, value: nil }; }
+
+    if _sfc_is_numeric_str(s) {
+        return map{ ok: true, value: parse_number(s) };
+    }
+
+    if allow_unquoted_str {
+        return map{ ok: true, value: s };
+    }
+    return map{ ok: false, error: "invalid scalar literal: " + s };
+}
+
+fn _sfc_unquote_key(raw_key) {
+    let k = str_trim(raw_key);
+    let n = len(k);
+    if n >= 2 and strcharcodeat(k, 0) == 34 and strcharcodeat(k, n - 1) == 34 {
+        return _sfc_unescape_dq(str_slice(k, 1, n - 1));
+    }
+    if n >= 2 and strcharcodeat(k, 0) == 39 and strcharcodeat(k, n - 1) == 39 {
+        return str_slice(k, 1, n - 1);
+    }
+    return k;
+}
+
+// ============================================================================
+// 1. TOML Parser & Deterministic Serializer
+// ============================================================================
+
+fn fmt_parse_toml(text) {
+    if text == nil {
+        return map{ ok: true, error: "", data: map{} };
+    }
+    let lines = _sfc_split_lines(text);
+    let root = map{};
+    let current = root;
+    let li = 0;
+
+    while li < len(lines) {
+        let stripped = str_trim(_sfc_strip_comment(lines[li], false));
+        if len(stripped) > 0 {
+            let c0 = strcharcodeat(stripped, 0);
+            if c0 == 91 {
+                // [section] or [section.sub]
+                if strcharcodeat(stripped, len(stripped) - 1) != 93 {
+                    return map{ ok: false, error: "unclosed TOML section header", line: li + 1, data: map{} };
+                }
+                let sec_raw = str_trim(str_slice(stripped, 1, len(stripped) - 1));
+                if len(sec_raw) == 0 {
+                    return map{ ok: false, error: "empty TOML section header", line: li + 1, data: map{} };
+                }
+                let segs = str_split(sec_raw, ".");
+                let target = root;
+                let si = 0;
+                while si < len(segs) {
+                    let seg = _sfc_unquote_key(segs[si]);
+                    if len(seg) == 0 {
+                        return map{ ok: false, error: "empty segment in TOML section header", line: li + 1, data: map{} };
+                    }
+                    if not map_has(target, seg) or not is_map(target[seg]) {
+                        target[seg] = map{};
+                    }
+                    target = target[seg];
+                    si = si + 1;
+                }
+                current = target;
+            } else {
+                let eq_idx = _sfc_find_top_char(stripped, 61);
+                if eq_idx <= 0 {
+                    return map{ ok: false, error: "expected key = value in TOML", line: li + 1, data: map{} };
+                }
+                let k = _sfc_unquote_key(str_slice(stripped, 0, eq_idx));
+                let v_raw = str_trim(str_slice(stripped, eq_idx + 1, len(stripped)));
+                let parsed = _sfc_parse_scalar_val(v_raw, false);
+                if not parsed["ok"] {
+                    return map{ ok: false, error: "TOML value error: " + parsed["error"], line: li + 1, data: map{} };
+                }
+                current[k] = parsed["value"];
+            }
+        }
+        li = li + 1;
+    }
+
+    return map{ ok: true, error: "", data: root };
+}
+
+fn _sfc_toml_val_str(v) {
+    if v == nil { return "\"\""; }
+    if is_bool(v) {
+        if v { return "true"; }
+        return "false";
+    }
+    if is_number(v) { return str(v); }
+    if is_string(v) { return _sfc_escape_dq(v); }
+    if is_array(v) {
+        let items = [];
+        let i = 0;
+        while i < len(v) {
+            push(items, _sfc_toml_val_str(v[i]));
+            i = i + 1;
+        }
+        return "[" + str_join(items, ", ") + "]";
+    }
+    if is_map(v) {
+        let ks = _sfc_sort_strings(map_keys(v));
+        let pairs = [];
+        let i = 0;
+        while i < len(ks) {
+            let kk = ks[i];
+            push(pairs, kk + " = " + _sfc_toml_val_str(v[kk]));
+            i = i + 1;
+        }
+        return "{ " + str_join(pairs, ", ") + " }";
+    }
+    return _sfc_escape_dq(str(v));
+}
+
+fn _sfc_toml_emit_table(tbl, prefix, out_lines) {
+    let ks = _sfc_sort_strings(map_keys(tbl));
+    let sub_keys = [];
+    let i = 0;
+    while i < len(ks) {
+        let k = ks[i];
+        let v = tbl[k];
+        if is_map(v) {
+            push(sub_keys, k);
+        } else {
+            push(out_lines, k + " = " + _sfc_toml_val_str(v));
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    while i < len(sub_keys) {
+        let sk = sub_keys[i];
+        let full_sec = if len(prefix) > 0 { prefix + "." + sk } else { sk };
+        if len(out_lines) > 0 {
+            push(out_lines, "");
+        }
+        push(out_lines, "[" + full_sec + "]");
+        _sfc_toml_emit_table(tbl[sk], full_sec, out_lines);
+        i = i + 1;
+    }
+}
+
+fn fmt_to_toml(map_obj) {
+    if not is_map(map_obj) { return ""; }
+    let lines = [];
+    _sfc_toml_emit_table(map_obj, "", lines);
+    return str_join(lines, "\n");
+}
+
+// ============================================================================
+// 2. YAML-Lite Indentation Map & Sequence Parser + Serializer
+// ============================================================================
+
+fn _sfc_yaml_prepare_lines(text) {
+    let raw_lines = _sfc_split_lines(text);
+    let entries = [];
+    let i = 0;
+    while i < len(raw_lines) {
+        let raw = raw_lines[i];
+        let cleaned = _sfc_strip_comment(raw, false);
+        let n = len(cleaned);
+        let ind = 0;
+        while ind < n and strcharcodeat(cleaned, ind) == 32 {
+            ind = ind + 1;
+        }
+        if ind < n and strcharcodeat(cleaned, ind) == 9 {
+            return map{ ok: false, error: "tab indentation not allowed in YAML", line: i + 1, entries: [] };
+        }
+        let body = str_trim(str_slice(cleaned, ind, n));
+        if len(body) > 0 and body != "---" and body != "..." {
+            push(entries, map{ indent: ind, body: body, line: i + 1 });
+        }
+        i = i + 1;
+    }
+    return map{ ok: true, error: "", entries: entries };
+}
+
+fn _sfc_yaml_parse_block(entries, pos, min_indent) {
+    let n = len(entries);
+    if pos >= n {
+        return map{ ok: true, value: map{}, next_pos: pos };
+    }
+    let first = entries[pos];
+    let base_ind = first["indent"];
+    if base_ind < min_indent {
+        return map{ ok: true, value: nil, next_pos: pos };
+    }
+
+    // Sequence block starting with "- " or "-"
+    if first["body"] == "-" or str_starts_with(first["body"], "- ") {
+        let arr = [];
+        let p = pos;
+        while p < n and entries[p]["indent"] == base_ind {
+            let b = entries[p]["body"];
+            if not (b == "-" or str_starts_with(b, "- ")) {
+                return map{ ok: true, value: arr, next_pos: p };
+            }
+            let rest = "";
+            if len(b) > 2 { rest = str_trim(str_slice(b, 2, len(b))); }
+            if len(rest) == 0 {
+                // Nested block on following lines
+                if p + 1 < n and entries[p + 1]["indent"] > base_ind {
+                    let sub = _sfc_yaml_parse_block(entries, p + 1, base_ind + 1);
+                    if not sub["ok"] { return sub; }
+                    push(arr, sub["value"]);
+                    p = sub["next_pos"];
+                } else {
+                    push(arr, nil);
+                    p = p + 1;
+                }
+            } else {
+                // Check if inline item is `key: val` (map item inside list)
+                let colon_i = _sfc_find_top_char(rest, 58);
+                let is_kv = colon_i > 0 and (colon_i + 1 == len(rest) or strcharcodeat(rest, colon_i + 1) == 32);
+                if is_kv {
+                    let item_map = map{};
+                    let ik = _sfc_unquote_key(str_slice(rest, 0, colon_i));
+                    let iv_raw = str_trim(str_slice(rest, colon_i + 1, len(rest)));
+                    if len(iv_raw) == 0 {
+                        if p + 1 < n and entries[p + 1]["indent"] > base_ind + 2 {
+                            let sub_v = _sfc_yaml_parse_block(entries, p + 1, base_ind + 3);
+                            if not sub_v["ok"] { return sub_v; }
+                            item_map[ik] = sub_v["value"];
+                            p = sub_v["next_pos"];
+                        } else {
+                            item_map[ik] = nil;
+                            p = p + 1;
+                        }
+                    } else {
+                        let pv = _sfc_parse_scalar_val(iv_raw, true);
+                        if not pv["ok"] { return map{ ok: false, error: pv["error"], line: entries[p]["line"] }; }
+                        item_map[ik] = pv["value"];
+                        p = p + 1;
+                    }
+                    // Consume sibling keys indented under this sequence item
+                    while p < n and entries[p]["indent"] > base_ind {
+                        let sb = entries[p]["body"];
+                        let sc = _sfc_find_top_char(sb, 58);
+                        if sc <= 0 {
+                            return map{ ok: false, error: "expected key: value in YAML list map item", line: entries[p]["line"] };
+                        }
+                        let sk = _sfc_unquote_key(str_slice(sb, 0, sc));
+                        let sv_raw = str_trim(str_slice(sb, sc + 1, len(sb)));
+                        if len(sv_raw) == 0 {
+                            let cur_ind = entries[p]["indent"];
+                            if p + 1 < n and entries[p + 1]["indent"] > cur_ind {
+                                let sub2 = _sfc_yaml_parse_block(entries, p + 1, cur_ind + 1);
+                                if not sub2["ok"] { return sub2; }
+                                item_map[sk] = sub2["value"];
+                                p = sub2["next_pos"];
+                            } else {
+                                item_map[sk] = nil;
+                                p = p + 1;
+                            }
+                        } else {
+                            let pv2 = _sfc_parse_scalar_val(sv_raw, true);
+                            if not pv2["ok"] { return map{ ok: false, error: pv2["error"], line: entries[p]["line"] }; }
+                            item_map[sk] = pv2["value"];
+                            p = p + 1;
+                        }
+                    }
+                    push(arr, item_map);
+                } else {
+                    let pv_sc = _sfc_parse_scalar_val(rest, true);
+                    if not pv_sc["ok"] { return map{ ok: false, error: pv_sc["error"], line: entries[p]["line"] }; }
+                    push(arr, pv_sc["value"]);
+                    p = p + 1;
+                }
+            }
+        }
+        return map{ ok: true, value: arr, next_pos: p };
+    }
+
+    // Mapping block: `key: val` or `key:` followed by indented block
+    let m = map{};
+    let p = pos;
+    while p < n and entries[p]["indent"] == base_ind {
+        let b = entries[p]["body"];
+        if b == "-" or str_starts_with(b, "- ") {
+            return map{ ok: false, error: "unexpected YAML sequence item inside mapping", line: entries[p]["line"] };
+        }
+        let colon_idx = _sfc_find_top_char(b, 58);
+        if colon_idx <= 0 {
+            return map{ ok: false, error: "expected key: value in YAML", line: entries[p]["line"] };
+        }
+        if colon_idx + 1 < len(b) and strcharcodeat(b, colon_idx + 1) != 32 {
+            return map{ ok: false, error: "expected space after ':' in YAML mapping", line: entries[p]["line"] };
+        }
+        let k = _sfc_unquote_key(str_slice(b, 0, colon_idx));
+        let v_raw = str_trim(str_slice(b, colon_idx + 1, len(b)));
+        if len(v_raw) == 0 {
+            if p + 1 < n and entries[p + 1]["indent"] > base_ind {
+                let child = _sfc_yaml_parse_block(entries, p + 1, base_ind + 1);
+                if not child["ok"] { return child; }
+                m[k] = child["value"];
+                p = child["next_pos"];
+            } else {
+                m[k] = nil;
+                p = p + 1;
+            }
+        } else {
+            let parsed = _sfc_parse_scalar_val(v_raw, true);
+            if not parsed["ok"] {
+                return map{ ok: false, error: parsed["error"], line: entries[p]["line"] };
+            }
+            m[k] = parsed["value"];
+            p = p + 1;
+        }
+    }
+    return map{ ok: true, value: m, next_pos: p };
+}
+
+fn fmt_parse_yaml_lite(text) {
+    if text == nil {
+        return map{ ok: true, error: "", data: map{} };
+    }
+    let prep = _sfc_yaml_prepare_lines(text);
+    if not prep["ok"] {
+        return map{ ok: false, error: prep["error"], line: prep["line"], data: map{} };
+    }
+    let entries = prep["entries"];
+    if len(entries) == 0 {
+        return map{ ok: true, error: "", data: map{} };
+    }
+    let res = _sfc_yaml_parse_block(entries, 0, 0);
+    if not res["ok"] {
+        return map{ ok: false, error: res["error"], line: map_get(res, "line", 0), data: map{} };
+    }
+    if res["next_pos"] < len(entries) {
+        return map{ ok: false, error: "unexpected trailing indentation in YAML", line: entries[res["next_pos"]]["line"], data: map{} };
+    }
+    return map{ ok: true, error: "", data: res["value"] };
+}
+
+fn _sfc_yaml_indent(level) {
+    let out = "";
+    let i = 0;
+    while i < level {
+        out = out + "  ";
+        i = i + 1;
+    }
+    return out;
+}
+
+fn _sfc_yaml_scalar_str(v) {
+    if v == nil { return "null"; }
+    if is_bool(v) {
+        if v { return "true"; }
+        return "false";
+    }
+    if is_number(v) { return str(v); }
+    let s = str(v);
+    if len(s) == 0 { return "\"\""; }
+    if s == "true" or s == "false" or s == "null" or s == "~" or _sfc_is_numeric_str(s) {
+        return _sfc_escape_dq(s);
+    }
+    if str_contains(s, ":") or str_contains(s, "#") or str_contains(s, "\n") or str_contains(s, "\"") or str_starts_with(s, " ") or str_ends_with(s, " ") or str_starts_with(s, "-") or str_starts_with(s, "[") or str_starts_with(s, "{") {
+        return _sfc_escape_dq(s);
+    }
+    return s;
+}
+
+fn _sfc_yaml_emit(val, level, out_lines) {
+    let pad = _sfc_yaml_indent(level);
+    if is_map(val) {
+        let ks = _sfc_sort_strings(map_keys(val));
+        let i = 0;
+        while i < len(ks) {
+            let k = ks[i];
+            let v = val[k];
+            if is_map(v) and len(map_keys(v)) > 0 {
+                push(out_lines, pad + k + ":");
+                _sfc_yaml_emit(v, level + 1, out_lines);
+            } elif is_map(v) {
+                push(out_lines, pad + k + ": {}");
+            } elif is_array(v) and len(v) > 0 {
+                push(out_lines, pad + k + ":");
+                _sfc_yaml_emit(v, level + 1, out_lines);
+            } elif is_array(v) {
+                push(out_lines, pad + k + ": []");
+            } else {
+                push(out_lines, pad + k + ": " + _sfc_yaml_scalar_str(v));
+            }
+            i = i + 1;
+        }
+    } elif is_array(val) {
+        let i = 0;
+        while i < len(val) {
+            let item = val[i];
+            if is_map(item) and len(map_keys(item)) > 0 {
+                let iks = _sfc_sort_strings(map_keys(item));
+                let first_k = iks[0];
+                let first_v = item[first_k];
+                if is_map(first_v) or is_array(first_v) {
+                    push(out_lines, pad + "-");
+                    _sfc_yaml_emit(item, level + 1, out_lines);
+                } else {
+                    push(out_lines, pad + "- " + first_k + ": " + _sfc_yaml_scalar_str(first_v));
+                    let j = 1;
+                    while j < len(iks) {
+                        let sk = iks[j];
+                        let sv = item[sk];
+                        let sp = _sfc_yaml_indent(level + 1);
+                        if is_map(sv) and len(map_keys(sv)) > 0 {
+                            push(out_lines, sp + sk + ":");
+                            _sfc_yaml_emit(sv, level + 2, out_lines);
+                        } elif is_array(sv) and len(sv) > 0 {
+                            push(out_lines, sp + sk + ":");
+                            _sfc_yaml_emit(sv, level + 2, out_lines);
+                        } else {
+                            push(out_lines, sp + sk + ": " + _sfc_yaml_scalar_str(sv));
+                        }
+                        j = j + 1;
+                    }
+                }
+            } elif is_array(item) and len(item) > 0 {
+                push(out_lines, pad + "-");
+                _sfc_yaml_emit(item, level + 1, out_lines);
+            } else {
+                push(out_lines, pad + "- " + _sfc_yaml_scalar_str(item));
+            }
+            i = i + 1;
+        }
+    } else {
+        push(out_lines, pad + _sfc_yaml_scalar_str(val));
+    }
+}
+
+fn fmt_to_yaml_lite(map_obj) {
+    let out_lines = [];
+    _sfc_yaml_emit(map_obj, 0, out_lines);
+    return str_join(out_lines, "\n");
+}
+
+// ============================================================================
+// 3. INI Parser & Serializer
+// ============================================================================
+
+fn fmt_parse_ini(text) {
+    if text == nil {
+        return map{ ok: true, error: "", data: map{} };
+    }
+    let lines = _sfc_split_lines(text);
+    let root = map{};
+    let current = root;
+    let li = 0;
+
+    while li < len(lines) {
+        let stripped = str_trim(_sfc_strip_comment(lines[li], true));
+        if len(stripped) > 0 {
+            let c0 = strcharcodeat(stripped, 0);
+            if c0 == 91 {
+                if strcharcodeat(stripped, len(stripped) - 1) != 93 {
+                    return map{ ok: false, error: "unclosed INI section header", line: li + 1, data: map{} };
+                }
+                let sec = str_trim(str_slice(stripped, 1, len(stripped) - 1));
+                if len(sec) == 0 {
+                    return map{ ok: false, error: "empty INI section header", line: li + 1, data: map{} };
+                }
+                if not map_has(root, sec) or not is_map(root[sec]) {
+                    root[sec] = map{};
+                }
+                current = root[sec];
+            } else {
+                let eq_idx = _sfc_find_top_char(stripped, 61);
+                if eq_idx <= 0 {
+                    return map{ ok: false, error: "expected key=value in INI", line: li + 1, data: map{} };
+                }
+                let k = str_trim(str_slice(stripped, 0, eq_idx));
+                let v_raw = str_trim(str_slice(stripped, eq_idx + 1, len(stripped)));
+                let val_s = v_raw;
+                let vn = len(v_raw);
+                if vn >= 2 and strcharcodeat(v_raw, 0) == 34 and strcharcodeat(v_raw, vn - 1) == 34 {
+                    val_s = _sfc_unescape_dq(str_slice(v_raw, 1, vn - 1));
+                } elif vn >= 2 and strcharcodeat(v_raw, 0) == 39 and strcharcodeat(v_raw, vn - 1) == 39 {
+                    val_s = str_slice(v_raw, 1, vn - 1);
+                }
+                current[k] = val_s;
+            }
+        }
+        li = li + 1;
+    }
+
+    return map{ ok: true, error: "", data: root };
+}
+
+fn _sfc_ini_val_str(v) {
+    let s = if v == nil { "" } else { str(v) };
+    if str_contains(s, ";") or str_contains(s, "#") or str_contains(s, "\n") or str_starts_with(s, " ") or str_ends_with(s, " ") {
+        return _sfc_escape_dq(s);
+    }
+    return s;
+}
+
+fn fmt_to_ini(map_obj) {
+    if not is_map(map_obj) { return ""; }
+    let ks = _sfc_sort_strings(map_keys(map_obj));
+    let out_lines = [];
+    let sec_keys = [];
+    let i = 0;
+    while i < len(ks) {
+        let k = ks[i];
+        let v = map_obj[k];
+        if is_map(v) {
+            push(sec_keys, k);
+        } else {
+            push(out_lines, k + " = " + _sfc_ini_val_str(v));
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(sec_keys) {
+        let sk = sec_keys[i];
+        if len(out_lines) > 0 { push(out_lines, ""); }
+        push(out_lines, "[" + sk + "]");
+        let sec_m = map_obj[sk];
+        let sks = _sfc_sort_strings(map_keys(sec_m));
+        let j = 0;
+        while j < len(sks) {
+            let kk = sks[j];
+            push(out_lines, kk + " = " + _sfc_ini_val_str(sec_m[kk]));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return str_join(out_lines, "\n");
+}
+
+// ============================================================================
+// 4. Markdown Document Extractor (Headings, Code Blocks, Tables, Links, Plain)
+// ============================================================================
+
+fn _sfc_md_parse_table_row(line) {
+    let t = str_trim(line);
+    if str_starts_with(t, "|") { t = str_slice(t, 1, len(t)); }
+    if str_ends_with(t, "|") { t = str_slice(t, 0, len(t) - 1); }
+    let raw_cells = str_split(t, "|");
+    let cells = [];
+    let i = 0;
+    while i < len(raw_cells) {
+        push(cells, str_trim(raw_cells[i]));
+        i = i + 1;
+    }
+    return cells;
+}
+
+fn _sfc_md_is_table_sep(line) {
+    let t = str_trim(line);
+    if not str_contains(t, "|") or not str_contains(t, "-") { return false; }
+    let cells = _sfc_md_parse_table_row(t);
+    if len(cells) == 0 { return false; }
+    let i = 0;
+    while i < len(cells) {
+        let c = cells[i];
+        if len(c) == 0 { return false; }
+        let dash_cnt = 0;
+        let j = 0;
+        while j < len(c) {
+            let ch = strcharcodeat(c, j);
+            if ch == 45 {
+                dash_cnt = dash_cnt + 1;
+            } elif ch != 58 and ch != 32 {
+                return false;
+            }
+            j = j + 1;
+        }
+        if dash_cnt < 1 { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn _sfc_md_extract_links_and_clean(line, line_no, links_out) {
+    let n = len(line);
+    let out = [];
+    let i = 0;
+    while i < n {
+        let c = strcharcodeat(line, i);
+        if c == 91 {
+            // Look for [text](url)
+            let close_b = -1;
+            let p = i + 1;
+            while p < n and close_b < 0 {
+                if strcharcodeat(line, p) == 93 { close_b = p; }
+                p = p + 1;
+            }
+            if close_b > i and close_b + 1 < n and strcharcodeat(line, close_b + 1) == 40 {
+                let close_p = -1;
+                let q = close_b + 2;
+                while q < n and close_p < 0 {
+                    if strcharcodeat(line, q) == 41 { close_p = q; }
+                    q = q + 1;
+                }
+                if close_p > close_b + 1 {
+                    let ltxt = str_slice(line, i + 1, close_b);
+                    let lurl = str_trim(str_slice(line, close_b + 2, close_p));
+                    push(links_out, map{ text: ltxt, url: lurl, line: line_no });
+                    push(out, ltxt);
+                    i = close_p + 1;
+                } else {
+                    push(out, "[");
+                    i = i + 1;
+                }
+            } else {
+                push(out, "[");
+                i = i + 1;
+            }
+        } else {
+            push(out, str_slice(line, i, i + 1));
+            i = i + 1;
+        }
+    }
+    let clean = str_join(out, "");
+    clean = str_replace_all(clean, "**", "");
+    clean = str_replace_all(clean, "__", "");
+    clean = str_replace_all(clean, "`", "");
+    clean = str_replace_all(clean, "*", "");
+    return str_trim(clean);
+}
+
+fn _sfc_count_words(text) {
+    let n = len(text);
+    let count = 0;
+    let in_word = false;
+    let i = 0;
+    while i < n {
+        let c = strcharcodeat(text, i);
+        let is_ws = c == 32 or c == 9 or c == 10 or c == 13;
+        if is_ws {
+            in_word = false;
+        } elif not in_word {
+            count = count + 1;
+            in_word = true;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+fn fmt_parse_markdown_doc(md_text) {
+    if md_text == nil {
+        return map{ ok: true, headings: [], code_blocks: [], tables: [], links: [], word_count: 0, plain_text: "" };
+    }
+    let lines = _sfc_split_lines(md_text);
+    let headings = [];
+    let code_blocks = [];
+    let tables = [];
+    let links = [];
+    let plain_lines = [];
+
+    let in_code = false;
+    let code_lang = "";
+    let code_start = 0;
+    let code_buf = [];
+
+    let i = 0;
+    let n = len(lines);
+    while i < n {
+        let raw = lines[i];
+        let trimmed = str_trim(raw);
+
+        if in_code {
+            if str_starts_with(trimmed, "```") {
+                push(code_blocks, map{
+                    lang: code_lang,
+                    code: str_join(code_buf, "\n"),
+                    line: code_start
+                });
+                in_code = false;
+                code_lang = "";
+                code_buf = [];
+            } else {
+                push(code_buf, raw);
+            }
+            i = i + 1;
+        } elif str_starts_with(trimmed, "```") {
+            in_code = true;
+            code_lang = str_trim(str_slice(trimmed, 3, len(trimmed)));
+            code_start = i + 1;
+            code_buf = [];
+            i = i + 1;
+        } elif str_starts_with(trimmed, "#") {
+            let lvl = 0;
+            while lvl < len(trimmed) and lvl < 6 and strcharcodeat(trimmed, lvl) == 35 {
+                lvl = lvl + 1;
+            }
+            if lvl < len(trimmed) and strcharcodeat(trimmed, lvl) == 32 {
+                let htxt = _sfc_md_extract_links_and_clean(str_trim(str_slice(trimmed, lvl + 1, len(trimmed))), i + 1, links);
+                push(headings, map{ level: lvl, text: htxt, line: i + 1 });
+                push(plain_lines, htxt);
+            } else {
+                let cln = _sfc_md_extract_links_and_clean(trimmed, i + 1, links);
+                if len(cln) > 0 { push(plain_lines, cln); }
+            }
+            i = i + 1;
+        } elif str_contains(trimmed, "|") and i + 1 < n and _sfc_md_is_table_sep(lines[i + 1]) {
+            let headers = _sfc_md_parse_table_row(trimmed);
+            let t_rows = [];
+            let t_line = i + 1;
+            push(plain_lines, str_join(headers, " "));
+            i = i + 2;
+            while i < n and str_contains(str_trim(lines[i]), "|") and len(str_trim(lines[i])) > 0 {
+                let row_cells = _sfc_md_parse_table_row(lines[i]);
+                push(t_rows, row_cells);
+                push(plain_lines, str_join(row_cells, " "));
+                i = i + 1;
+            }
+            push(tables, map{ headers: headers, rows: t_rows, line: t_line });
+        } else {
+            let line_body = trimmed;
+            if str_starts_with(line_body, "- ") or str_starts_with(line_body, "* ") or str_starts_with(line_body, "> ") {
+                line_body = str_trim(str_slice(line_body, 2, len(line_body)));
+            }
+            let cln2 = _sfc_md_extract_links_and_clean(line_body, i + 1, links);
+            if len(cln2) > 0 { push(plain_lines, cln2); }
+            i = i + 1;
+        }
+    }
+
+    if in_code {
+        push(code_blocks, map{
+            lang: code_lang,
+            code: str_join(code_buf, "\n"),
+            line: code_start
+        });
+    }
+
+    let plain_text = str_join(plain_lines, "\n");
+    return map{
+        ok: true,
+        headings: headings,
+        code_blocks: code_blocks,
+        tables: tables,
+        links: links,
+        word_count: _sfc_count_words(plain_text),
+        plain_text: plain_text
+    };
+}
+
+// ============================================================================
+// 5. Fail-Closed XML-Lite Balanced Tag Tree Parser (XXE & <script> Blocked)
+// ============================================================================
+
+fn _sfc_xml_decode_entities(s) {
+    let out = str_replace_all(s, "&lt;", "<");
+    out = str_replace_all(out, "&gt;", ">");
+    out = str_replace_all(out, "&quot;", "\"");
+    out = str_replace_all(out, "&apos;", "'");
+    out = str_replace_all(out, "&amp;", "&");
+    return out;
+}
+
+fn _sfc_xml_is_ws(c) {
+    return c == 32 or c == 9 or c == 10 or c == 13;
+}
+
+fn _sfc_xml_is_name_ch(c) {
+    if (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) { return true; }
+    if c == 95 or c == 45 or c == 58 or c == 46 { return true; }
+    return false;
+}
+
+fn _sfc_xml_parse_attrs(attr_str) {
+    let attrs = map{};
+    let n = len(attr_str);
+    let i = 0;
+    while i < n {
+        while i < n and _sfc_xml_is_ws(strcharcodeat(attr_str, i)) { i = i + 1; }
+        if i >= n { return map{ ok: true, attrs: attrs }; }
+        let ks = i;
+        while i < n and _sfc_xml_is_name_ch(strcharcodeat(attr_str, i)) { i = i + 1; }
+        if i == ks {
+            return map{ ok: false, error: "invalid XML attribute name" };
+        }
+        let k = str_slice(attr_str, ks, i);
+        while i < n and _sfc_xml_is_ws(strcharcodeat(attr_str, i)) { i = i + 1; }
+        if i >= n or strcharcodeat(attr_str, i) != 61 {
+            return map{ ok: false, error: "expected '=' after XML attribute " + k };
+        }
+        i = i + 1;
+        while i < n and _sfc_xml_is_ws(strcharcodeat(attr_str, i)) { i = i + 1; }
+        if i >= n {
+            return map{ ok: false, error: "missing value for XML attribute " + k };
+        }
+        let q = strcharcodeat(attr_str, i);
+        if q != 34 and q != 39 {
+            return map{ ok: false, error: "unquoted XML attribute value for " + k };
+        }
+        i = i + 1;
+        let vs = i;
+        while i < n and strcharcodeat(attr_str, i) != q { i = i + 1; }
+        if i >= n {
+            return map{ ok: false, error: "unclosed quote in XML attribute " + k };
+        }
+        attrs[k] = _sfc_xml_decode_entities(str_slice(attr_str, vs, i));
+        i = i + 1;
+    }
+    return map{ ok: true, attrs: attrs };
+}
+
+fn fmt_parse_xml_lite(xml_text) {
+    if xml_text == nil {
+        return map{ ok: false, security_blocked: false, error: "empty XML input", root: nil };
+    }
+    let src = str(xml_text);
+    let low = str_lower(src);
+
+    // Fail-Closed XXE & Active <script> rejection before any DOM construction
+    if str_contains(low, "<!entity") {
+        return map{ ok: false, security_blocked: true, error: "XXE rejected: <!ENTITY declaration forbidden", root: nil };
+    }
+    if str_contains(low, "<!doctype") and (str_contains(low, "system") or str_contains(low, "public") or str_contains(low, "entity")) {
+        return map{ ok: false, security_blocked: true, error: "XXE rejected: external DOCTYPE forbidden", root: nil };
+    }
+    if str_contains(low, "<script") or str_contains(low, "</script") {
+        return map{ ok: false, security_blocked: true, error: "active content rejected: <script> tag forbidden", root: nil };
+    }
+
+    let n = len(src);
+    let i = 0;
+    let stack = [];
+    let roots = [];
+
+    while i < n {
+        let lt = -1;
+        let scan = i;
+        while scan < n and lt < 0 {
+            if strcharcodeat(src, scan) == 60 { lt = scan; }
+            scan = scan + 1;
+        }
+        if lt < 0 {
+            let tail_txt = str_trim(str_slice(src, i, n));
+            if len(tail_txt) > 0 {
+                if len(stack) > 0 {
+                    let top_node = stack[len(stack) - 1];
+                    top_node["text"] = str_trim(top_node["text"] + " " + _sfc_xml_decode_entities(tail_txt));
+                } else {
+                    return map{ ok: false, security_blocked: false, error: "unexpected text outside root XML element", root: nil };
+                }
+            }
+            i = n;
+        } else {
+            // Text before '<'
+            if lt > i {
+                let raw_txt = str_trim(str_slice(src, i, lt));
+                if len(raw_txt) > 0 {
+                    if len(stack) > 0 {
+                        let cur_n = stack[len(stack) - 1];
+                        let dec = _sfc_xml_decode_entities(raw_txt);
+                        if len(cur_n["text"]) > 0 {
+                            cur_n["text"] = cur_n["text"] + " " + dec;
+                        } else {
+                            cur_n["text"] = dec;
+                        }
+                    } else {
+                        return map{ ok: false, security_blocked: false, error: "unexpected text before root XML element", root: nil };
+                    }
+                }
+            }
+
+            // XML Comment <!-- ... -->
+            if lt + 4 <= n and str_slice(src, lt, lt + 4) == "<!--" {
+                let c_end = -1;
+                let cp = lt + 4;
+                while cp + 3 <= n and c_end < 0 {
+                    if str_slice(src, cp, cp + 3) == "-->" { c_end = cp; }
+                    cp = cp + 1;
+                }
+                if c_end < 0 {
+                    return map{ ok: false, security_blocked: false, error: "unclosed XML comment", root: nil };
+                }
+                i = c_end + 3;
+            } elif lt + 2 <= n and str_slice(src, lt, lt + 2) == "<?" {
+                // Processing instruction <?xml ... ?>
+                let pi_end = -1;
+                let pp = lt + 2;
+                while pp + 2 <= n and pi_end < 0 {
+                    if str_slice(src, pp, pp + 2) == "?>" { pi_end = pp; }
+                    pp = pp + 1;
+                }
+                if pi_end < 0 {
+                    return map{ ok: false, security_blocked: false, error: "unclosed XML processing instruction", root: nil };
+                }
+                i = pi_end + 2;
+            } else {
+                // Find closing '>' respecting quotes
+                let gt = -1;
+                let in_dq = false;
+                let in_sq = false;
+                let gp = lt + 1;
+                while gp < n and gt < 0 {
+                    let gc = strcharcodeat(src, gp);
+                    if in_dq {
+                        if gc == 34 { in_dq = false; }
+                    } elif in_sq {
+                        if gc == 39 { in_sq = false; }
+                    } else {
+                        if gc == 34 { in_dq = true; }
+                        elif gc == 39 { in_sq = true; }
+                        elif gc == 62 { gt = gp; }
+                    }
+                    gp = gp + 1;
+                }
+                if gt < 0 {
+                    return map{ ok: false, security_blocked: false, error: "unclosed XML tag '<'", root: nil };
+                }
+
+                let inner = str_trim(str_slice(src, lt + 1, gt));
+                if len(inner) == 0 {
+                    return map{ ok: false, security_blocked: false, error: "empty XML tag <>", root: nil };
+                }
+
+                if strcharcodeat(inner, 0) == 47 {
+                    // Closing tag </name>
+                    let close_name = str_trim(str_slice(inner, 1, len(inner)));
+                    if str_lower(close_name) == "script" {
+                        return map{ ok: false, security_blocked: true, error: "active content rejected: </script> tag forbidden", root: nil };
+                    }
+                    if len(stack) == 0 {
+                        return map{ ok: false, security_blocked: false, error: "unexpected closing tag </" + close_name + ">", root: nil };
+                    }
+                    let popped = pop(stack);
+                    if popped["tag"] != close_name {
+                        return map{ ok: false, security_blocked: false, error: "mismatched closing tag: expected </" + popped["tag"] + ">, found </" + close_name + ">", root: nil };
+                    }
+                } else {
+                    // Opening or self-closing tag
+                    let self_close = false;
+                    let body = inner;
+                    if str_ends_with(body, "/") {
+                        self_close = true;
+                        body = str_trim(str_slice(body, 0, len(body) - 1));
+                    }
+                    let tn_end = 0;
+                    while tn_end < len(body) and _sfc_xml_is_name_ch(strcharcodeat(body, tn_end)) {
+                        tn_end = tn_end + 1;
+                    }
+                    if tn_end == 0 {
+                        return map{ ok: false, security_blocked: false, error: "invalid XML tag name", root: nil };
+                    }
+                    let tag_name = str_slice(body, 0, tn_end);
+                    if str_lower(tag_name) == "script" {
+                        return map{ ok: false, security_blocked: true, error: "active content rejected: <script> tag forbidden", root: nil };
+                    }
+                    let attr_raw = str_trim(str_slice(body, tn_end, len(body)));
+                    let ap = _sfc_xml_parse_attrs(attr_raw);
+                    if not ap["ok"] {
+                        return map{ ok: false, security_blocked: false, error: ap["error"], root: nil };
+                    }
+
+                    let node = map{
+                        tag: tag_name,
+                        attrs: ap["attrs"],
+                        text: "",
+                        children: []
+                    };
+
+                    if len(stack) > 0 {
+                        let parent = stack[len(stack) - 1];
+                        push(parent["children"], node);
+                    } else {
+                        push(roots, node);
+                    }
+
+                    if not self_close {
+                        push(stack, node);
+                    }
+                }
+                i = gt + 1;
+            }
+        }
+    }
+
+    if len(stack) > 0 {
+        let unclosed = stack[len(stack) - 1];
+        return map{ ok: false, security_blocked: false, error: "unclosed XML tag: <" + unclosed["tag"] + ">", root: nil };
+    }
+    if len(roots) == 0 {
+        return map{ ok: false, security_blocked: false, error: "no root XML element found", root: nil };
+    }
+    if len(roots) > 1 {
+        return map{ ok: false, security_blocked: false, error: "multiple root XML elements found", root: nil };
+    }
+
+    return map{ ok: true, security_blocked: false, error: "", root: roots[0] };
+}
+
+export SFC_VERSION;
+export fmt_parse_toml;
+export fmt_to_toml;
+export fmt_parse_yaml_lite;
+export fmt_to_yaml_lite;
+export fmt_parse_ini;
+export fmt_to_ini;
+export fmt_parse_markdown_doc;
+export fmt_parse_xml_lite;

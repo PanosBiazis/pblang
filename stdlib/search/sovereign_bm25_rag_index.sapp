@@ -1,0 +1,828 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/search/sovereign_bm25_rag_index.sapp — PBLang v5.12.0 Sovereign BM25 / Hybrid RAG Search Engine
+//
+// Zero external stdlib dependencies — works in full runtime, bare-metal, initrd, WASI,
+// and Entelechon OS zero-stdlib environments. 100% Pure PBLang (0 C, 0 Python).
+//
+// Capabilities:
+//   - Bilingual EN + EL diacritic-folded normalization & tokenization (optional EN/EL stopwords)
+//   - True inverted postings index `postings[tok] -> [map{ doc_idx, tf }]` + `avg_dl`
+//   - Authentic Okapi BM25 scoring touching ONLY candidate docs containing query terms
+//   - Typo-tolerant fuzzy prefix / edit-distance fallback + metadata filtering (`category`, `lang`)
+//   - Authentic Reciprocal Rank Fusion (`1 / (k + rank)`) for hybrid BM25 + semantic retrieval
+//   - Centered diacritic-aware snippet extraction & highlighting
+
+let BM25_VERSION = "5.12.0";
+
+// ============================================================================
+// Internal Bilingual (Latin + Greek) Folding & Stopword Helpers
+// ============================================================================
+
+fn _bm25_fold_codepoint(c) {
+    // ASCII uppercase A-Z -> a-z
+    if c >= 65 and c <= 90 { return c + 32; }
+    // ASCII lowercase a-z or digits 0-9
+    if (c >= 97 and c <= 122) or (c >= 48 and c <= 57) { return c; }
+
+    // Greek unaccented lowercase α(945)..ω(969), including final sigma ς(962)
+    if c >= 945 and c <= 969 { return c; }
+    // Greek unaccented uppercase Α(913)..Ω(937) -> α(945)..ω(969) (skipping gap 930)
+    if c >= 913 and c <= 937 and c != 930 { return c + 32; }
+
+    // Greek accented uppercase -> unaccented lowercase
+    if c == 902 { return 945; } // Ά -> α
+    if c == 904 { return 949; } // Έ -> ε
+    if c == 905 { return 951; } // Ή -> η
+    if c == 906 or c == 938 { return 953; } // Ί, Ϊ -> ι
+    if c == 908 { return 959; } // Ό -> ο
+    if c == 910 or c == 939 { return 965; } // Ύ, Ϋ -> υ
+    if c == 911 { return 969; } // Ώ -> ω
+
+    // Greek accented lowercase -> unaccented lowercase
+    if c == 940 { return 945; } // ά -> α
+    if c == 941 { return 949; } // έ -> ε
+    if c == 942 { return 951; } // ή -> η
+    if c == 943 or c == 970 or c == 912 { return 953; } // ί, ϊ, ΐ -> ι
+    if c == 972 { return 959; } // ό -> ο
+    if c == 973 or c == 971 or c == 944 { return 965; } // ύ, ϋ, ΰ -> υ
+    if c == 974 { return 969; } // ώ -> ω
+
+    // Common Latin-1 accented letters -> ASCII lowercase
+    if (c >= 192 and c <= 197) or (c >= 224 and c <= 229) { return 97; }  // a
+    if c == 199 or c == 231 { return 99; }                               // c
+    if (c >= 200 and c <= 203) or (c >= 232 and c <= 235) { return 101; } // e
+    if (c >= 204 and c <= 207) or (c >= 236 and c <= 239) { return 105; } // i
+    if c == 209 or c == 241 { return 110; }                              // n
+    if (c >= 210 and c <= 214) or c == 216 or (c >= 242 and c <= 246) or c == 248 { return 111; } // o
+    if (c >= 217 and c <= 220) or (c >= 249 and c <= 252) { return 117; } // u
+    if c == 221 or c == 253 or c == 255 { return 121; }                  // y
+
+    return 0;
+}
+
+fn _bm25_is_stopword(tok) {
+    // Common English stopwords
+    if tok == "the" or tok == "a" or tok == "an" or tok == "and" or tok == "or" { return true; }
+    if tok == "of" or tok == "to" or tok == "in" or tok == "on" or tok == "at" { return true; }
+    if tok == "for" or tok == "with" or tok == "is" or tok == "are" or tok == "was" { return true; }
+    if tok == "were" or tok == "be" or tok == "by" or tok == "as" or tok == "it" { return true; }
+    if tok == "this" or tok == "that" or tok == "from" or tok == "but" or tok == "not" { return true; }
+
+    // Common Greek stopwords (accent-folded)
+    if tok == "και" or tok == "το" or tok == "τη" or tok == "την" or tok == "του" { return true; }
+    if tok == "των" or tok == "τα" or tok == "τις" or tok == "τους" or tok == "με" { return true; }
+    if tok == "σε" or tok == "για" or tok == "απο" or tok == "οτι" or tok == "ειναι" { return true; }
+    if tok == "που" or tok == "ως" or tok == "ο" or tok == "η" or tok == "οι" { return true; }
+    if tok == "ενα" or tok == "μια" or tok == "στη" or tok == "στην" or tok == "στο" { return true; }
+    if tok == "στον" or tok == "στου" or tok == "στους" or tok == "στις" or tok == "των" { return true; }
+    return false;
+}
+
+fn _bm25_edit_dist_bounded(a, b, max_d) {
+    if a == b { return 0; }
+    let la = len(a);
+    let lb = len(b);
+    let diff = la - lb;
+    if diff < 0 { diff = 0 - diff; }
+    if diff > max_d { return max_d + 1; }
+    if la == 0 { return lb; }
+    if lb == 0 { return la; }
+
+    let prev = [];
+    let j = 0;
+    while j <= lb {
+        push(prev, j);
+        j = j + 1;
+    }
+
+    let i = 1;
+    while i <= la {
+        let cur = [i];
+        let row_min = i;
+        let ca = strcharcodeat(a, i - 1);
+        j = 1;
+        while j <= lb {
+            let cb = strcharcodeat(b, j - 1);
+            let cost = 1;
+            if ca == cb { cost = 0; }
+            let best = prev[j] + 1;
+            let ins_c = cur[j - 1] + 1;
+            let sub_c = prev[j - 1] + cost;
+            if ins_c < best { best = ins_c; }
+            if sub_c < best { best = sub_c; }
+            if best < row_min { row_min = best; }
+            push(cur, best);
+            j = j + 1;
+        }
+        if row_min > max_d { return max_d + 1; }
+        prev = cur;
+        i = i + 1;
+    }
+    return prev[lb];
+}
+
+fn _bm25_meta_matches(meta, opts) {
+    if not is_map(opts) { return true; }
+
+    let req_cat = map_get(opts, "category", nil);
+    if req_cat != nil and str(req_cat) != "" {
+        if not is_map(meta) or not map_has(meta, "category") { return false; }
+        if str(meta["category"]) != str(req_cat) { return false; }
+    }
+
+    let req_lang = map_get(opts, "lang", nil);
+    if req_lang != nil and str(req_lang) != "" {
+        if not is_map(meta) or not map_has(meta, "lang") { return false; }
+        if str(meta["lang"]) != str(req_lang) { return false; }
+    }
+
+    let mfilt = map_get(opts, "meta_filter", nil);
+    if is_map(mfilt) {
+        if not is_map(meta) { return false; }
+        let fkeys = map_keys(mfilt);
+        let fi = 0;
+        while fi < len(fkeys) {
+            let fk = fkeys[fi];
+            if not map_has(meta, fk) or str(meta[fk]) != str(mfilt[fk]) {
+                return false;
+            }
+            fi = fi + 1;
+        }
+    }
+
+    return true;
+}
+
+// ============================================================================
+// 1. Bilingual Greek/Latin Normalization & Tokenization
+// ============================================================================
+
+fn bm25_fold_text(s) {
+    if s == nil { return ""; }
+    let src = str(s);
+    let n = len(src);
+    let parts = [];
+    let i = 0;
+    while i < n {
+        let c = strcharcodeat(src, i);
+        let fc = _bm25_fold_codepoint(c);
+        if fc > 0 {
+            if fc == c {
+                push(parts, str_slice(src, i, i + 1));
+            } else {
+                push(parts, strfromcharcode(fc));
+            }
+        } else {
+            push(parts, " ");
+        }
+        i = i + 1;
+    }
+    return str_join(parts, "");
+}
+
+fn bm25_normalize_greek_latin(s, strip_stopwords = false) {
+    if s == nil { return []; }
+    let src = str(s);
+    let n = len(src);
+    let toks = [];
+    let i = 0;
+
+    while i < n {
+        // Fast-skip separators
+        let c = strcharcodeat(src, i);
+        let fc = _bm25_fold_codepoint(c);
+        while i < n and fc == 0 {
+            i = i + 1;
+            if i < n {
+                c = strcharcodeat(src, i);
+                fc = _bm25_fold_codepoint(c);
+            }
+        }
+        if i >= n { return toks; }
+
+        let tok_start = i;
+        let unchanged = true;
+        let buf = [];
+        while i < n and fc > 0 {
+            if fc != c {
+                if unchanged {
+                    // Copy unchanged prefix up to i into buf
+                    if i > tok_start {
+                        push(buf, str_slice(src, tok_start, i));
+                    }
+                    unchanged = false;
+                }
+                push(buf, strfromcharcode(fc));
+            } elif not unchanged {
+                push(buf, str_slice(src, i, i + 1));
+            }
+            i = i + 1;
+            if i < n {
+                c = strcharcodeat(src, i);
+                fc = _bm25_fold_codepoint(c);
+            } else {
+                fc = 0;
+            }
+        }
+
+        let tok = "";
+        if unchanged {
+            tok = str_slice(src, tok_start, i);
+        } else {
+            tok = str_join(buf, "");
+        }
+
+        if len(tok) > 0 {
+            if not strip_stopwords or not _bm25_is_stopword(tok) {
+                push(toks, tok);
+            }
+        }
+    }
+
+    return toks;
+}
+
+// ============================================================================
+// 2. Inverted BM25 Index Construction & Incremental Ingestion
+// ============================================================================
+
+fn bm25_index_new(k1 = 1.5, b = 0.75, strip_stopwords = false) {
+    let k1_v = 1.5;
+    if is_number(k1) and k1 >= 0.0 { k1_v = k1; }
+    let b_v = 0.75;
+    if is_number(b) and b >= 0.0 and b <= 1.0 { b_v = b; }
+
+    return map{
+        version: BM25_VERSION,
+        k1: k1_v,
+        b: b_v,
+        strip_stopwords: strip_stopwords == true,
+        doc_count: 0,
+        total_dl: 0,
+        avg_dl: 0.0,
+        docs: [],
+        doc_id_map: map{},
+        postings: map{}
+    };
+}
+
+fn bm25_index_add(idx, doc_id, text, meta = nil) {
+    if not is_map(idx) {
+        return map{ ok: false, error: "index must be a map created by bm25_index_new" };
+    }
+    let id_str = str(doc_id);
+    let txt_str = if text == nil { "" } else { str(text) };
+    let meta_val = if is_map(meta) { meta } else { map{} };
+
+    let toks = bm25_normalize_greek_latin(txt_str, idx["strip_stopwords"]);
+    let dl = len(toks);
+
+    let tf_map = map{};
+    let ti = 0;
+    while ti < dl {
+        let tk = toks[ti];
+        if map_has(tf_map, tk) {
+            tf_map[tk] = tf_map[tk] + 1;
+        } else {
+            tf_map[tk] = 1;
+        }
+        ti = ti + 1;
+    }
+
+    let doc_idx = idx["doc_count"];
+    let docs = idx["docs"];
+    push(docs, map{
+        id: id_str,
+        text: txt_str,
+        meta: meta_val,
+        dl: dl
+    });
+
+    idx["doc_count"] = doc_idx + 1;
+    idx["total_dl"] = idx["total_dl"] + dl;
+    if idx["doc_count"] > 0 {
+        idx["avg_dl"] = (idx["total_dl"] * 1.0) / (idx["doc_count"] * 1.0);
+    }
+
+    let id_map = idx["doc_id_map"];
+    id_map[id_str] = doc_idx;
+
+    let postings = idx["postings"];
+    let uniq_toks = map_keys(tf_map);
+    let ui = 0;
+    while ui < len(uniq_toks) {
+        let term = uniq_toks[ui];
+        let entry = map{ doc_idx: doc_idx, tf: tf_map[term] };
+        if map_has(postings, term) {
+            push(postings[term], entry);
+        } else {
+            postings[term] = [entry];
+        }
+        ui = ui + 1;
+    }
+
+    return map{
+        ok: true,
+        doc_idx: doc_idx,
+        doc_id: id_str,
+        token_count: dl,
+        unique_terms: len(uniq_toks)
+    };
+}
+
+fn bm25_index_stats(idx) {
+    if not is_map(idx) {
+        return map{ ok: false, error: "invalid index" };
+    }
+    let postings = idx["postings"];
+    return map{
+        ok: true,
+        version: BM25_VERSION,
+        doc_count: idx["doc_count"],
+        vocab_size: len(map_keys(postings)),
+        total_dl: idx["total_dl"],
+        avg_dl: idx["avg_dl"],
+        k1: idx["k1"],
+        b: idx["b"]
+    };
+}
+
+// ============================================================================
+// 3. Inverted Okapi BM25 Retrieval + Fuzzy Fallback + Metadata Filter
+// ============================================================================
+
+fn _bm25_score_posting_list(post_list, weight, n_docs, avg_dl, k1, b, docs, score_map, term_map, matched_label) {
+    let df = len(post_list);
+    if df == 0 { return 0; }
+    // Lucene/RSJ positive Okapi BM25 IDF: ln(1 + (N - df + 0.5) / (df + 0.5))
+    let idf = num_ln(1.0 + ((n_docs - df + 0.5) / (df + 0.5)));
+    let pi = 0;
+    while pi < df {
+        let pe = post_list[pi];
+        let didx = pe["doc_idx"];
+        let tf = pe["tf"] * 1.0;
+        let dl = docs[didx]["dl"] * 1.0;
+        let denom = tf + k1 * (1.0 - b + b * (dl / avg_dl));
+        let sc = weight * idf * ((tf * (k1 + 1.0)) / denom);
+        let dkey = str(didx);
+        if map_has(score_map, dkey) {
+            score_map[dkey] = score_map[dkey] + sc;
+            let mlist = term_map[dkey];
+            if not array_contains(mlist, matched_label) {
+                push(mlist, matched_label);
+            }
+        } else {
+            score_map[dkey] = sc;
+            term_map[dkey] = [matched_label];
+        }
+        pi = pi + 1;
+    }
+    return df;
+}
+
+fn bm25_index_search(idx, query, top_k = 5, opts = nil) {
+    let t0 = time_ms();
+    if not is_map(idx) {
+        return map{ ok: false, error: "invalid index", results: [], match_count: 0 };
+    }
+    let n_docs = idx["doc_count"];
+    let k_limit = 5;
+    if is_number(top_k) and top_k > 0 { k_limit = num_floor(top_k); }
+
+    let use_sw = idx["strip_stopwords"];
+    let fuzzy_on = true;
+    let fuzzy_w = 0.65;
+    let snip_len = 180;
+    if is_map(opts) {
+        if map_has(opts, "strip_stopwords") { use_sw = opts["strip_stopwords"] == true; }
+        if map_has(opts, "fuzzy") { fuzzy_on = opts["fuzzy"] == true; }
+        if map_has(opts, "fuzzy_weight") and is_number(opts["fuzzy_weight"]) { fuzzy_w = opts["fuzzy_weight"]; }
+        if map_has(opts, "snippet_len") and is_number(opts["snippet_len"]) { snip_len = num_floor(opts["snippet_len"]); }
+    }
+
+    let raw_qtoks = bm25_normalize_greek_latin(query, use_sw);
+    // Deduplicate query terms preserving order
+    let qtoks = [];
+    let qseen = map{};
+    let qi = 0;
+    while qi < len(raw_qtoks) {
+        let qt = raw_qtoks[qi];
+        if not map_has(qseen, qt) {
+            qseen[qt] = true;
+            push(qtoks, qt);
+        }
+        qi = qi + 1;
+    }
+
+    if n_docs == 0 or len(qtoks) == 0 {
+        return map{
+            ok: true,
+            query: if query == nil { "" } else { str(query) },
+            query_tokens: qtoks,
+            total_docs: n_docs,
+            candidates_evaluated: 0,
+            match_count: 0,
+            elapsed_ms: time_ms() - t0,
+            results: []
+        };
+    }
+
+    let avg_dl = idx["avg_dl"];
+    if avg_dl <= 0.0 { avg_dl = 1.0; }
+    let k1 = idx["k1"];
+    let b = idx["b"];
+    let docs = idx["docs"];
+    let postings = idx["postings"];
+
+    let score_map = map{};
+    let term_map = map{};
+    let vocab_keys = nil;
+
+    qi = 0;
+    while qi < len(qtoks) {
+        let term = qtoks[qi];
+        if map_has(postings, term) {
+            _bm25_score_posting_list(postings[term], 1.0, n_docs, avg_dl, k1, b, docs, score_map, term_map, term);
+        } elif fuzzy_on and len(term) >= 3 {
+            if vocab_keys == nil {
+                vocab_keys = map_keys(postings);
+            }
+            let tlen = len(term);
+            let max_ed = 1;
+            if tlen >= 7 { max_ed = 2; }
+            let pref3 = str_slice(term, 0, 3);
+            let first_ch = strcharcodeat(term, 0);
+            let vi = 0;
+            while vi < len(vocab_keys) {
+                let vk = vocab_keys[vi];
+                let vlen = len(vk);
+                let matched_fz = false;
+                let w_eff = fuzzy_w;
+                if vlen >= 3 and (str_starts_with(vk, term) or (vlen >= 4 and str_starts_with(term, vk))) {
+                    matched_fz = true;
+                    w_eff = fuzzy_w * 0.95;
+                } elif vlen >= 3 and str_starts_with(vk, pref3) {
+                    let ed = _bm25_edit_dist_bounded(term, vk, max_ed);
+                    if ed <= max_ed {
+                        matched_fz = true;
+                        w_eff = fuzzy_w / (1.0 + (ed * 0.5));
+                    }
+                } elif vlen >= 3 and strcharcodeat(vk, 0) == first_ch {
+                    let ed2 = _bm25_edit_dist_bounded(term, vk, max_ed);
+                    if ed2 <= max_ed {
+                        matched_fz = true;
+                        w_eff = fuzzy_w / (1.0 + (ed2 * 0.75));
+                    }
+                }
+                if matched_fz {
+                    _bm25_score_posting_list(postings[vk], w_eff, n_docs, avg_dl, k1, b, docs, score_map, term_map, vk);
+                }
+                vi = vi + 1;
+            }
+        }
+        qi = qi + 1;
+    }
+
+    let cand_keys = map_keys(score_map);
+    let cand_count = len(cand_keys);
+    let hits = [];
+    let ci = 0;
+    while ci < cand_count {
+        let dk = cand_keys[ci];
+        let didx = num_floor(parse_number(dk));
+        let doc = docs[didx];
+        if _bm25_meta_matches(doc["meta"], opts) {
+            push(hits, map{
+                doc_idx: didx,
+                score: score_map[dk],
+                matched_terms: term_map[dk]
+            });
+        }
+        ci = ci + 1;
+    }
+
+    // Partial selection / insertion sort for top_k descending (tie-break by doc_idx asc)
+    let results = [];
+    let n_hits = len(hits);
+    let want = k_limit;
+    if want > n_hits { want = n_hits; }
+
+    let selected = map{};
+    let ri = 0;
+    while ri < want {
+        let best_i = -1;
+        let best_sc = -1.0;
+        let best_didx = 2147483647;
+        let hi = 0;
+        while hi < n_hits {
+            if not map_has(selected, str(hi)) {
+                let h = hits[hi];
+                let hsc = h["score"];
+                let hd = h["doc_idx"];
+                if best_i < 0 or hsc > best_sc or (hsc == best_sc and hd < best_didx) {
+                    best_i = hi;
+                    best_sc = hsc;
+                    best_didx = hd;
+                }
+            }
+            hi = hi + 1;
+        }
+        if best_i >= 0 {
+            selected[str(best_i)] = true;
+            let chosen = hits[best_i];
+            let doc = docs[chosen["doc_idx"]];
+            let snip = "";
+            if snip_len > 0 {
+                snip = bm25_snippet_highlight(doc["text"], query, snip_len);
+            }
+            push(results, map{
+                id: doc["id"],
+                doc_idx: chosen["doc_idx"],
+                score: chosen["score"],
+                text: doc["text"],
+                meta: doc["meta"],
+                matched_terms: chosen["matched_terms"],
+                snippet: snip
+            });
+        }
+        ri = ri + 1;
+    }
+
+    let elapsed = time_ms() - t0;
+    if elapsed < 0 { elapsed = 0; }
+
+    return map{
+        ok: true,
+        query: if query == nil { "" } else { str(query) },
+        query_tokens: qtoks,
+        total_docs: n_docs,
+        candidates_evaluated: cand_count,
+        match_count: len(results),
+        elapsed_ms: elapsed,
+        results: results
+    };
+}
+
+// ============================================================================
+// 4. Authentic Reciprocal Rank Fusion (RRF) for Hybrid Retrieval
+// ============================================================================
+
+fn _bm25_unwrap_rank_list(raw_list) {
+    if is_array(raw_list) { return raw_list; }
+    if is_map(raw_list) and map_has(raw_list, "results") and is_array(raw_list["results"]) {
+        return raw_list["results"];
+    }
+    return [];
+}
+
+fn _bm25_item_id(item) {
+    if is_map(item) {
+        if map_has(item, "id") { return str(item["id"]); }
+        if map_has(item, "doc_id") { return str(item["doc_id"]); }
+    }
+    return str(item);
+}
+
+fn bm25_rrf_fuse(rank_list_a, rank_list_b, k = 60) {
+    let k_val = 60.0;
+    if is_number(k) and k >= 0.0 { k_val = k * 1.0; }
+
+    let list_a = _bm25_unwrap_rank_list(rank_list_a);
+    let list_b = _bm25_unwrap_rank_list(rank_list_b);
+
+    let scores = map{};
+    let ranks_a = map{};
+    let ranks_b = map{};
+    let payloads = map{};
+
+    let i = 0;
+    while i < len(list_a) {
+        let item = list_a[i];
+        let did = _bm25_item_id(item);
+        let r = i + 1;
+        let contrib = 1.0 / (k_val + (r * 1.0));
+        if map_has(scores, did) {
+            scores[did] = scores[did] + contrib;
+        } else {
+            scores[did] = contrib;
+            payloads[did] = item;
+        }
+        if not map_has(ranks_a, did) {
+            ranks_a[did] = r;
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    while i < len(list_b) {
+        let item = list_b[i];
+        let did = _bm25_item_id(item);
+        let r = i + 1;
+        let contrib = 1.0 / (k_val + (r * 1.0));
+        if map_has(scores, did) {
+            scores[did] = scores[did] + contrib;
+        } else {
+            scores[did] = contrib;
+            payloads[did] = item;
+        }
+        if not map_has(ranks_b, did) {
+            ranks_b[did] = r;
+        }
+        i = i + 1;
+    }
+
+    let ids = map_keys(scores);
+    let fused = [];
+    i = 0;
+    while i < len(ids) {
+        let did = ids[i];
+        let rec = map{
+            id: did,
+            rrf_score: scores[did],
+            score: scores[did],
+            rank_a: map_get(ranks_a, did, nil),
+            rank_b: map_get(ranks_b, did, nil),
+            item: payloads[did]
+        };
+        push(fused, rec);
+        i = i + 1;
+    }
+
+    // Insertion sort descending by rrf_score, tie-break by id ascending
+    let j = 1;
+    while j < len(fused) {
+        let cur = fused[j];
+        let pos = j - 1;
+        while pos >= 0 and (fused[pos]["rrf_score"] < cur["rrf_score"] or (fused[pos]["rrf_score"] == cur["rrf_score"] and fused[pos]["id"] > cur["id"])) {
+            fused[pos + 1] = fused[pos];
+            pos = pos - 1;
+        }
+        fused[pos + 1] = cur;
+        j = j + 1;
+    }
+
+    return map{
+        ok: true,
+        k: k_val,
+        count: len(fused),
+        results: fused
+    };
+}
+
+// ============================================================================
+// 5. Centered Diacritic-Aware Snippet Highlighting
+// ============================================================================
+
+fn bm25_snippet_highlight(text, query, max_len = 180) {
+    if text == nil { return ""; }
+    let src = str(text);
+    let slen = len(src);
+    if slen == 0 { return ""; }
+
+    let limit = 180;
+    if is_number(max_len) and max_len >= 20 { limit = num_floor(max_len); }
+
+    let qtoks = bm25_normalize_greek_latin(query, false);
+    let qset = map{};
+    let qi = 0;
+    while qi < len(qtoks) {
+        qset[qtoks[qi]] = true;
+        qi = qi + 1;
+    }
+
+    // Scan word spans in original text to locate best match & highlight positions
+    let spans = [];
+    let best_pos = -1;
+    let i = 0;
+    while i < slen {
+        let c = strcharcodeat(src, i);
+        let fc = _bm25_fold_codepoint(c);
+        while i < slen and fc == 0 {
+            i = i + 1;
+            if i < slen {
+                c = strcharcodeat(src, i);
+                fc = _bm25_fold_codepoint(c);
+            }
+        }
+        if i < slen {
+            let ws = i;
+            let buf = [];
+            while i < slen and fc > 0 {
+                if fc == c {
+                    push(buf, str_slice(src, i, i + 1));
+                } else {
+                    push(buf, strfromcharcode(fc));
+                }
+                i = i + 1;
+                if i < slen {
+                    c = strcharcodeat(src, i);
+                    fc = _bm25_fold_codepoint(c);
+                } else {
+                    fc = 0;
+                }
+            }
+            let folded = str_join(buf, "");
+            let matched = map_has(qset, folded);
+            if not matched and len(folded) >= 3 {
+                let qk = 0;
+                while qk < len(qtoks) and not matched {
+                    if len(qtoks[qk]) >= 3 and str_starts_with(folded, qtoks[qk]) {
+                        matched = true;
+                    }
+                    qk = qk + 1;
+                }
+            }
+            if matched {
+                push(spans, map{ start: ws, end: i });
+                if best_pos < 0 {
+                    best_pos = ws;
+                }
+            }
+        }
+    }
+
+    let win_start = 0;
+    let win_end = slen;
+    if slen > limit {
+        let center = if best_pos >= 0 { best_pos } else { 0 };
+        let half = num_floor(limit / 2);
+        win_start = center - half;
+        if win_start < 0 { win_start = 0; }
+        win_end = win_start + limit;
+        if win_end > slen {
+            win_end = slen;
+            win_start = win_end - limit;
+            if win_start < 0 { win_start = 0; }
+        }
+        // Snap start forward to whitespace boundary if mid-word
+        if win_start > 0 and _bm25_fold_codepoint(strcharcodeat(src, win_start - 1)) > 0 {
+            let probe = win_start;
+            let bound = win_start + 20;
+            if bound > win_end { bound = win_end; }
+            while probe < bound and _bm25_fold_codepoint(strcharcodeat(src, probe)) > 0 {
+                probe = probe + 1;
+            }
+            if probe < bound {
+                win_start = probe;
+                while win_start < win_end and strcharcodeat(src, win_start) == 32 {
+                    win_start = win_start + 1;
+                }
+            }
+        }
+        // Snap end backward to whitespace boundary if mid-word
+        if win_end < slen and _bm25_fold_codepoint(strcharcodeat(src, win_end)) > 0 {
+            let probe2 = win_end;
+            let bound2 = win_end - 20;
+            if bound2 < win_start { bound2 = win_start; }
+            while probe2 > bound2 and _bm25_fold_codepoint(strcharcodeat(src, probe2 - 1)) > 0 {
+                probe2 = probe2 - 1;
+            }
+            if probe2 > bound2 {
+                win_end = probe2;
+                while win_end > win_start and strcharcodeat(src, win_end - 1) == 32 {
+                    win_end = win_end - 1;
+                }
+            }
+        }
+    }
+
+    // Build highlighted snippet inside [win_start, win_end)
+    let out_parts = [];
+    if win_start > 0 { push(out_parts, "..."); }
+    let cursor = win_start;
+    let si = 0;
+    while si < len(spans) {
+        let sp = spans[si];
+        let s0 = sp["start"];
+        let s1 = sp["end"];
+        if s1 > win_start and s0 < win_end {
+            let cs = if s0 < win_start { win_start } else { s0 };
+            let ce = if s1 > win_end { win_end } else { s1 };
+            if cs > cursor {
+                push(out_parts, str_slice(src, cursor, cs));
+            }
+            push(out_parts, "**");
+            push(out_parts, str_slice(src, cs, ce));
+            push(out_parts, "**");
+            cursor = ce;
+        }
+        si = si + 1;
+    }
+    if cursor < win_end {
+        push(out_parts, str_slice(src, cursor, win_end));
+    }
+    if win_end < slen { push(out_parts, "..."); }
+
+    return str_trim(str_join(out_parts, ""));
+}
+
+export BM25_VERSION;
+export bm25_fold_text;
+export bm25_normalize_greek_latin;
+export bm25_index_new;
+export bm25_index_add;
+export bm25_index_stats;
+export bm25_index_search;
+export bm25_rrf_fuse;
+export bm25_snippet_highlight;

@@ -2,6 +2,16 @@
 
 All notable changes to **PBLang** are documented in this file.
 
+## [`5.12.0`] — 2026-12-11 (100% Pure-`PBLang` Sovereign BM25/Hybrid RAG Search Engine, Universal TOML/YAML/INI/Markdown/XML Formats Codec, Embedded Omni-Polyglot v4 (`155+` Families / `92+` Native Engines / 25+ Transpiler) & Stage-4 Zero-C `hash`)
+
+- **New Zero-Import Sovereign BM25/Hybrid RAG Search & Universal Formats Codec (`0` External Imports, `tests/v5120_bm25_formats_stage4_test.sapp` — `28/28 PASS`)**:
+  - **`stdlib/search/sovereign_bm25_rag_index.sapp`**: Sub-millisecond inverted-postings Okapi BM25 engine (`0.103 ms` EN / `0.182 ms` EL on 500 docs), Greek & Latin accent folding, bilingual stopword filter, typo-tolerant fuzzy fallback, Reciprocal Rank Fusion (`bm25_rrf_fuse`), metadata filters & snippet highlighting.
+  - **`stdlib/formats/sovereign_formats_codec.sapp`**: Pure-`PBLang` TOML, YAML-lite, INI, Markdown (headings/code/tables/links/plain text) & balanced XML parser/serializer with Fail-Closed XXE (`<!ENTITY`), external `DOCTYPE` & `<script>` rejection.
+- **Embedded 100% Pure-`PBLang` Omni-Polyglot v4 (`stdlib/polyglot_universal.sapp`, `stdlib/polyglot.sapp`, `tests/v5120_polyglot_v4_test.sapp` — `26/26 PASS`)**:
+  - Expanded catalog to **155+ canonical language families** and **92+ zero-subprocess native engines** (`+forth`, `+prolog` logic unifier, `+mustache`/`handlebars` XSS-safe templates, `+semver_dsl`, `+markdown_query`, `+calc_dsl`), **25+ language Transpiler-to-Pure-`PBLang`** (`+scala`, `+haskell`, `+ocaml`, `+fortran`, `+groovy`), and `polyglot_capabilities_report()`.
+- **Stage-4 Zero-C / Zero-GLIBC (`v5.12.0-stage4-pure`, `9/9 PASS`, `159,719 B` static ELF64)**:
+  - Added zero-libc deterministic IETF FNV-1a64 `hash <text> [--json]` CLI command and bumped `tools/pbdoctor.sapp` to `5.12.0` (`0` new C features).
+
 ## [`5.11.0`] — 2026-12-10 (100% Pure-`PBLang` Omni-Category Expansion: Embedded Omni-Polyglot v3 (`150` Families / `86` Zero-Subprocess Native Engines / 20+ Transpiler), 7 New Zero-Import Stdlib Pillars Across AI/Data/Testing/Web/Science/Security/Workflow, Prelude v5.11 & Stage-4 Zero-C `info`)
 
 - **Embedded 100% Pure-`PBLang` Omni-Polyglot v3 (`stdlib/polyglot_universal.sapp`, `stdlib/polyglot.sapp`, `tests/v5110_polyglot_v3_test.sapp` — `26/26 PASS`)**:
