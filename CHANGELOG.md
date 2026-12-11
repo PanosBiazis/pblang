@@ -1,3 +1,13 @@
+## [5.16.0] - 2026-12-11
+
+### Added (100% Pure `PBLang` `.sapp` — Zero New C Feature Logic)
+- **Sovereign `PBW v1` Tensor Store, Tri-Vector Matryoshka Engine, Honest Linux RAPL Probe & `3:1` Hybrid BitNet Micro-LLM (`stdlib/ai/sovereign_noophyon_pbw_v8.sapp`, `0` imports, `34/34 PASS`)**:
+  - `PBW1` 2-bit packed ternary BitNet b1.58 shards (`4×` vs int8, `32×` vs f64, Fail-Closed SHA-256 tamper verification, $O(1)$ bounded LRU MoE expert cache).
+  - Bilingual EN↔EL `64D` Matryoshka embedder (`0.95–0.98` synonym cosine vs `0.04` cross-domain), `8 B` binary Hamming prefilter, `INT8` rerank (`Δ=0.0009` vs F64) & 3-way `RRF`.
+  - Hardware-true Linux RAPL probe (`/sys/class/powercap/intel-rapl:0/energy_uj`) with honest `RAPL_HW` vs `ESTIMATED` distinction.
+  - Pure-`PBLang` `3:1` Hybrid Post-Transformer (`DeltaNet` SSM + `dt=0` surprise shield + `4.0×` `MLA` KV compression + `BitNet b1.58 mul=0` + `Ponder` early-exit + `Medusa-2` speculative verify + byte-safe 288-token BPE).
+- **Stage-4 Zero-C `v5.16.0-stage4-pure` (`167,669 B` static ELF64, `9/9 PASS`)**, `tools/pbdoctor.sapp` (`5.16.0`), and full `36`-asset Universal Release (`23/23` emulated verify PASS).
+
 # Changelog
 
 All notable changes to **PBLang** are documented in this file.
