@@ -1,29 +1,30 @@
 # PBLang Cheat Sheet (for Humans & LLMs)
 
-> **Version:** `PBLang 5.21.0` · **File extension:** `.sapp` · **Zero external runtime dependencies**  
-> Designed as a single-page, high-signal reference so both **human developers** and **LLMs / AI coding agents** can write idiomatic, compile-clean `.sapp` code on the first try.
+> **Version:** `PBLang 5.22.0` · **File extension:** `.sapp` · **Zero external runtime dependencies**  
+> Designed as a single-page, high-signal reference so both **human developers** and **LLMs / AI coding agents** can write idiomatic, decoupled, compile-clean `.sapp` code on the first try.
 
 ---
 
 ## 1. CLI Essentials
 
 ```bash
-pblang run app.sapp                      # Execute a .sapp program
-pblang run app.sapp --sandbox            # Execute in capability sandbox (stdlib only, no host I/O)
-pblang -e 'println(6 * 7);'              # Evaluate inline PBLang code
-pblang repl                              # Launch interactive REPL
-pblang check app.sapp                    # Static type, safety & @nogc check (0 errors = ready)
-pblang lint app.sapp                     # Pure-PBLang strict static lint + Levenshtein hints (tools/pblint.sapp)
-pblang test tests/                       # Run test suite (--coverage for HTML/JSON coverage)
-pblang fmt --write app.sapp              # Format .sapp source files
-pblang build app.sapp -o app --aot-native # Build standalone native executable
-pblang build app.sapp --target wasm      # Cross-compile (x64, pe64, arm64, wasm, android-apk, rv32, ...)
-pblang lsp                               # Start JSON-RPC 2.0 Language Server
-pblang doctor --json                     # Pure-PBLang runtime/SIMD/hardware diagnostics (tools/pbdoctor.sapp)
-pblang run tools/pbflow.sapp -- guide    # Human-first scaffolding, lab_audit, override-demo & privacy audit
-pblang run tools/pbdesign.sapp -- themes # Sovereign Visual Design System (10 AAA themes, TUI/HTML/DrawList)
-pblang run tools/pbperf.sapp -- bench    # Hardware-near-peak SIMD/BitNet/SHA-256 speed profiler & advisor
-pblang run tools/pbbench.sapp -- --self  # Pure-PBLang micro-benchmark runner (min/avg/median/p95/ops_sec)
+pblang run app.sapp                         # Execute a .sapp program
+pblang run app.sapp --sandbox               # Execute in capability sandbox (stdlib only, no host I/O)
+pblang -e 'println(6 * 7);'                 # Evaluate inline PBLang code
+pblang repl                                 # Launch interactive REPL
+pblang check app.sapp                       # Static type, safety & @nogc check (0 errors = ready)
+pblang lint app.sapp                        # Pure-PBLang strict static lint + Levenshtein hints (tools/pblint.sapp)
+pblang test tests/                          # Run test suite (--coverage for HTML/JSON coverage)
+pblang fmt --write app.sapp                 # Format .sapp source files
+pblang build app.sapp -o app --aot-native   # Build standalone native executable
+pblang build app.sapp --target wasm         # Cross-compile (x64, pe64, arm64, wasm, android-apk, rv32, ...)
+pblang lsp                                  # Start JSON-RPC 2.0 Language Server
+pblang doctor --json                        # Pure-PBLang runtime/SIMD/hardware diagnostics (tools/pbdoctor.sapp)
+pblang run tools/pbreuse_audit.sapp --allow-all -- --json  # Audit stdlib/tools import graph, cycles & fragile paths
+pblang run tools/pbflow.sapp -- guide       # Human-first scaffolding, lab_audit, override-demo & privacy audit
+pblang run tools/pbdesign.sapp -- themes    # Sovereign Visual Design System (10 AAA themes, TUI/HTML/DrawList)
+pblang run tools/pbperf.sapp -- bench       # Hardware-near-peak SIMD/BitNet/SHA-256 speed profiler & advisor
+pblang run tools/pbbench.sapp -- --self     # Pure-PBLang micro-benchmark runner (min/avg/median/p95/ops_sec)
 ```
 
 ---
@@ -114,11 +115,12 @@ export VERSION, square;
 ```
 
 ```pblang
-// main.sapp
-let MU = import("math_utils.sapp");           // Relative or workspace path
-let Pre = import("stdlib:prelude.sapp");      // Unified ergonomic prelude
-let M  = import("stdlib:math.sapp");          // Standard library import
-println(MU.square(7));                        // 49
+// main.sapp — ALWAYS use canonical `stdlib:...` for standard library imports!
+let MU  = import("math_utils.sapp");               // Local workspace module
+let BC  = import("stdlib:core/binary_codec.sapp"); // 0-import leaf micro-kernel
+let Pre = import("stdlib:prelude.sapp");           // Functional & monadic prelude
+let M   = import("stdlib:math.sapp");              // Standard math library
+println(MU.square(7));                             // 49
 ```
 
 ---
@@ -127,33 +129,93 @@ println(MU.square(7));                        // 49
 
 | Category | Built-ins |
 | :--- | :--- |
-| **I/O & Debug** | `println(v)`, `print v;`, `assert(cond, msg)` |
-| **Types & Strings** | `str(v)`, `to_int(v)`, `to_float(v)`, `len(v)`, `is_map(v)`, `is_array(v)`, `is_string(v)`, `str_trim(s)`, `str_trim_start(s)`, `str_trim_end(s)`, `str_lower(s)`, `str_upper(s)`, `str_split(s, sep)`, `str_lines(s)`, `str_slice(s, start, end)`, `str_replace(s, old, new)`, `str_contains(s, sub)`, `str_starts_with(s, pre)`, `str_ends_with(s, suf)`, `str_index_of(s, sub)`, `str_last_index_of(s, sub)`, `str_count(s, sub)`, `str_reverse(s)`, `chr(cp)`, `ord(s)` |
+| **I/O & Debug** | `println(v)`, `eprintln(v)`, `print v;`, `assert(cond, msg)` |
+| **Types & Strings** | `str(v)`, `to_int(v)`, `to_float(v)`, `len(v)`, `is_map(v)`, `is_array(v)`, `is_string(v)`, `str_trim(s)`, `str_trim_start(s)`, `str_trim_end(s)`, `str_lower(s)`, `str_upper(s)`, `str_split(s, sep)`, `str_lines(s)`, `str_slice(s, start, end)`, `str_replace(s, old, new)`, `str_replace_all(s, old, new)`, `str_contains(s, sub)`, `str_starts_with(s, pre)`, `str_ends_with(s, suf)`, `str_index_of(s, sub)`, `str_last_index_of(s, sub)`, `str_count(s, sub)`, `str_reverse(s)`, `chr(cp)`, `ord(s)` |
 | **Bytes & UTF-8** | `str_to_bytes(s)`, `bytes_to_str(arr)`, `bytes_new(n)`, `bytes_concat(a, b)`, `bytes_xor(a, b)`, `bytes_fill(n, b)`, `bytes_index_of(hay, nd)`, `bytes_to_array(b)` |
 | **Arrays & Maps** | `push(arr, v)`, `pop(arr)`, `array_contains(a, v)`, `array_index_of(a, v)`, `array_reverse(a)`, `array_slice(a, s, e)`, `array_concat(a, b)`, `array_fill(n, v)`, `array_clone(a)`, `map_has(m, k)`, `map_get(m, k, def)`, `map_keys(m)`, `map_values(m)`, `map_entries(m)`, `map_merge(a, b)`, `map_clone(m)` |
-| **Math, Vector & BitNet** | `num_floor`, `num_ceil`, `num_abs`, `num_sqrt`, `num_clamp`, `num_lerp`, `num_round_dec`, `num_sign`, `num_isfinite`, `num_isnan`, `num_hypot`, `sin`, `cos`, `time_ms()`, `f64buf_from_array/to_array/add/sub/mul/scale/axpy/norm/cosine/softmax/rms_norm/argmax/matvec`, `bitnet_pack_ternary`, `bitnet_matvec` (`mul=0`) |
-| **JSON & Crypto** | `json_parse(s)`, `json_stringify(v)`, `sha256(v)`, `sha512(v)`, `hmac_sha256(k, m)`, `csprng_hex(n)` |
+| **Math, Vector & BitNet** | `num_floor`, `num_ceil`, `num_abs`, `num_sqrt`, `num_clamp`, `num_lerp`, `num_round_dec`, `num_sign`, `num_isfinite`, `num_isnan`, `num_hypot`, `sin`, `cos`, `time_ms()`, `clock()`, `f64buf_from_array/to_array/add/sub/mul/scale/axpy/norm/cosine/softmax/rms_norm/argmax/matvec`, `hpc_gemm`, `bitnet_pack_ternary`, `bitnet_matvec` (`mul=0`) |
+| **Concurrency** | `spawn(fn() { ... })`, `join(handle)`, `join_all(handles)` |
+| **JSON & Crypto** | `json_parse(s)`, `json_stringify(v)`, `sha256(v)`, `sha512(v)`, `hmac_sha256(k, m)`, `constant_time_eq(a, b)`, `csprng_hex(n)` |
 | **Filesystem & OS** | `fs_exists(p)`, `fs_stat(p)`, `fs_is_file(p)`, `fs_is_dir(p)`, `fs_size(p)`, `fs_read(p)`, `fs_write(p, s)`, `fs_read_bytes(p)`, `fs_write_bytes(p, arr)`, `fs_remove(p)`, `fs_listdir(dir)` (alias `fs_list`), `fs_temp_dir()`, `os_pid()`, `hardware_probe()` |
-| **Process & Env** | `env_get(k)`, `proc_spawn_wait(bin, argv)`, `os_exit(code)` |
+| **Process & Env** | `env_get(k)`, `os_args()`, `proc_spawn_wait(bin, argv)`, `os_exit(code)` |
 | **Native FFI** | `ffi_load(lib)`, `ffi_call_typed(handle, sym, sig, args)` |
 
 ---
 
-## 4. Native FFI & `@nogc` Systems Programming
+## 4. Decoupled Reuse Without Heavy Coupling (Builtin → 0-Import Leaf → Full Engine)
+
+Choose the **lightest tier** that solves your task so modules stay fast, auditable, and free of cyclic or transitive bloat (see [`docs/DECOUPLED_REUSE_AND_DEPENDENCY_GUIDE.md`](docs/DECOUPLED_REUSE_AND_DEPENDENCY_GUIDE.md)):
+
+| Tier | Coupling & Load Cost | When to Use | Canonical Entrypoints |
+| :--- | :--- | :--- | :--- |
+| **Tier 1: Zero-Cost VM Builtins** | `0` imports · native C/SIMD speed | Everyday hashing, JSON, clamping, array/map queries, contiguous SIMD math | `sha256()`, `json_parse()`, `num_clamp()`, `array_contains()`, `map_keys()`, `f64buf_*`, `hpc_gemm()`, `bitnet_matvec()` |
+| **Tier 2: 0-Import Leaf Micro-Kernels** | `1` leaf import · `0` transitive deps | Binary wire framing, ASCII/escape/edit-distance helpers, CLI args/boxes, civil dates | `stdlib:core/binary_codec.sapp` · `stdlib:core/text_primitives.sapp` · `stdlib:core/cli_common.sapp` · `stdlib:civil_date.sapp` |
+| **Tier 3A: Ergonomic / Functional Layers** | `1` self-contained `0`-import module | Batteries-included files/CSV/config/BM25/redact/TUI (`easy.sapp`) vs monadic `ok`/`err`/combinators/formatters (`prelude.sapp`) | `stdlib:easy.sapp` vs `stdlib:prelude.sapp` |
+| **Tier 3B: Full-Stack Domain Engines** | `0`-import domain engines (no cross-engine tangle) | Full RFC-3339/IANA TZ/Base32/58/Glob, multi-core governance/rate-limiting, SQL-Lite DataFrames, B-Tree/LRU/Deque collections, synthetic data generation | `stdlib:core/sovereign_datetime_tz_codec_kit.sapp` · `stdlib:core/sovereign_multicore_resource_governor.sapp` · `stdlib:data/sovereign_dataframe_sql_engine.sapp` · `stdlib:collections/sovereign_collections.sapp` |
+| **Tier 3C: Disambiguating Similar Names** | Pick exact domain engine — never import both blindly | `ai/sovereign_synthetic_data_generator.sapp` = ML training/curriculum corpus generator (`AI`-focused); `data/sovereign_synthetic_data_generator.sapp` = universal 64-lang / 28-script / 12-modality structured dataset & `sdg_audit_quality` generator | `stdlib:ai/sovereign_synthetic_data_generator.sapp` vs `stdlib:data/sovereign_synthetic_data_generator.sapp` |
+
+---
+
+## 5. Honest Architecture & Dependencies Truth Table
+
+| Runtime / Layer | Source Location | Static / Linked Dependencies | Optional Lazy `dlopen` | Rust / Shell-Out |
+| :--- | :--- | :--- | :--- | :--- |
+| **Stage-3 Host Runtime (`pblang`)** | `runtime_stage3/` (Pure C99 host VM + JIT + CLI) | **ONLY `libc.so.6` + `libm.so.6`** (`ldd` verified) | OpenSSL, SQLite3, X11, FreeType, zlib, OpenCL (only loaded on demand when invoked) | **`0` Rust** (`0` `_ZN` symbols in active `pblang`), **`0` `system()` / `popen()`** |
+| **Stage-4 Native ELF64 (`sovereign_pure_runtime`)** | `stdlib/devtools/sovereign_pure_runtime.sapp` | **`0` C, `0` Rust, `0` libc, `0` `.so`** (`~167 KB` static x86-64 binary using direct Linux syscalls!) | None (100% freestanding static ELF64) | **`0` Rust**, **`0` C**, **`0` external deps** |
+| **Standard Library & `58+` CLI Tools** | `stdlib/`, `tools/` | **100% Pure `PBLang` (`.sapp`)** | None | **`0` Python, `0` Node.js, `0` Rust** |
+| **Legacy Rust Workspace** | `crates/` + `Cargo.toml` | Archived reference bootstrap workspace only (not used by active `pblang` binary or releases) | — | Reference only |
+
+---
+
+## 6. Hardware-Near-Peak Optimization, Memory & Multi-Core Recipes
+
+### Zero-Copy SIMD `f64buf` (`hpc_gemm` & `f64buf_matvec`)
 
 ```pblang
-let libc = ffi_load("libc.so.6");
-let pid = ffi_call_typed(libc, "getpid", "()->i32", []);
-println("PID: " + str(pid));
+// Contiguous C-backed f64 buffers avoid boxed VM array overhead:
+//   - `hpc_gemm` achieves ~41.10 GFLOPS on 512x512 dense FP64 matmul
+//   - AVX2+FMA `f64buf_matvec` achieves ~12.64 GFLOPS on dense matrix-vector products
+let a = f64buf_from_array([1.0, 2.0, 3.0, 4.0]);
+let b = f64buf_from_array([5.0, 6.0, 7.0, 8.0]);
+let c = hpc_gemm(a, b, 2, 2, 2);                   // 2x2 * 2x2 dense GEMM
+let y = f64buf_matvec(a, f64buf_from_array([1.0, 1.0]), 2, 2);
+```
+
+### Multi-Core OS Threads, Memory Tuning & Zero-GC Hot Loops
+
+```bash
+# Control host worker threads and adaptive GC heap watermark (in MiB)
+PBLANG_WORKERS=8 PBLANG_GC_WATERMARK_MB=512 pblang run pipeline.sapp --allow-all
+
+# Measure real hardware throughput (SIMD, BitNet mul=0, SHA-256) and audit reuse health
+pblang run tools/pbperf.sapp -- bench --quick
+pblang run tools/pbreuse_audit.sapp --allow-all -- --json
 ```
 
 ```pblang
+// 1. Real OS threads via built-in spawn + join_all
+let h1 = spawn(fn() { return 20 * 2; });
+let h2 = spawn(fn() { return 1 + 1; });
+let parts = join_all([h1, h2]);                    // [40, 2]
+
+// 2. Deterministic multi-core map-reduce (drift == 0.0, auto-falls back safely when len < 256)
+let PS = import("stdlib:runtime/sovereign_parallel_stream_engine.sapp");
+let mr = PS.par_map_reduce(items, fn(x) { return x * x; }, fn(a, b) { return a + b; }, 0, 8, map{ os_threads: true });
+
+// 3. Micro-benchmark with p50/p95/p99 percentiles via prof_bench
+let PD = import("stdlib:devtools/sovereign_profiler_docgen_suite.sapp");
+let st = PD.prof_bench("kernel", 200, fn() { return f64buf_norm(a); });
+
+// 4. Native FFI & @nogc allocation-free inner loop
+let libc = ffi_load("libc.so.6");
+let pid = ffi_call_typed(libc, "getpid", "()->i32", []);
+
 @nogc
-fn fast_dot(a, b, n) {
+fn fast_dot(xs, ys, n) {
     let acc = 0.0;
     let i = 0;
     while i < n {
-        acc = acc + a[i] * b[i];
+        acc = acc + xs[i] * ys[i];
         i = i + 1;
     }
     return acc;
@@ -162,39 +224,44 @@ fn fast_dot(a, b, n) {
 
 ---
 
-## 5. High-Signal Standard Library Modules (`stdlib:...`)
+## 7. High-Signal Standard Library Modules (`stdlib:...`)
 
 | Domain | Import Path |
 | :--- | :--- |
+| **0-Import Leaf Micro-Kernels** | `stdlib:core/binary_codec.sapp` · `stdlib:core/text_primitives.sapp` · `stdlib:core/cli_common.sapp` · `stdlib:civil_date.sapp` |
 | **Human-First Easy, Prelude & DateTime/TZ/Codecs** | `stdlib:easy.sapp` · `stdlib:prelude.sapp` · `stdlib:core/sovereign_datetime_tz_codec_kit.sapp` · `stdlib:core/sovereign_datetime_workflow.sapp` |
-| **OS, BSD/Device Adapter & Multi-Core Governor** | `stdlib:os/universal_device_adapter.sapp` · `stdlib:os/sovereign_multicore_resource_governor.sapp` · `stdlib:os/universal_resource_and_memory_governor.sapp` · `stdlib:os/morphboot_uefi_tpm2_ring0_aot.sapp` |
-| **Parallel Streams, HNSW ANN, Perf & Graph/DP** | `stdlib:runtime/sovereign_parallel_stream_engine.sapp` · `stdlib:perf/sovereign_hw_peak_engine.sapp` · `stdlib:algorithms/sovereign_graph_algo_kit.sapp` |
-| **DataFrames, SQL-Lite, Formats & SynthData** | `stdlib:data/sovereign_dataframe_sql_engine.sapp` · `stdlib:data/sovereign_synthetic_data_generator.sapp` · `stdlib:data/sovereign_dataset_pipeline.sapp` · `stdlib:formats/sovereign_formats_codec.sapp` |
+| **OS, BSD/Device Adapter & Multi-Core Governor** | `stdlib:os/universal_device_adapter.sapp` · `stdlib:core/sovereign_multicore_resource_governor.sapp` · `stdlib:os/universal_resource_and_memory_governor.sapp` · `stdlib:os/morphboot_uefi_tpm2_ring0_aot.sapp` |
+| **Parallel Streams, HNSW ANN, Perf, Collections & Graph/DP** | `stdlib:runtime/sovereign_parallel_stream_engine.sapp` · `stdlib:perf/sovereign_hw_peak_engine.sapp` · `stdlib:collections/sovereign_collections.sapp` · `stdlib:algorithms/sovereign_graph_algo_kit.sapp` |
+| **DataFrames, SQL-Lite, Formats & SynthData** | `stdlib:data/sovereign_dataframe_sql_engine.sapp` · `stdlib:data/sovereign_synthetic_data_generator.sapp` · `stdlib:ai/sovereign_synthetic_data_generator.sapp` · `stdlib:data/sovereign_dataset_pipeline.sapp` · `stdlib:formats/sovereign_formats_codec.sapp` |
 | **Search / Sharded BM25 & Visual Design UI** | `stdlib:search/sovereign_bm25_rag_index.sapp` · `stdlib:ui/sovereign_design_system.sapp` · `stdlib:ui/sovereign_icon_theme_kit.sapp` |
 | **AI, BitNet PBW v1/v2, Compression & Bayes** | `stdlib:ai/sovereign_bitnet_checkpoint_loader.sapp` · `stdlib:ai/sovereign_noophyon_pbw_v8.sapp` · `stdlib:ai/sovereign_pbw_v2_nary_compress.sapp` · `stdlib:ai/sovereign_probabilistic_bayes.sapp` · `stdlib:ai/multimodal_perception_nd.sapp` · `stdlib:ai/weights_programming_and_labeling.sapp` · `stdlib:ai/quantum_heterogeneous_perception.sapp` |
-| **Security, Shield AV, Guardrails & PQC** | `stdlib:security/sovereign_realtime_shield_av.sapp` · `stdlib:security/sovereign_human_guardrails.sapp` · `stdlib:security/sovereign_zero_trust_kit.sapp` · `stdlib:pqc_mlkem768.sapp` · `stdlib:crypto/physics_bound_3family_its.sapp` · `stdlib:safety_guard.sapp` · `stdlib:parseltongue.sapp` |
+| **Security, Shield AV, Guardrails & PQC** | `stdlib:security/sovereign_realtime_shield_av.sapp` · `stdlib:security/sovereign_human_guardrails.sapp` · `stdlib:security/sovereign_zero_trust_kit.sapp` · `stdlib:pqc_mlkem768.sapp` · `stdlib:crypto/physics_bound_3family_its.sapp` · `stdlib:safety_guard.sapp` |
 | **Networking (`TLS 1.3`, `HTTP/2/3`, `CIDR`, `Web`)** | `stdlib:tls.sapp` · `stdlib:net/sovereign_net_cidr_dns_kit.sapp` · `stdlib:net/sovereign_web_api_kit.sapp` · `stdlib:net/http2_http3_adaptive.sapp` |
 | **Databases (`PBDB`, `Postgres`, `MSSQL`, `MySQL`)** | `stdlib:db/sovereign_unified_db.sapp` · `stdlib:db/postgres_wire_v3.sapp` |
 | **Math, Physics/Chem & Quantum (`Q0 → Q3`)** | `stdlib:mathematics.sapp` · `stdlib:math.sapp` · `stdlib:science/sovereign_physics_units_chem.sapp` · `stdlib:quantum_computing.sapp` · `stdlib:quantum/reversible_qmorph_compiler.sapp` |
-| **Profiler, DocGen, JSON Schema, Testing & Static** | `stdlib:devtools/sovereign_profiler_docgen_suite.sapp` · `stdlib:testing/sovereign_test_suite.sapp` · `stdlib:static_checker.sapp` · `stdlib:polyglot_universal.sapp` |
+| **Profiler, DocGen, JSON Schema, Testing, Stage-4 & Static** | `stdlib:devtools/sovereign_profiler_docgen_suite.sapp` · `stdlib:devtools/sovereign_pure_runtime.sapp` · `stdlib:testing/sovereign_test_suite.sapp` · `stdlib:static_checker.sapp` · `stdlib:polyglot_universal.sapp` |
 
 ---
 
-## 6. Critical Pitfalls for Humans & LLMs (Read Before Generating Code!)
+## 8. Critical Pitfalls for Humans & LLMs (Read Before Generating Code!)
 
-| Common Mistake (Don't) | Correct PBLang (Do) | Why |
-| :--- | :--- | :--- |
-| `{ a: 1, b: 2 }` | `map{ a: 1, b: 2 }` | `{ ... }` is a code block; maps **always** require `map{ ... }`. |
-| `&&`, `\|\|`, `!` | `and`, `or`, `not` | Boolean logic uses readable word operators. |
-| `let pub = ...;` | `let is_pub = ...;` | `pub` is a reserved keyword; do not use it as an identifier. |
-| `ffi_open("libc.so.6")` | `ffi_load("libc.so.6")` | Native FFI library loader builtin is `ffi_load`. |
-| `is_str(v)` | `is_string(v)` | String type predicate builtin is `is_string(v)`. |
-| `try { ... } catch { ... }` | `try { ... } catch e { ... }` or `try expr catch nil` | Block `catch` binds an error variable `e`; expression `try` takes a fallback value. |
-| Calling `pblang` without checking | Run `pblang check file.sapp` first | Verifies syntax, contracts, and `@nogc` cleanly (`0 error(s), 0 warning(s)`). |
+| # | Common Mistake (Don't) | Correct PBLang (Do) | Why |
+| :--- | :--- | :--- | :--- |
+| 1 | `{ a: 1, b: 2 }` | `map{ a: 1, b: 2 }` | `{ ... }` is a code block; maps **always** require `map{ ... }`. |
+| 2 | `&&`, `\|\|`, `!` | `and`, `or`, `not` | Boolean logic uses readable word operators. |
+| 3 | `let pub = ...;` | `let is_pub = ...;` | `pub` is a reserved keyword; do not use it as an identifier. |
+| 4 | `ffi_open("libc.so.6")` | `ffi_load("libc.so.6")` | Native FFI library loader builtin is `ffi_load`. |
+| 5 | `is_str(v)` | `is_string(v)` | String type predicate builtin is `is_string(v)`. |
+| 6 | `try { ... } catch { ... }` | `try { ... } catch e { ... }` or `try expr catch nil` | Block `catch` binds an error variable `e`; expression `try` takes a fallback value. |
+| 7 | Skipping static checks | Run `pblang check file.sapp` and `pblang lint file.sapp` | Verifies syntax, contracts, `@nogc`, and strict lint cleanly (`0 error(s), 0 warning(s)`). |
+| 8 | `import("stdlib/math.sapp")`, `import("../x.sapp")`, dynamic `"stdlib:" + name`, or cyclic imports | Always use canonical static `import("stdlib:...")` | Canonical `stdlib:` paths resolve cleanly across `--sandbox`, installed binaries, and `tools/pbreuse_audit.sapp`, with zero fragile relative jumps or circular dependencies. |
+
+> **Smart Non-Blocking SSOT Advisor (`pblang lint` + `stdlib:devtools/sovereign_ssot_advisor.sapp`):**  
+> Running `pblang lint file.sapp` automatically runs a fast (`~0.04 ms/file`), **non-blocking** reuse pass (`[ssot-hint:...]`, exit `0` by default) that flags shadowed builtins (`_clamp` → `num_clamp`), duplicated leaf helpers (`binary_codec`/`text_primitives`/`cli_common`/`civil_date`), fragile imports, high coupling (`>= 8` imports), and cross-file duplicates. Mark intentionally standalone files with `// @standalone-ssot` (or single helpers with `// @allow-dup`), pass `--no-ssot` to hide hints, or `--strict-ssot` to enforce in CI.
 
 ---
 
-## 7. Minimal Self-Contained Test Template
+## 9. Minimal Self-Contained Test Template
 
 ```pblang
 // tests/my_feature_test.sapp

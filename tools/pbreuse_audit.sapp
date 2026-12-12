@@ -1,0 +1,522 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// tools/pbreuse_audit.sapp — PBLang v5.22.0 Pure-PBLang Decoupled-Reuse & Import Graph Auditor
+//
+// Scans `stdlib/**/*.sapp`, `tools/*.sapp`, and `CHEATSHEET.md` to verify:
+//   - Zero-import standalone leaf-module ratio across `stdlib/`
+//   - Acyclic `stdlib:` import dependency graph (iterative 3-color DFS cycle detector)
+//   - Zero fragile `import("stdlib/...")` slash-prefix imports
+//   - Zero dynamic `import("stdlib:" + ...)` computed imports
+//   - Zero broken `stdlib:*.sapp` references in `CHEATSHEET.md`
+//
+// Usage:
+//   pblang run tools/pbreuse_audit.sapp --allow-all
+//   pblang run tools/pbreuse_audit.sapp --allow-all --json
+//   pblang run tools/pbreuse_audit.sapp --allow-all --strict --root .
+
+let CLI = import("stdlib:core/cli_common.sapp");
+
+let PBREUSE_AUDIT_VERSION = "5.22.0";
+
+// ============================================================================
+// Internal Scanning & Path Helpers
+// ============================================================================
+
+// Returns true iff character code `cc` is an identifier byte (`A-Z`, `a-z`, `0-9`, `_`).
+// Complexity: O(1).
+fn _ra_is_ident_cc(cc) {
+    return (cc >= 48 and cc <= 57)
+        or (cc >= 65 and cc <= 90)
+        or (cc >= 97 and cc <= 122)
+        or cc == 95;
+}
+
+// Returns true iff character code `cc` is valid inside a `stdlib:...sapp` path token.
+// Complexity: O(1).
+fn _ra_is_path_cc(cc) {
+    return (cc >= 48 and cc <= 57)
+        or (cc >= 65 and cc <= 90)
+        or (cc >= 97 and cc <= 122)
+        or cc == 95 or cc == 45 or cc == 46 or cc == 47;
+}
+
+// Returns true iff character code `cc` is ASCII horizontal whitespace (space or tab).
+// Complexity: O(1).
+fn _ra_is_ws(cc) {
+    return cc == 32 or cc == 9 or cc == 13;
+}
+
+// Recursively collects all `.sapp` files under `dir_path` into `out_arr` (relative paths).
+// Uses an explicit stack to avoid recursion depth limits.
+// Complexity: O(total entries visited).
+fn _ra_collect_sapp_files(root_dir, rel_dir, recursive) {
+    let out = [];
+    let stack = [rel_dir];
+    while len(stack) > 0 {
+        let cur_rel = pop(stack);
+        let full_dir = if cur_rel == "" { root_dir } else { root_dir + "/" + cur_rel };
+        let entries: any = [];
+        try {
+            let listed = fs_listdir(full_dir);
+            if is_array(listed) { entries = listed; }
+        } catch e {
+            entries = [];
+        }
+        let i = 0;
+        while i < len(entries) {
+            let name = str(entries[i]);
+            if name == "" or name == "." or name == ".." or str_starts_with(name, ".") {
+                i = i + 1;
+                continue;
+            }
+            let child_rel = if cur_rel == "" { name } else { cur_rel + "/" + name };
+            let child_full = root_dir + "/" + child_rel;
+            let is_dir = false;
+            try { is_dir = fs_is_dir(child_full) == true; } catch e { is_dir = false; }
+            if is_dir {
+                if recursive {
+                    push(stack, child_rel);
+                }
+            } elif str_ends_with(name, ".sapp") and CLI.cli_is_regular_file(child_full) {
+                push(out, child_rel);
+            }
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+// Parses a single source file and returns:
+//   map{ total_imports: int, stdlib_deps: [...], fragile: [...], dynamic: [...] }
+// Ignores `//` line comments and string literals outside `import(...)` call sites.
+// Complexity: O(len(src)).
+fn _ra_scan_source_imports(src, display_path) {
+    let lines = str_split(str_replace_all(src, "\r\n", "\n"), "\n");
+    let total_imports = 0;
+    let stdlib_deps = [];
+    let seen_deps = map{};
+    let fragile = [];
+    let dynamic = [];
+    let in_block_comment = false;
+
+    let ln_idx = 0;
+    while ln_idx < len(lines) {
+        let line = lines[ln_idx];
+        if not in_block_comment and not str_contains(line, "import") and not str_contains(line, "/*") {
+            ln_idx = ln_idx + 1;
+            continue;
+        }
+        let n = len(line);
+        let i = 0;
+        let in_str = false;
+
+        while i < n {
+            let c = strcharcodeat(line, i);
+            if in_block_comment {
+                if c == 42 and i + 1 < n and strcharcodeat(line, i + 1) == 47 {
+                    in_block_comment = false;
+                    i = i + 2;
+                } else {
+                    i = i + 1;
+                }
+                continue;
+            }
+            if in_str {
+                if c == 92 and i + 1 < n {
+                    i = i + 2;
+                } elif c == 34 {
+                    in_str = false;
+                    i = i + 1;
+                } else {
+                    i = i + 1;
+                }
+                continue;
+            }
+            // Start of line comment `//`
+            if c == 47 and i + 1 < n and strcharcodeat(line, i + 1) == 47 {
+                break;
+            }
+            // Start of block comment `/*`
+            if c == 47 and i + 1 < n and strcharcodeat(line, i + 1) == 42 {
+                in_block_comment = true;
+                i = i + 2;
+                continue;
+            }
+            // Start of non-import string literal
+            if c == 34 {
+                in_str = true;
+                i = i + 1;
+                continue;
+            }
+            // Match keyword `import` at identifier boundary
+            if c == 105 and i + 6 <= n and str_slice(line, i, i + 6) == "import" {
+                let prev_ok = i == 0 or not _ra_is_ident_cc(strcharcodeat(line, i - 1));
+                let next_ok = (i + 6 == n) or not _ra_is_ident_cc(strcharcodeat(line, i + 6));
+                if prev_ok and next_ok {
+                    let p = i + 6;
+                    while p < n and _ra_is_ws(strcharcodeat(line, p)) { p = p + 1; }
+                    if p < n and strcharcodeat(line, p) == 40 {
+                        p = p + 1;
+                        while p < n and _ra_is_ws(strcharcodeat(line, p)) { p = p + 1; }
+                        total_imports = total_imports + 1;
+                        if p < n and strcharcodeat(line, p) == 34 {
+                            // Parse string literal inside import("...")
+                            p = p + 1;
+                            let s_start = p;
+                            while p < n {
+                                let sc = strcharcodeat(line, p);
+                                if sc == 92 and p + 1 < n {
+                                    p = p + 2;
+                                } elif sc == 34 {
+                                    break;
+                                } else {
+                                    p = p + 1;
+                                }
+                            }
+                            let lit = str_slice(line, s_start, p);
+                            if p < n and strcharcodeat(line, p) == 34 { p = p + 1; }
+                            while p < n and _ra_is_ws(strcharcodeat(line, p)) { p = p + 1; }
+                            let after_cc = if p < n { strcharcodeat(line, p) } else { 0 };
+                            if after_cc == 43 {
+                                // '+' -> dynamic concatenation import("stdlib:" + ...)
+                                if str_starts_with(lit, "stdlib:") or str_starts_with(lit, "stdlib/") {
+                                    push(dynamic, display_path + ":" + str(ln_idx + 1) + " -> import(\"" + lit + "\" + ...)");
+                                }
+                            } else {
+                                if str_starts_with(lit, "stdlib:") {
+                                    let target = str_slice(lit, 7, len(lit));
+                                    if target != "" and not map_has(seen_deps, target) {
+                                        seen_deps[target] = true;
+                                        push(stdlib_deps, target);
+                                    }
+                                } elif str_starts_with(lit, "stdlib/") {
+                                    push(fragile, display_path + ":" + str(ln_idx + 1) + " -> import(\"" + lit + "\")");
+                                    let target_f = str_slice(lit, 7, len(lit));
+                                    if target_f != "" and not map_has(seen_deps, target_f) {
+                                        seen_deps[target_f] = true;
+                                        push(stdlib_deps, target_f);
+                                    }
+                                }
+                            }
+                        }
+                        i = p;
+                        continue;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        ln_idx = ln_idx + 1;
+    }
+
+    return map{
+        total_imports: total_imports,
+        stdlib_deps: stdlib_deps,
+        fragile: fragile,
+        dynamic: dynamic
+    };
+}
+
+// Runs iterative 3-color DFS on the `stdlib:` adjacency map (`node -> [deps...]`)
+// to detect circular import cycles without recursion-depth risk.
+// Complexity: O(V + E).
+fn _ra_detect_cycles(nodes, adj) {
+    let color = map{};
+    let cycles = [];
+    let seen_cycles = map{};
+
+    let ni = 0;
+    while ni < len(nodes) {
+        let start = nodes[ni];
+        if map_get(color, start, 0) != 0 {
+            ni = ni + 1;
+            continue;
+        }
+        let stack_nodes = [start];
+        let stack_eidx = [0];
+        let path_pos = map{};
+        color[start] = 1;
+        path_pos[start] = 0;
+
+        while len(stack_nodes) > 0 {
+            let top = len(stack_nodes) - 1;
+            let u = stack_nodes[top];
+            let ei = stack_eidx[top];
+            let edges = map_get(adj, u, []);
+            if ei < len(edges) {
+                stack_eidx[top] = ei + 1;
+                let v = edges[ei];
+                let vc = map_get(color, v, 0);
+                if vc == 1 {
+                    // Found back-edge u -> v forming a cycle
+                    let start_pos = map_get(path_pos, v, 0);
+                    let cyc_parts = [];
+                    let ci = start_pos;
+                    while ci < len(stack_nodes) {
+                        push(cyc_parts, stack_nodes[ci]);
+                        ci = ci + 1;
+                    }
+                    push(cyc_parts, v);
+                    let cyc_str = str_join(cyc_parts, " -> ");
+                    if not map_has(seen_cycles, cyc_str) {
+                        seen_cycles[cyc_str] = true;
+                        push(cycles, cyc_str);
+                    }
+                } elif vc == 0 and map_has(adj, v) {
+                    color[v] = 1;
+                    path_pos[v] = len(stack_nodes);
+                    push(stack_nodes, v);
+                    push(stack_eidx, 0);
+                }
+            } else {
+                color[u] = 2;
+                pop(stack_nodes);
+                pop(stack_eidx);
+            }
+        }
+        ni = ni + 1;
+    }
+    return cycles;
+}
+
+// Scans `CHEATSHEET.md` for every `stdlib:*.sapp` path reference and verifies each
+// exists as a regular file under `<root>/stdlib/`.
+// Complexity: O(len(cheatsheet_text)).
+fn _ra_audit_cheatsheet(root_dir) {
+    let cs_path = root_dir + "/CHEATSHEET.md";
+    if not CLI.cli_is_regular_file(cs_path) {
+        return map{ checked: 0, broken: [], present: false };
+    }
+    let text = "";
+    try { text = fs_read(cs_path); } catch e { text = ""; }
+    let n = len(text);
+    let seen = map{};
+    let checked = 0;
+    let broken = [];
+    let i = 0;
+    while i + 7 < n {
+        if strcharcodeat(text, i) == 115 and str_slice(text, i, i + 7) == "stdlib:" {
+            let p = i + 7;
+            let start = p;
+            while p < n and _ra_is_path_cc(strcharcodeat(text, p)) {
+                p = p + 1;
+            }
+            let rel = str_slice(text, start, p);
+            if str_ends_with(rel, ".sapp") and not str_contains(rel, "..") and len(rel) > 5 {
+                if not map_has(seen, rel) {
+                    seen[rel] = true;
+                    checked = checked + 1;
+                    let full_target = root_dir + "/stdlib/" + rel;
+                    if not CLI.cli_is_regular_file(full_target) {
+                        push(broken, "stdlib:" + rel);
+                    }
+                }
+            }
+            i = p;
+        } else {
+            i = i + 1;
+        }
+    }
+    return map{ checked: checked, broken: broken, present: true };
+}
+
+// ============================================================================
+// Public Audit Runner
+// ============================================================================
+
+// Audits the repository at `root_dir` and returns the structured audit report map.
+// Complexity: O(total source bytes + V + E).
+fn audit_repo(root_dir = ".") {
+    let stdlib_rel_files = _ra_collect_sapp_files(root_dir, "stdlib", true);
+    let tools_rel_files = _ra_collect_sapp_files(root_dir, "tools", false);
+
+    let stdlib_nodes = [];
+    let adj = map{};
+    let standalone_count = 0;
+    let fragile_details = [];
+    let dynamic_details = [];
+
+    let si = 0;
+    while si < len(stdlib_rel_files) {
+        let rel = stdlib_rel_files[si];
+        let mod_name = if str_starts_with(rel, "stdlib/") {
+            str_slice(rel, 7, len(rel))
+        } else {
+            rel
+        };
+        let src = "";
+        try { src = fs_read(root_dir + "/" + rel); } catch e { src = ""; }
+        let scan = _ra_scan_source_imports(src, rel);
+        if scan.total_imports == 0 {
+            standalone_count = standalone_count + 1;
+        }
+        push(stdlib_nodes, mod_name);
+        adj[mod_name] = scan.stdlib_deps;
+        let fi = 0;
+        while fi < len(scan.fragile) {
+            push(fragile_details, scan.fragile[fi]);
+            fi = fi + 1;
+        }
+        let di = 0;
+        while di < len(scan.dynamic) {
+            push(dynamic_details, scan.dynamic[di]);
+            di = di + 1;
+        }
+        si = si + 1;
+    }
+
+    let ti = 0;
+    while ti < len(tools_rel_files) {
+        let trel = tools_rel_files[ti];
+        let tsrc = "";
+        try { tsrc = fs_read(root_dir + "/" + trel); } catch e { tsrc = ""; }
+        let tscan = _ra_scan_source_imports(tsrc, trel);
+        let tfi = 0;
+        while tfi < len(tscan.fragile) {
+            push(fragile_details, tscan.fragile[tfi]);
+            tfi = tfi + 1;
+        }
+        let tdi = 0;
+        while tdi < len(tscan.dynamic) {
+            push(dynamic_details, tscan.dynamic[tdi]);
+            tdi = tdi + 1;
+        }
+        ti = ti + 1;
+    }
+
+    let cycles = _ra_detect_cycles(stdlib_nodes, adj);
+    let cs = _ra_audit_cheatsheet(root_dir);
+
+    let n_stdlib = len(stdlib_rel_files);
+    let n_tools = len(tools_rel_files);
+    let pct = if n_stdlib > 0 {
+        num_floor((standalone_count * 1000) / n_stdlib) / 10
+    } else {
+        0
+    };
+
+    let n_cycles = len(cycles);
+    let n_fragile = len(fragile_details);
+    let n_dynamic = len(dynamic_details);
+    let n_cs_broken = len(cs.broken);
+    let ok = n_cycles == 0 and n_fragile == 0 and n_dynamic == 0 and n_cs_broken == 0;
+
+    let cap_cycles = if len(cycles) > 25 { array_slice(cycles, 0, 25) } else { cycles };
+    let cap_fragile = if len(fragile_details) > 25 { array_slice(fragile_details, 0, 25) } else { fragile_details };
+    let cap_dynamic = if len(dynamic_details) > 25 { array_slice(dynamic_details, 0, 25) } else { dynamic_details };
+    let cap_cs = if len(cs.broken) > 25 { array_slice(cs.broken, 0, 25) } else { cs.broken };
+
+    return map{
+        version: PBREUSE_AUDIT_VERSION,
+        ok: ok,
+        root: root_dir,
+        stdlib_files: n_stdlib,
+        tools_files: n_tools,
+        standalone_zero_import_count: standalone_count,
+        standalone_pct: pct,
+        circular_import_cycles: n_cycles,
+        fragile_stdlib_slash_imports: n_fragile,
+        dynamic_stdlib_imports: n_dynamic,
+        cheatsheet_checked_paths: cs.checked,
+        cheatsheet_broken_paths: n_cs_broken,
+        circular_cycle_samples: cap_cycles,
+        fragile_import_samples: cap_fragile,
+        dynamic_import_samples: cap_dynamic,
+        cheatsheet_broken_samples: cap_cs
+    };
+}
+
+// Formats a human-readable boxed summary of the audit report using `cli_common.cli_box_render`.
+// Complexity: O(number of summary lines).
+fn format_human_report(rep) {
+    let status_lbl = if rep.ok { "PASS (0 issues)" } else { "ISSUES FOUND" };
+    let lines = [
+        "Status                : " + status_lbl,
+        "Root                  : " + str(rep.root),
+        "Stdlib .sapp files    : " + str(rep.stdlib_files),
+        "Tools .sapp files     : " + str(rep.tools_files),
+        "Standalone (0-import) : " + str(rep.standalone_zero_import_count) + " (" + str(rep.standalone_pct) + "%)",
+        "Circular cycles (DFS) : " + str(rep.circular_import_cycles),
+        "Fragile stdlib/ imp.  : " + str(rep.fragile_stdlib_slash_imports),
+        "Dynamic stdlib: imp.  : " + str(rep.dynamic_stdlib_imports),
+        "CHEATSHEET broken     : " + str(rep.cheatsheet_broken_paths) + " / " + str(rep.cheatsheet_checked_paths) + " checked"
+    ];
+    if len(rep.circular_cycle_samples) > 0 {
+        push(lines, "Sample cycle          : " + str(rep.circular_cycle_samples[0]));
+    }
+    if len(rep.fragile_import_samples) > 0 {
+        push(lines, "Sample fragile        : " + str(rep.fragile_import_samples[0]));
+    }
+    if len(rep.dynamic_import_samples) > 0 {
+        push(lines, "Sample dynamic        : " + str(rep.dynamic_import_samples[0]));
+    }
+    if len(rep.cheatsheet_broken_samples) > 0 {
+        push(lines, "Sample broken doc     : " + str(rep.cheatsheet_broken_samples[0]));
+    }
+    let title = "PBLang v" + str(rep.version) + " Decoupled-Reuse & Import Graph Auditor";
+    return CLI.cli_box_render(title, lines, 0);
+}
+
+// CLI entry point for `tools/pbreuse_audit.sapp`.
+// Supports `--json`, `--strict`, `--root <dir>`, `--root=<dir>`, and `--help`.
+// Complexity: O(audit_repo).
+fn pbreuse_audit_run(cli_args: any = nil) {
+    let args = if cli_args != nil {
+        CLI.cli_user_args("pbreuse_audit.sapp", cli_args)
+    } else {
+        CLI.cli_user_args("pbreuse_audit.sapp")
+    };
+    let json_mode = false;
+    let strict_exit = false;
+    let root_dir = ".";
+    let i = 0;
+    while i < len(args) {
+        let a = str(args[i]);
+        if a == "--json" {
+            json_mode = true;
+        } elif a == "--strict" or a == "--fail" {
+            strict_exit = true;
+        } elif a == "--root" and i + 1 < len(args) {
+            i = i + 1;
+            root_dir = str(args[i]);
+        } elif str_starts_with(a, "--root=") {
+            root_dir = str_slice(a, 7, len(a));
+        } elif a == "--help" or a == "-h" {
+            println("Usage: pblang run tools/pbreuse_audit.sapp --allow-all [--json] [--strict] [--root <dir>]");
+            return map{ ok: true, help: true };
+        }
+        i = i + 1;
+    }
+
+    let rep = audit_repo(root_dir);
+    if json_mode {
+        println(json_stringify(rep));
+    } else {
+        println(format_human_report(rep));
+    }
+    if strict_exit and not rep.ok {
+        os_exit(1);
+    }
+    return rep;
+}
+
+export PBREUSE_AUDIT_VERSION;
+export audit_repo;
+export format_human_report;
+export pbreuse_audit_run;
+
+let _ra_entry_args = [];
+try { _ra_entry_args = os_args(); } catch e { _ra_entry_args = []; }
+let _ra_is_main = false;
+let _ra_i = 0;
+while _ra_i < len(_ra_entry_args) and _ra_i < 3 {
+    let _ra_tok = str(_ra_entry_args[_ra_i]);
+    if str_ends_with(_ra_tok, "pbreuse_audit.sapp") {
+        _ra_is_main = true;
+        break;
+    }
+    _ra_i = _ra_i + 1;
+}
+if _ra_is_main {
+    pbreuse_audit_run(_ra_entry_args);
+}

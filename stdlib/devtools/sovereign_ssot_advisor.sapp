@@ -1,0 +1,482 @@
+// =============================================================================
+// PBLang v5.22.0 — Sovereign Smart SSOT & Duplication Advisor (100% Pure PBLang)
+// =============================================================================
+// Zero external imports. Zero global mutable state. Non-blocking by default.
+//
+// Purpose:
+//   Solves copy-paste drift & unnecessary mega-coupling once and for all via
+//   fast, smart, NON-RESTRICTIVE advisory warnings (never blocks builds or
+//   standalone modules unless the developer explicitly opts into --strict).
+//
+// Smart Suppression Pragmas (honored automatically):
+//   // @standalone-ssot          — whole file is intentionally standalone (e.g. initrd)
+//   // @allow-dup                — suppress duplication hints on next line/function
+//   // @allow-dup:<RULE_ID>      — suppress a specific rule on next line/function
+//
+// Advisory Rules (all severity "hint" or "warn", non-blocking by default):
+//   SSOT_BUILTIN_SHADOW   — local helper duplicates a zero-cost native VM builtin
+//   SSOT_LEAF_PRIMITIVE   — local helper/table duplicates a 0-import leaf micro-kernel
+//   SSOT_FRAGILE_IMPORT   — CWD-fragile "stdlib/..." or relative "../..." import
+//   SSOT_HIGH_COUPLING    — module imports >= 8 dependencies (wide blast radius)
+//   SSOT_CROSS_FILE_DUP   — identical normalized function stem/body across >= 2 files
+//
+// Usage:
+//   let Adv = import("stdlib:devtools/sovereign_ssot_advisor.sapp");
+//   let rep = Adv.ssot_advise_source("app.sapp", fs_read("app.sapp"));
+//   println(Adv.ssot_format_report(rep));
+// =============================================================================
+
+let SSOT_ADVISOR_VERSION = "5.22.0";
+
+// Polymorphic API names intentionally shared across independent modules.
+fn _ssot_is_polymorphic_api(name) {
+    return name == "new" or name == "create" or name == "open" or name == "close"
+        or name == "run" or name == "main" or name == "init" or name == "reset"
+        or name == "parse" or name == "encode" or name == "decode" or name == "format"
+        or name == "validate" or name == "verify" or name == "check" or name == "status"
+        or name == "stats" or name == "summary" or name == "build" or name == "render"
+        or name == "analyze" or name == "available" or name == "get" or name == "set"
+        or name == "add" or name == "remove" or name == "delete" or name == "clear"
+        or name == "list" or name == "find" or name == "search" or name == "query"
+        or name == "load" or name == "save" or name == "read" or name == "write"
+        or name == "start" or name == "stop" or name == "step" or name == "tick"
+        or name == "help" or name == "version" or name == "info" or name == "plan"
+        or name == "execute" or name == "eval" or name == "compile" or name == "test";
+}
+
+// Check whether a file path is itself one of the canonical 0-import leaf providers.
+fn _ssot_is_canonical_provider(file_path) {
+    let p = str_lower(str(file_path));
+    return str_contains(p, "stdlib/core/binary_codec.sapp")
+        or str_contains(p, "stdlib/core/text_primitives.sapp")
+        or str_contains(p, "stdlib/core/cli_common.sapp")
+        or str_contains(p, "stdlib/civil_date.sapp")
+        or str_contains(p, "stdlib/sha256_pb.sapp")
+        or str_contains(p, "stdlib/devtools/sovereign_ssot_advisor.sapp");
+}
+
+// Strip single-leading underscore and common short module prefixes (e.g. _ez_clamp -> clamp).
+fn _ssot_normalize_stem(fn_name) {
+    let s = str(fn_name);
+    if str_starts_with(s, "_") {
+        s = str_slice(s, 1, len(s));
+    }
+    let idx = str_index_of(s, "_");
+    if idx >= 1 and idx <= 4 and idx + 2 < len(s) {
+        let tail = str_slice(s, idx + 1, len(s));
+        if tail == "clamp" or tail == "abs" or tail == "min" or tail == "max"
+            or tail == "contains" or tail == "keys" or tail == "is_digit"
+            or tail == "is_hex" or tail == "is_hex_digit" or tail == "pad2"
+            or tail == "escape_html" or tail == "html_escape" or tail == "escape_json"
+            or tail == "json_escape" or tail == "levenshtein" or tail == "levenshtein_distance"
+            or tail == "read_u16_le" or tail == "read_u32_le" or tail == "read_u64_le"
+            or tail == "put_u16_le" or tail == "put_u32_le" or tail == "bytes_to_hex"
+            or tail == "hex_to_bytes" or tail == "append_bytes" or tail == "user_args"
+            or tail == "strip_ansi" or tail == "term_width" or tail == "color_enabled"
+            or tail == "is_leap_year" or tail == "days_in_month" or tail == "weekday" {
+            return tail;
+        }
+    }
+    return s;
+}
+
+// Extract identifier right after "fn " on a trimmed source line.
+fn _ssot_extract_fn_name(trimmed) {
+    let rest = "";
+    if str_starts_with(trimmed, "fn ") {
+        rest = str_trim(str_slice(trimmed, 3, len(trimmed)));
+    } else if str_starts_with(trimmed, "pub fn ") {
+        rest = str_trim(str_slice(trimmed, 7, len(trimmed)));
+    } else {
+        return "";
+    }
+    let lp = str_index_of(rest, "(");
+    if lp <= 0 { return ""; }
+    return str_trim(str_slice(rest, 0, lp));
+}
+
+// Check if line or preceding line carries an @allow-dup suppression pragma for rule_id.
+fn _ssot_is_suppressed(prev_line, cur_line, rule_id) {
+    let combo = str(prev_line) + "\n" + str(cur_line);
+    if str_contains(combo, "@allow-dup:" + rule_id) { return true; }
+    if str_contains(combo, "@allow-dup") and not str_contains(combo, "@allow-dup:") {
+        return true;
+    }
+    return false;
+}
+
+// Build a structured advisory warning record.
+fn _ssot_make_hint(rule_id, severity, file_path, line_no, symbol, message, suggestion) {
+    return map{
+        rule: rule_id,
+        severity: severity,
+        file: file_path,
+        line: line_no,
+        symbol: symbol,
+        message: message,
+        suggestion: suggestion,
+        blocking: false
+    };
+}
+
+// Analyze a single .sapp source string and return smart, non-blocking SSOT advisory hints.
+// Complexity: O(n) single linear pass over lines (typically < 1 ms per file).
+fn ssot_advise_source(file_path, source_text, opts = nil) {
+    let t0 = clock() * 1000.0;
+    let src = str(source_text ?? "");
+    let fpath = str(file_path ?? "<memory>");
+    let max_imports = 8;
+    if is_map(opts) and map_has(opts, "max_imports") {
+        let mi = floor(opts["max_imports"]);
+        if mi >= 2 { max_imports = mi; }
+    }
+
+    let standalone_opted = str_contains(src, "@standalone-ssot");
+    let is_provider = _ssot_is_canonical_provider(fpath);
+    let hints = [];
+    let functions = [];
+    let import_count = 0;
+
+    let lines = str_split(src, "\n");
+    let n_lines = len(lines);
+    let seen_hex_table = false;
+    let seen_sha_k = false;
+    let prev_line = "";
+
+    let i = 0;
+    while i < n_lines {
+        let raw = lines[i];
+        let trimmed = str_trim(raw);
+        let line_no = i + 1;
+
+        if len(trimmed) > 0 and not str_starts_with(trimmed, "//") {
+            // 1. Check imports: fragile "stdlib/...", relative "../...", and import fan-out.
+            if str_contains(trimmed, "import(") {
+                import_count = import_count + 1;
+                if not _ssot_is_suppressed(prev_line, trimmed, "SSOT_FRAGILE_IMPORT") {
+                    if str_contains(trimmed, "import(\"stdlib/") {
+                        push(hints, _ssot_make_hint(
+                            "SSOT_FRAGILE_IMPORT", "warn", fpath, line_no, "import",
+                            "CWD-fragile import(\"stdlib/...\") breaks outside repository root",
+                            "Use canonical import(\"stdlib:...\") instead"
+                        ));
+                    } else if str_contains(trimmed, "import(\"../") or str_contains(trimmed, "import(\"./") {
+                        push(hints, _ssot_make_hint(
+                            "SSOT_FRAGILE_IMPORT", "hint", fpath, line_no, "import",
+                            "Relative import path is fragile when modules are moved or reused",
+                            "Prefer canonical import(\"stdlib:...\") for stdlib modules"
+                        ));
+                    }
+                }
+            }
+
+            // 2. Detect duplicated inline constants (hex table / SHA-256 K-table) unless standalone or provider.
+            if not standalone_opted and not is_provider {
+                if not seen_hex_table and str_contains(trimmed, "\"0123456789abcdef\"") {
+                    seen_hex_table = true;
+                    if not _ssot_is_suppressed(prev_line, trimmed, "SSOT_LEAF_PRIMITIVE") {
+                        push(hints, _ssot_make_hint(
+                            "SSOT_LEAF_PRIMITIVE", "hint", fpath, line_no, "hex_table",
+                            "Inline hex lookup table duplicates canonical 0-import leaf",
+                            "Reuse bytes_to_hex()/hex_to_bytes() from stdlib:core/binary_codec.sapp (0 imports) or add // @standalone-ssot"
+                        ));
+                    }
+                }
+                if not seen_sha_k and (str_contains(trimmed, "0x428a2f98") or str_contains(trimmed, "1116352408")) {
+                    seen_sha_k = true;
+                    if not _ssot_is_suppressed(prev_line, trimmed, "SSOT_BUILTIN_SHADOW") {
+                        push(hints, _ssot_make_hint(
+                            "SSOT_BUILTIN_SHADOW", "hint", fpath, line_no, "sha256_k",
+                            "Inline SHA-256 K-constants duplicate the native VM sha256() builtin",
+                            "Call native sha256(s) directly (or stdlib:sha256_pb.sapp for bare-metal)"
+                        ));
+                    }
+                }
+            }
+
+            // 3. Function declarations: detect builtin shadows, leaf duplicates & collect for cross-file index.
+            let fn_name = _ssot_extract_fn_name(trimmed);
+            if len(fn_name) > 0 {
+                let stem = _ssot_normalize_stem(fn_name);
+                // Capture compact 4-line body signature for fast cross-file structural comparison.
+                let sig_parts = [];
+                let k = i;
+                while k < n_lines and k < i + 5 {
+                    let s_ln = str_trim(lines[k]);
+                    if len(s_ln) > 0 and not str_starts_with(s_ln, "//") {
+                        push(sig_parts, s_ln);
+                    }
+                    k = k + 1;
+                }
+                let body_fp = sha256(str_join(sig_parts, "|"));
+                push(functions, map{
+                    name: fn_name,
+                    stem: stem,
+                    line: line_no,
+                    fingerprint: str_slice(body_fp, 0, 16)
+                });
+
+                if not standalone_opted and not is_provider {
+                    // Builtin shadow hints
+                    if not _ssot_is_suppressed(prev_line, trimmed, "SSOT_BUILTIN_SHADOW") {
+                        if stem == "clamp" {
+                            push(hints, _ssot_make_hint(
+                                "SSOT_BUILTIN_SHADOW", "hint", fpath, line_no, fn_name,
+                                "Local helper '" + fn_name + "' duplicates native builtin num_clamp(x, lo, hi)",
+                                "Call num_clamp(x, lo, hi) directly (0 imports, native speed) or tag // @allow-dup"
+                            ));
+                        } else if stem == "abs" {
+                            push(hints, _ssot_make_hint(
+                                "SSOT_BUILTIN_SHADOW", "hint", fpath, line_no, fn_name,
+                                "Local helper '" + fn_name + "' duplicates native builtin num_abs(x)",
+                                "Call num_abs(x) directly (0 imports, native speed) or tag // @allow-dup"
+                            ));
+                        } else if stem == "contains" {
+                            push(hints, _ssot_make_hint(
+                                "SSOT_BUILTIN_SHADOW", "hint", fpath, line_no, fn_name,
+                                "Local helper '" + fn_name + "' may duplicate native array_contains()/str_contains()",
+                                "Prefer native array_contains(arr, x) / str_contains(s, sub) when semantics match"
+                            ));
+                        } else if stem == "keys" {
+                            push(hints, _ssot_make_hint(
+                                "SSOT_BUILTIN_SHADOW", "hint", fpath, line_no, fn_name,
+                                "Local helper '" + fn_name + "' may duplicate native map_keys(m)",
+                                "Prefer native map_keys(m) directly (0 imports)"
+                            ));
+                        }
+                    }
+
+                    // 0-import leaf micro-kernel hints
+                    if not _ssot_is_suppressed(prev_line, trimmed, "SSOT_LEAF_PRIMITIVE") {
+                        if stem == "read_u16_le" or stem == "read_u32_le" or stem == "read_u64_le"
+                            or stem == "put_u16_le" or stem == "put_u32_le"
+                            or stem == "bytes_to_hex" or stem == "hex_to_bytes" or stem == "append_bytes" {
+                            push(hints, _ssot_make_hint(
+                                "SSOT_LEAF_PRIMITIVE", "hint", fpath, line_no, fn_name,
+                                "Binary/hex helper '" + fn_name + "' exists in 0-import leaf stdlib:core/binary_codec.sapp",
+                                "Reuse stdlib:core/binary_codec.sapp (0 imports, isolated blast radius) or tag // @standalone-ssot"
+                            ));
+                        } else if stem == "is_digit" or stem == "is_hex_digit" or stem == "is_hex"
+                            or stem == "pad2" or stem == "escape_html" or stem == "html_escape"
+                            or stem == "escape_json" or stem == "json_escape"
+                            or stem == "levenshtein" or stem == "levenshtein_distance" {
+                            push(hints, _ssot_make_hint(
+                                "SSOT_LEAF_PRIMITIVE", "hint", fpath, line_no, fn_name,
+                                "Text helper '" + fn_name + "' exists in 0-import leaf stdlib:core/text_primitives.sapp",
+                                "Reuse stdlib:core/text_primitives.sapp (0 imports, isolated blast radius) or tag // @standalone-ssot"
+                            ));
+                        } else if stem == "user_args" or stem == "strip_ansi" or stem == "term_width" or stem == "color_enabled" {
+                            push(hints, _ssot_make_hint(
+                                "SSOT_LEAF_PRIMITIVE", "hint", fpath, line_no, fn_name,
+                                "CLI helper '" + fn_name + "' exists in 0-import leaf stdlib:core/cli_common.sapp",
+                                "Reuse stdlib:core/cli_common.sapp (0 imports, uniform terminal UX) or tag // @standalone-ssot"
+                            ));
+                        } else if stem == "is_leap_year" or stem == "days_in_month" or stem == "weekday" {
+                            push(hints, _ssot_make_hint(
+                                "SSOT_LEAF_PRIMITIVE", "hint", fpath, line_no, fn_name,
+                                "Calendar helper '" + fn_name + "' exists in 0-import leaf stdlib:civil_date.sapp",
+                                "Reuse stdlib:civil_date.sapp (49 LOC, 0 imports) or tag // @standalone-ssot"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        prev_line = trimmed;
+        i = i + 1;
+    }
+
+    // 4. High coupling hint (blast-radius guard)
+    if import_count >= max_imports and not standalone_opted {
+        push(hints, _ssot_make_hint(
+            "SSOT_HIGH_COUPLING", "hint", fpath, 1, "imports",
+            "Module imports " + str(import_count) + " dependencies (>= " + str(max_imports) + " blast-radius threshold)",
+            "Consider splitting into smaller autonomous modules that import only 0-import leaf kernels"
+        ));
+    }
+
+    let elapsed_ms = (clock() * 1000.0) - t0;
+    return map{
+        ok: true,
+        advisory_only: true,
+        file: fpath,
+        standalone_opted: standalone_opted,
+        import_count: import_count,
+        function_count: len(functions),
+        functions: functions,
+        hint_count: len(hints),
+        hints: hints,
+        elapsed_ms: elapsed_ms
+    };
+}
+
+// Analyze a single file on disk and return its smart non-blocking SSOT advisory report.
+// Complexity: O(file_bytes).
+fn ssot_advise_file(file_path, opts = nil) {
+    if not fs_exists(file_path) {
+        return map{ ok: false, error: "file not found: " + str(file_path), hint_count: 0, hints: [] };
+    }
+    let src = "";
+    try {
+        src = fs_read(file_path);
+    } catch e {
+        return map{ ok: false, error: "failed to read " + str(file_path) + ": " + str(e), hint_count: 0, hints: [] };
+    }
+    return ssot_advise_source(file_path, src, opts);
+}
+
+// Scan multiple files (a whole project or directory list) and detect BOTH per-file hints
+// AND cross-file duplicated function stems/fingerprints without ever blocking execution.
+// Complexity: O(total_lines + total_functions).
+fn ssot_advise_project(file_paths, opts = nil) {
+    let t0 = clock() * 1000.0;
+    let per_file_hints = [];
+    let cross_file_hints = [];
+    let by_fp = map{};
+    let by_stem = map{};
+    let files_scanned = 0;
+    let standalone_files = 0;
+    let total_functions = 0;
+
+    let min_cross_files = 2;
+    if is_map(opts) and map_has(opts, "min_cross_files") {
+        let mc = floor(opts["min_cross_files"]);
+        if mc >= 2 { min_cross_files = mc; }
+    }
+
+    for fpath in file_paths {
+        let rep = ssot_advise_file(fpath, opts);
+        if is_map(rep) and rep["ok"] == true {
+            files_scanned = files_scanned + 1;
+            if rep["standalone_opted"] == true {
+                standalone_files = standalone_files + 1;
+            }
+            for h in rep["hints"] {
+                push(per_file_hints, h);
+            }
+            for fn_rec in rep["functions"] {
+                total_functions = total_functions + 1;
+                let nm = fn_rec["name"];
+                let st = fn_rec["stem"];
+                if not _ssot_is_polymorphic_api(nm) and not _ssot_is_polymorphic_api(st) and len(st) >= 4 {
+                    let loc = fpath + ":" + str(fn_rec["line"]);
+                    // Track exact body-fingerprint matches across files
+                    let fp = fn_rec["fingerprint"];
+                    if not map_has(by_fp, fp) {
+                        by_fp[fp] = map{ name: nm, locs: [loc], files: [fpath] };
+                    } else {
+                        let entry = by_fp[fp];
+                        if not array_contains(entry["files"], fpath) {
+                            push(entry["locs"], loc);
+                            push(entry["files"], fpath);
+                        }
+                    }
+                    // Track identical non-polymorphic helper stems across files
+                    if not map_has(by_stem, st) {
+                        by_stem[st] = map{ locs: [loc], files: [fpath] };
+                    } else {
+                        let se = by_stem[st];
+                        if not array_contains(se["files"], fpath) {
+                            push(se["locs"], loc);
+                            push(se["files"], fpath);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Emit cross-file exact-fingerprint duplicate hints first (highest confidence)
+    let reported_stems = map{};
+    let fp_keys = map_keys(by_fp);
+    for fp in fp_keys {
+        let e = by_fp[fp];
+        if len(e["files"]) >= min_cross_files {
+            let nm = e["name"];
+            let st = _ssot_normalize_stem(nm);
+            reported_stems[st] = true;
+            push(cross_file_hints, _ssot_make_hint(
+                "SSOT_CROSS_FILE_DUP", "warn", e["files"][0], 1, nm,
+                "Function '" + nm + "' has identical implementation across " + str(len(e["files"])) + " files (" + str_join(e["locs"], ", ") + ")",
+                "Extract into a tiny 0-import leaf module so fixes/optimizations propagate cleanly without heavy coupling"
+            ));
+        }
+    }
+
+    // Emit cross-file same-stem hints when >= 3 distinct files define the same non-polymorphic helper
+    let stem_keys = map_keys(by_stem);
+    for st in stem_keys {
+        if not map_has(reported_stems, st) {
+            let se = by_stem[st];
+            if len(se["files"]) >= 3 {
+                push(cross_file_hints, _ssot_make_hint(
+                    "SSOT_CROSS_FILE_DUP", "hint", se["files"][0], 1, st,
+                    "Helper stem '" + st + "' is re-implemented in " + str(len(se["files"])) + " files (" + str_join(se["locs"], ", ") + ")",
+                    "Consider a shared 0-import leaf helper (or tag // @standalone-ssot if intentional)"
+                ));
+            }
+        }
+    }
+
+    let elapsed_ms = (clock() * 1000.0) - t0;
+    return map{
+        ok: true,
+        advisory_only: true,
+        version: SSOT_ADVISOR_VERSION,
+        files_scanned: files_scanned,
+        standalone_files: standalone_files,
+        total_functions: total_functions,
+        per_file_hint_count: len(per_file_hints),
+        cross_file_hint_count: len(cross_file_hints),
+        total_hints: len(per_file_hints) + len(cross_file_hints),
+        per_file_hints: per_file_hints,
+        cross_file_hints: cross_file_hints,
+        elapsed_ms: elapsed_ms
+    };
+}
+
+// Render a concise, human-friendly advisory report (non-blocking).
+// Complexity: O(max_items).
+fn ssot_format_report(rep, max_items = 20) {
+    if not is_map(rep) { return "[SSOT-Advisor] invalid report"; }
+    let lines = [];
+    if map_has(rep, "files_scanned") {
+        push(lines, "[SSOT-Advisor v" + SSOT_ADVISOR_VERSION + "] Scanned " + str(rep["files_scanned"])
+            + " file(s) (" + str(rep["total_functions"]) + " fns) in "
+            + str(floor(rep["elapsed_ms"] * 10.0) / 10.0) + " ms | advisory_hints="
+            + str(rep["total_hints"]) + " (non-blocking)");
+        let shown = 0;
+        for h in rep["cross_file_hints"] {
+            if shown < max_items {
+                push(lines, "  [" + h["severity"] + ":" + h["rule"] + "] " + h["message"] + " -> " + h["suggestion"]);
+                shown = shown + 1;
+            }
+        }
+        for h in rep["per_file_hints"] {
+            if shown < max_items {
+                push(lines, "  [" + h["severity"] + ":" + h["rule"] + "] " + h["file"] + ":" + str(h["line"])
+                    + " " + h["message"] + " -> " + h["suggestion"]);
+                shown = shown + 1;
+            }
+        }
+    } else {
+        push(lines, "[SSOT-Advisor v" + SSOT_ADVISOR_VERSION + "] " + str(rep["file"])
+            + " | hints=" + str(rep["hint_count"]) + " (non-blocking, "
+            + str(floor(rep["elapsed_ms"] * 10.0) / 10.0) + " ms)");
+        let shown = 0;
+        for h in rep["hints"] {
+            if shown < max_items {
+                push(lines, "  [" + h["severity"] + ":" + h["rule"] + "] L" + str(h["line"])
+                    + " " + h["message"] + " -> " + h["suggestion"]);
+                shown = shown + 1;
+            }
+        }
+    }
+    return str_join(lines, "\n");
+}
+
+export SSOT_ADVISOR_VERSION;
+export ssot_advise_source;
+export ssot_advise_file;
+export ssot_advise_project;
+export ssot_format_report;

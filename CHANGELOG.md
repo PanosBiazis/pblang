@@ -1,3 +1,19 @@
+## [5.22.0] - 2026-12-12
+
+### Added (100% Pure `PBLang` `.sapp` — Decoupled Reuse, Leaf Micro-Kernels & Reuse Audit)
+- **3 Zero-Import Leaf Micro-Kernels (`0` External Imports, strict lint `0/0`)**:
+  - `stdlib/core/binary_codec.sapp`: Unsigned `u16`/`u32`/`u64` (LE/BE up to IEEE-754 `2^53`), `bytes_to_hex`, fail-closed `hex_to_bytes`, and `append_bytes`.
+  - `stdlib/core/text_primitives.sapp`: ASCII predicates (`is_digit`, `is_hex_digit`, `is_alnum`), `pad2`/`pad_left`/`pad_right`, RFC-8259 `escape_json`, `escape_html`, and `O(min(m, n))`-space `levenshtein_distance`.
+  - `stdlib/core/cli_common.sapp`: `cli_user_args`, `cli_fail`, `cli_is_regular_file`, `cli_term_width`, `cli_color_enabled`, `cli_strip_ansi`, and uniform-width Unicode `cli_box_render`.
+- **Reuse & Dependency Graph Auditor (`tools/pbreuse_audit.sapp`)**: Pure-PBLang static import DAG verifier checking zero cycles, zero fragile `"stdlib/..."` or `"../..."` imports, and zero broken `stdlib:` references in `CHEATSHEET.md` (`--json` CI output).
+- **Decoupled Reuse Architecture Guide (`docs/DECOUPLED_REUSE_AND_DEPENDENCY_GUIDE.md`)**: Documents the 3-Tier Reuse Hierarchy (VM Builtins $\rightarrow$ 0-Import Leaf Micro-Kernels $\rightarrow$ Domain Engines), cross-module deduplication map, and honest Stage-3 vs Stage-4 runtime dependency truth table.
+- **Comprehensive `v5.22.0` Verification Suite (`tests/v5220_decoupled_reuse_dedup_docs_test.sapp`, `36/36 PASS`)**: Verifies all 3 leaf micro-kernels, flagship docstrings + `Usage:` headers, `CHEATSHEET.md` zero broken `stdlib:` paths, `pblang check` / strict `pblang lint`, `tools/pbreuse_audit.sapp`, and `tools/ci_docs_privacy_audit.sapp`.
+
+### Improved & Documented
+- **Crystal-Clear Code Explanations & Big-O Complexity Across Top 8 Flagship Modules**: Added `Usage:` headers and per-function `//` doc comments + `O(...)` complexity across all 182 exported functions in `stdlib/easy.sapp` (`EASY_VERSION = "5.22.0"`), `stdlib/prelude.sapp` (with explicit `easy.sapp` vs `prelude.sapp` guidance), `stdlib/core/sovereign_multicore_resource_governor.sapp`, `stdlib/core/sovereign_datetime_tz_codec_kit.sapp`, `stdlib/runtime/sovereign_parallel_stream_engine.sapp`, `stdlib/security/sovereign_realtime_shield_av.sapp`, `stdlib/security/sovereign_human_guardrails.sapp`, and `stdlib/ai/sovereign_bitnet_checkpoint_loader.sapp` — preserving 100% behavioral & zero-import compatibility (`0/0` check & lint).
+- **Master `CHEATSHEET.md` Overhaul (`v5.22.0`)**: Fixed broken `stdlib:` references (`stdlib:core/sovereign_multicore_resource_governor.sapp`, removed nonexistent `stdlib:parseltongue.sapp`), added the 3-Tier Decoupled Reuse matrix, Honest Architecture & Dependencies Truth Table, Hardware-Near-Peak SIMD/Multi-Core Recipes (`hpc_gemm` `41.10 GFLOPS`, `f64buf_matvec` `12.64 GFLOPS`, `PBLANG_WORKERS`, `PBLANG_GC_WATERMARK_MB`, `spawn`/`join_all`), and Pitfall #8 (canonical `stdlib:` imports).
+- **Manifests, Docs & Lockfile Sync (`5.22.0`)**: Synchronized `pblang.toml`, `Cargo.toml`, `CITATION.cff`, `editors/vscode/package.json`, `SECURITY.md`, `README.md`, `docs/README.md`, and `pblang.lock` (`manifest_sha256`).
+
 ## [5.21.0] - 2026-12-12
 
 ### Security, Memory & Runtime Hardening
