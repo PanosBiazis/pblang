@@ -789,7 +789,28 @@ static bool zr_matvec_use_avx2_fma(void) {
     static int cached = -1;
     if (cached >= 0) return cached != 0;
 #if ZR_BUF_X86_64_AVX2
-    cached = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) ? 1 : 0;
+    unsigned int a = 0, b = 0, c = 0, d = 0;
+    __asm__ __volatile__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0), "c"(0));
+    if (a < 7u) {
+        cached = 0;
+        return false;
+    }
+    __asm__ __volatile__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
+    bool has_fma     = (c & (1u << 12)) != 0;
+    bool has_osxsave = (c & (1u << 27)) != 0;
+    bool has_avx     = (c & (1u << 28)) != 0;
+    if (!has_fma || !has_osxsave || !has_avx) {
+        cached = 0;
+        return false;
+    }
+    unsigned int xcr0_lo = 0, xcr0_hi = 0;
+    __asm__ __volatile__(".byte 0x0f, 0x01, 0xd0" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+    if ((xcr0_lo & 0x6u) != 0x6u) {
+        cached = 0;
+        return false;
+    }
+    __asm__ __volatile__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(7), "c"(0));
+    cached = ((b & (1u << 5)) != 0) ? 1 : 0;
 #else
     cached = 0;
 #endif
