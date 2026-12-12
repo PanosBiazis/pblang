@@ -1,0 +1,766 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// tests/v5230_stage4_f64_sse2_and_3tier_contracts_test.sapp
+// Comprehensive PBLang v5.23.0 Verification Suite (36 Checks):
+//   - Group A (01..16): 3-Tier Sovereign Engine Contracts, Blast-Radius Isolation,
+//                       Dual-Mode Differential Verifier & Real sha256_pb vs Native Builtin
+//   - Group B (17..30): Stage-4 Native IEEE-754 f64/SSE2 x86-64 Machine Code (All 13 f64_*
+//                       Intrinsics, NaN-Safe Comparisons, SSE2 Dot-Product Loop) &
+//                       Static Zero-Libc sovereign_pure_runtime (version/doctor/bench-f64)
+//   - Group C (31..36): SSOT Advisor Pragmas & --strict-ssot, Zero-Stdlib Check & Strict Lint,
+//                       pbreuse_audit --strict, ci_docs_privacy_audit 5.23.0, Docs Sync & OPSEC
+
+let EC     = import("stdlib:core/sovereign_engine_contracts.sapp");
+let SHA_PB = import("stdlib:sha256_pb.sapp");
+let X64    = import("stdlib:native/codegen_x64.sapp");
+let SSOT   = import("stdlib:devtools/sovereign_ssot_advisor.sapp");
+
+let pblang_bin = env_get("PBLANG_BIN");
+if pblang_bin == nil or str_trim(str(pblang_bin)) == "" {
+    pblang_bin = "pblang";
+}
+
+let pid_tag = str(os_pid());
+let tmp_files = [];
+
+let passed = 0;
+let failed = 0;
+
+fn check(name, cond, detail = "") {
+    if cond {
+        passed = passed + 1;
+        println("  [PASS] " + name + (if len(detail) > 0 { " :: " + detail } else { "" }));
+    } else {
+        failed = failed + 1;
+        println("  [FAIL] " + name + (if len(detail) > 0 { " :: " + detail } else { "" }));
+    }
+}
+
+fn _track_tmp(path) {
+    push(tmp_files, path);
+    return path;
+}
+
+fn _cleanup_tmps() {
+    let i = 0;
+    while i < len(tmp_files) {
+        let p = tmp_files[i];
+        try {
+            if fs_exists(p) {
+                fs_remove(p);
+            }
+        } catch _e {
+            // ignore cleanup failure here; check 36 verifies 0 residue
+        }
+        i = i + 1;
+    }
+}
+
+fn _has_code_import_call(src) {
+    let lines = str_split(str_replace_all(src, "\r\n", "\n"), "\n");
+    let needle = "im" + "port(";
+    let i = 0;
+    while i < len(lines) {
+        let tr = str_trim(lines[i]);
+        if not str_starts_with(tr, "//") and str_contains(tr, needle) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn _verify_exported_docs(src, min_fns) {
+    let lines = str_split(str_replace_all(src, "\r\n", "\n"), "\n");
+    let defined = map{};
+    let i = 0;
+    while i < len(lines) {
+        let ln = lines[i];
+        if str_starts_with(ln, "fn ") {
+            let lp = str_index_of(ln, "(");
+            if lp > 3 {
+                let fname = str_trim(str_slice(ln, 3, lp));
+                defined[fname] = i;
+            }
+        }
+        i = i + 1;
+    }
+    let exported = [];
+    let seen = map{};
+    i = 0;
+    while i < len(lines) {
+        let tr = str_trim(lines[i]);
+        if str_starts_with(tr, "export ") {
+            let body = str_trim(str_slice(tr, 7, len(tr)));
+            if str_ends_with(body, ";") { body = str_slice(body, 0, len(body) - 1); }
+            let parts = str_split(body, ",");
+            let pi = 0;
+            while pi < len(parts) {
+                let sym = str_trim(parts[pi]);
+                if map_has(defined, sym) and not map_has(seen, sym) {
+                    seen[sym] = true;
+                    push(exported, map{ name: sym, line_idx: defined[sym] });
+                }
+                pi = pi + 1;
+            }
+        }
+        i = i + 1;
+    }
+    let documented = 0;
+    let with_bigo = 0;
+    i = 0;
+    while i < len(exported) {
+        let lidx = exported[i]["line_idx"];
+        let has_doc = false;
+        let has_o = false;
+        let back = lidx - 1;
+        while back >= 0 and back >= lidx - 12 {
+            let prev = str_trim(lines[back]);
+            if str_starts_with(prev, "//") {
+                has_doc = true;
+                if str_contains(prev, "O(") { has_o = true; }
+            } elif prev != "" {
+                break;
+            }
+            back = back - 1;
+        }
+        if has_doc { documented = documented + 1; }
+        if has_o { with_bigo = with_bigo + 1; }
+        i = i + 1;
+    }
+    return map{
+        ok: str_contains(src, "// Usage:") and len(exported) >= min_fns
+            and documented == len(exported) and with_bigo == len(exported),
+        total_fns: len(exported),
+        documented: documented,
+        with_bigo: with_bigo
+    };
+}
+
+fn _compile_and_run_x64(tag, src) {
+    let bin_path = _track_tmp("/tmp/pblang_v5230_" + tag + "_" + pid_tag);
+    let elf = X64.compile_fns(src);
+    fs_write_bytes(bin_path, elf);
+    proc_spawn_wait("/bin/chmod", ["755", bin_path]);
+    let res = proc_spawn_wait(bin_path, []);
+    return map{
+        bin_path: bin_path,
+        elf_len: len(elf),
+        exit_code: res["exit_code"],
+        stdout: str_trim(str(res["stdout"])),
+        stderr: str_trim(str(res["stderr"]))
+    };
+}
+
+let ver_probe = proc_spawn_wait(pblang_bin, ["--version"]);
+let ver_stdout = str_trim(str(ver_probe["stdout"]));
+
+println("=========================================================================");
+println(" PBLang v5.23.0 — Stage-4 f64/SSE2 & 3-Tier Sovereign Contracts (36 Checks)");
+println(" Runtime: " + ver_stdout);
+println("=========================================================================");
+
+// ============================================================================
+// Group A — 3-Tier Sovereign Engine Contracts (Checks 01..16)
+// ============================================================================
+
+let ec_src = fs_read("stdlib/core/sovereign_engine_contracts.sapp");
+let ec_docs = _verify_exported_docs(ec_src, 6);
+check("01_contracts_leaf_zero_imports_version_and_docs",
+    str_starts_with(str(EC.ENGINE_CONTRACTS_VERSION), "5.")
+        and EC.TIER_1_SOVEREIGN == "TIER_1_SOVEREIGN"
+        and EC.TIER_2_DUAL_MODE == "TIER_2_DUAL_MODE"
+        and EC.TIER_3_ISOLATION == "TIER_3_ISOLATION"
+        and not _has_code_import_call(ec_src)
+        and ec_docs["ok"],
+    "ver=" + str(EC.ENGINE_CONTRACTS_VERSION) + ", exported_fns=" + str(ec_docs["total_fns"])
+        + ", docs=" + str(ec_docs["documented"]) + ", bigO=" + str(ec_docs["with_bigo"]));
+
+let cat = EC.tier_catalog();
+let t1_n = 0;
+let t2_n = 0;
+let t3_n = 0;
+let fields_ok = is_array(cat) and len(cat) >= 10;
+let ci = 0;
+while ci < len(cat) {
+    let e = cat[ci];
+    if not (is_map(e) and map_has(e, "id") and map_has(e, "tier")
+        and map_has(e, "canonical_module") and map_has(e, "isolation_rule")
+        and map_has(e, "zero_dep_pure_available") and map_has(e, "optional_accel")) {
+        fields_ok = false;
+    }
+    if e["tier"] == "TIER_1_SOVEREIGN" { t1_n = t1_n + 1; }
+    elif e["tier"] == "TIER_2_DUAL_MODE" { t2_n = t2_n + 1; }
+    elif e["tier"] == "TIER_3_ISOLATION" { t3_n = t3_n + 1; }
+    ci = ci + 1;
+}
+let orig_cat_len = len(cat);
+push(cat, map{ id: "mutated" });
+let cat2 = EC.tier_catalog();
+check("02_tier_catalog_3_tiers_immutable_registry",
+    fields_ok and t1_n >= 4 and t2_n >= 4 and t3_n >= 2 and len(cat2) == orig_cat_len,
+    "total=" + str(orig_cat_len) + " (T1=" + str(t1_n) + ", T2=" + str(t2_n) + ", T3=" + str(t3_n) + ")");
+
+let lk_t1 = EC.tier_lookup("stage4_codegen_x64");
+let lk_t2 = EC.tier_lookup("crypto_sha256");
+let lk_t3 = EC.tier_lookup("web_browser_cleanroom");
+let lk_miss = EC.tier_lookup("nonexistent_engine_xyz");
+let lk_nil = EC.tier_lookup(nil);
+check("03_tier_lookup_hits_and_fail_closed_misses",
+    lk_t1["ok"] == true and lk_t1["engine"]["tier"] == "TIER_1_SOVEREIGN"
+        and lk_t2["ok"] == true and lk_t2["engine"]["tier"] == "TIER_2_DUAL_MODE"
+        and lk_t3["ok"] == true and lk_t3["engine"]["tier"] == "TIER_3_ISOLATION"
+        and lk_miss["ok"] == false and lk_miss["engine"] == nil and len(str(lk_miss["error"])) > 0
+        and lk_nil["ok"] == false and lk_nil["engine"] == nil,
+    "T1/T2/T3 hit + unknown/nil rejected fail-closed");
+
+let fc_ok = EC.fault_contain(fn() { return map{ sum: 42, tag: "pure" }; }, nil);
+check("04_fault_contain_normal_execution",
+    fc_ok["ok"] == true and fc_ok["isolated"] == true and fc_ok["faulted"] == false
+        and fc_ok["error"] == nil and fc_ok["value"]["sum"] == 42,
+    "ok=true, isolated=true, value.sum=42");
+
+let fc_err = EC.fault_contain(fn() { throw "simulated driver panic"; }, "SAFE_FALLBACK");
+let fc_nil = EC.fault_contain(nil, -99);
+check("05_fault_contain_exception_and_nil_isolated",
+    fc_err["ok"] == false and fc_err["isolated"] == true and fc_err["faulted"] == true
+        and fc_err["value"] == "SAFE_FALLBACK"
+        and str_contains(str(fc_err["error"]), "simulated driver panic")
+        and fc_nil["ok"] == false and fc_nil["value"] == -99 and fc_nil["isolated"] == true,
+    "caught throw -> fallback='SAFE_FALLBACK', nil -> -99");
+
+let nan_val = num_sqrt(-1.0);
+let nested_a = map{ ok: true, scores: [1.0, 2.0000000004, 3.0], meta: map{ tag: "v5", items: [10, nil, false] } };
+let nested_b = map{ ok: true, scores: [1.0, 2.0000000000, 3.0], meta: map{ tag: "v5", items: [10, nil, false] } };
+let nested_c = map{ ok: true, scores: [1.0, 2.01, 3.0], meta: map{ tag: "v5", items: [10, nil, false] } };
+check("06_values_equivalent_deep_nested_eps_and_nan",
+    EC.values_equivalent(nested_a, nested_b, 0.000000001) == true
+        and EC.values_equivalent(nested_a, nested_c, 0.000000001) == false
+        and EC.values_equivalent(nan_val, nan_val, 0.001) == false
+        and EC.values_equivalent(true, 1, 0.001) == false
+        and EC.values_equivalent(nil, nil) == true
+        and EC.values_equivalent([1, 2], [1, 2, 3]) == false,
+    "nested map/array/eps/NaN/bool-vs-num verified");
+
+fn _sq_pure(x) { return x * x; }
+fn _sq_accel(x) { return x * x; }
+fn _sq_throw(_x) { throw "hardware queue offline"; }
+
+let dm_pure = EC.dual_mode_exec("sq_engine", "pure", _sq_pure, _sq_accel, 12);
+check("07_dual_mode_exec_pure_mode",
+    dm_pure["ok"] == true and dm_pure["mode"] == "pure" and dm_pure["backend_used"] == "pure"
+        and dm_pure["value"] == 144 and dm_pure["fallback_used"] == false
+        and dm_pure["parity_ok"] == true and dm_pure["blast_isolated"] == true
+        and dm_pure["pure_ms"] >= 0.0,
+    "value=" + str(dm_pure["value"]) + ", pure_ms=" + str(dm_pure["pure_ms"]));
+
+let dm_acc = EC.dual_mode_exec("sq_engine", "accel", _sq_pure, _sq_accel, 12);
+check("08_dual_mode_exec_accel_working",
+    dm_acc["ok"] == true and dm_acc["mode"] == "accel" and dm_acc["backend_used"] == "accel"
+        and dm_acc["value"] == 144 and dm_acc["fallback_used"] == false
+        and dm_acc["blast_isolated"] == true,
+    "backend=" + str(dm_acc["backend_used"]) + ", value=" + str(dm_acc["value"]));
+
+let dm_acc_throw = EC.dual_mode_exec("sq_engine", "accel", _sq_pure, _sq_throw, 12);
+check("09_dual_mode_exec_accel_throwing_auto_fallback",
+    dm_acc_throw["ok"] == true and dm_acc_throw["value"] == 144
+        and dm_acc_throw["fallback_used"] == true
+        and dm_acc_throw["backend_used"] == "pure_fallback"
+        and dm_acc_throw["blast_isolated"] == true
+        and str_contains(str(dm_acc_throw["accel_error"]), "hardware queue offline"),
+    "auto-fallback to pure_fn -> value=144, blast_isolated=true");
+
+let dm_acc_nil = EC.dual_mode_exec("sq_engine", "accel", _sq_pure, nil, 13);
+check("10_dual_mode_exec_accel_nil_auto_fallback",
+    dm_acc_nil["ok"] == true and dm_acc_nil["value"] == 169
+        and dm_acc_nil["fallback_used"] == true
+        and dm_acc_nil["backend_used"] == "pure_fallback"
+        and dm_acc_nil["blast_isolated"] == true,
+    "nil accel -> pure_fallback value=169");
+
+let dm_diff_exact = EC.dual_mode_exec("sq_engine", "differential", _sq_pure, _sq_accel, 15);
+check("11_dual_mode_exec_differential_exact_match",
+    dm_diff_exact["ok"] == true and dm_diff_exact["parity_ok"] == true
+        and dm_diff_exact["value"] == 225 and dm_diff_exact["fallback_used"] == false
+        and dm_diff_exact["blast_isolated"] == true
+        and dm_diff_exact["pure_ms"] >= 0.0 and dm_diff_exact["accel_ms"] >= 0.0
+        and dm_diff_exact["speedup_x"] >= 0.0,
+    "parity_ok=true, value=225, speedup_x=" + str(dm_diff_exact["speedup_x"]));
+
+fn _fp_pure(x) { return num_sqrt(x); }
+fn _fp_accel_near(x) { return num_sqrt(x) + 0.0000002; }
+let dm_eps_ok = EC.dual_mode_exec("fp_sqrt", "differential", _fp_pure, _fp_accel_near, 2.0, map{ eps: 0.000001 });
+let dm_eps_fail = EC.dual_mode_exec("fp_sqrt", "differential", _fp_pure, _fp_accel_near, 2.0, map{ eps: 0.000000001 });
+check("12_dual_mode_exec_differential_eps_tolerance",
+    dm_eps_ok["ok"] == true and dm_eps_ok["parity_ok"] == true
+        and dm_eps_fail["ok"] == false and dm_eps_fail["parity_ok"] == false
+        and dm_eps_fail["value"] == dm_eps_fail["pure_value"],
+    "eps=1e-6 PASS, eps=1e-9 FAIL-CLOSED returning pure_value");
+
+fn _sq_corrupt(x) { return x * x + 7; }
+let dm_div = EC.dual_mode_exec("sq_engine", "differential", _sq_pure, _sq_corrupt, 10);
+let dm_bad_mode = EC.dual_mode_exec("sq_engine", "bogus_mode", _sq_pure, _sq_accel, 10);
+check("13_dual_mode_exec_divergence_fail_closed_and_bad_mode",
+    dm_div["ok"] == false and dm_div["parity_ok"] == false
+        and dm_div["value"] == 100 and dm_div["pure_value"] == 100 and dm_div["accel_value"] == 107
+        and dm_div["fallback_used"] == true and dm_div["blast_isolated"] == true
+        and dm_bad_mode["ok"] == false and dm_bad_mode["blast_isolated"] == true,
+    "corrupt accel (107) rejected fail-closed; safe pure_value=100 returned");
+
+fn _good_engine_pure(inp) {
+    if not is_number(inp) or inp < 0 {
+        return map{ ok: false, error: "expected non-negative number" };
+    }
+    return map{ ok: true, value: inp * 2 };
+}
+fn _good_engine_accel(inp) {
+    if not is_number(inp) or inp < 0 {
+        return map{ ok: false, error: "expected non-negative number" };
+    }
+    return map{ ok: true, value: inp + inp };
+}
+let cv_pass = EC.contract_verify_engine(map{
+    id: "double_engine",
+    tier: "TIER_2_DUAL_MODE",
+    pure_fn: _good_engine_pure,
+    accel_fn: _good_engine_accel,
+    sample_input: 21,
+    bad_input: -5,
+    eps: 0.000000001
+});
+check("14_contract_verify_engine_compliant_4_of_4_Aplus",
+    cv_pass["ok"] == true and cv_pass["rules_passed"] == 4 and cv_pass["rules_total"] == 4
+        and cv_pass["score"] == 100 and cv_pass["grade"] == "A+" and len(cv_pass["findings"]) == 0,
+    "score=" + str(cv_pass["score"]) + ", grade=" + str(cv_pass["grade"]) + ", rules=4/4");
+
+fn _bad_engine_pure(inp) {
+    if inp == nil { throw "uncontained null deref"; }
+    return map{ ok: true, value: inp * 2 };
+}
+fn _bad_engine_accel(inp) {
+    return map{ ok: true, value: inp * 3 };
+}
+let cv_fail = EC.contract_verify_engine(map{
+    id: "leaky_engine",
+    tier: "INVALID_TIER",
+    pure_fn: _bad_engine_pure,
+    accel_fn: _bad_engine_accel,
+    sample_input: 10,
+    bad_input: nil
+});
+let cv_nonmap = EC.contract_verify_engine("not_a_map");
+check("15_contract_verify_engine_non_compliant_rejected",
+    cv_fail["ok"] == false and cv_fail["rules_passed"] == 1 and cv_fail["score"] == 25
+        and cv_fail["grade"] == "D" and len(cv_fail["findings"]) == 3
+        and cv_nonmap["ok"] == false and cv_nonmap["score"] == 0 and cv_nonmap["grade"] == "F",
+    "bad engine rejected: rules=" + str(cv_fail["rules_passed"]) + "/4, grade=" + str(cv_fail["grade"]));
+
+let sha_vecs = ["", "hello", "PBLang v5.23.0 Sovereign 3-Tier Engine!", "ΑΕΚ 1924 ΠΒΛανγκ"];
+let sha_all_ok = true;
+let sha_last = "";
+let si = 0;
+while si < len(sha_vecs) {
+    let msg = sha_vecs[si];
+    let d = EC.dual_mode_exec(
+        "crypto_sha256",
+        "differential",
+        fn(s) { return SHA_PB.sha256_hex(s); },
+        fn(s) { return sha256(s); },
+        msg
+    );
+    if not (d["ok"] == true and d["parity_ok"] == true and len(str(d["value"])) == 64) {
+        sha_all_ok = false;
+    }
+    sha_last = str(d["value"]);
+    si = si + 1;
+}
+check("16_real_differential_sha256_pb_vs_native_builtin",
+    sha_all_ok,
+    str(len(sha_vecs)) + "/" + str(len(sha_vecs)) + " vectors exact match, last=" + str_slice(sha_last, 0, 16) + "...");
+
+// ============================================================================
+// Group B — Stage-4 Native IEEE-754 f64/SSE2 x86-64 Machine Code (Checks 17..30)
+// ============================================================================
+
+let r17 = _compile_and_run_x64("f64_conv",
+    "fn main() {\n"
+    + "  let a = f64_to_i64(f64_from_i64(0));\n"
+    + "  let b = f64_to_i64(f64_from_i64(42));\n"
+    + "  let c = f64_to_i64(f64_from_i64(0 - 123456));\n"
+    + "  let c_neg = if c < 0 { 1 } else { 0 };\n"
+    + "  let c_mag = 0 - c;\n"
+    + "  let d = f64_to_i64(f64_from_i64(1000000000));\n"
+    + "  fd_write(1, str(a) + \",\" + str(b) + \",\" + str(c_neg) + \":\" + str(c_mag) + \",\" + str(d) + \"\\n\");\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "main();\n"
+);
+check("17_stage4_f64_from_to_i64_roundtrip",
+    r17["exit_code"] == 0 and r17["stdout"] == "0,42,1:123456,1000000000",
+    "stdout=" + r17["stdout"]);
+
+let r18 = _compile_and_run_x64("f64_addsub",
+    "fn main() {\n"
+    + "  let half = f64_div(f64_from_i64(1), f64_from_i64(2));\n"
+    + "  let qtr  = f64_div(f64_from_i64(1), f64_from_i64(4));\n"
+    + "  let s1   = f64_add(f64_from_i64(10), half);\n"
+    + "  let s2   = f64_add(f64_from_i64(3), qtr);\n"
+    + "  let diff = f64_sub(s1, s2);\n"
+    + "  let sum  = f64_add(s1, s2);\n"
+    + "  let d100 = f64_to_i64(f64_mul(diff, f64_from_i64(100)));\n"
+    + "  let s100 = f64_to_i64(f64_mul(sum, f64_from_i64(100)));\n"
+    + "  fd_write(1, str(d100) + \",\" + str(s100) + \"\\n\");\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "main();\n"
+);
+check("18_stage4_f64_add_sub_sse2",
+    r18["exit_code"] == 0 and r18["stdout"] == "725,1375",
+    "stdout=" + r18["stdout"]);
+
+let r19 = _compile_and_run_x64("f64_muldiv",
+    "fn main() {\n"
+    + "  let pi = f64_div(f64_from_i64(355), f64_from_i64(113));\n"
+    + "  let pi_sc = f64_to_i64(f64_mul(pi, f64_from_i64(1000000)));\n"
+    + "  let p = f64_to_i64(f64_mul(f64_div(f64_from_i64(15), f64_from_i64(2)), f64_from_i64(4)));\n"
+    + "  fd_write(1, str(pi_sc) + \",\" + str(p) + \"\\n\");\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "main();\n"
+);
+check("19_stage4_f64_mul_div_sse2",
+    r19["exit_code"] == 0 and r19["stdout"] == "3141592,30",
+    "stdout=" + r19["stdout"]);
+
+let r20 = _compile_and_run_x64("f64_sqrt",
+    "fn main() {\n"
+    + "  let s2 = f64_to_i64(f64_mul(f64_sqrt(f64_from_i64(2)), f64_from_i64(1000000)));\n"
+    + "  let s9 = f64_to_i64(f64_sqrt(f64_from_i64(9)));\n"
+    + "  let s144 = f64_to_i64(f64_sqrt(f64_from_i64(144)));\n"
+    + "  fd_write(1, str(s2) + \",\" + str(s9) + \",\" + str(s144) + \"\\n\");\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "main();\n"
+);
+check("20_stage4_f64_sqrt_sse2",
+    r20["exit_code"] == 0 and r20["stdout"] == "1414213,3,12",
+    "stdout=" + r20["stdout"]);
+
+let r21 = _compile_and_run_x64("f64_negabs",
+    "fn main() {\n"
+    + "  let x = f64_div(f64_from_i64(85), f64_from_i64(2));\n"
+    + "  let nx = f64_neg(x);\n"
+    + "  let ax = f64_abs(nx);\n"
+    + "  let nnx = f64_neg(nx);\n"
+    + "  let a = f64_to_i64(f64_mul(nx, f64_from_i64(10)));\n"
+    + "  let b = f64_to_i64(f64_mul(ax, f64_from_i64(10)));\n"
+    + "  let c = f64_to_i64(f64_mul(nnx, f64_from_i64(10)));\n"
+    + "  let a_neg = if a < 0 { 1 } else { 0 };\n"
+    + "  let a_mag = 0 - a;\n"
+    + "  let sum_ab = a + b;\n"
+    + "  fd_write(1, str(a_neg) + \":\" + str(a_mag) + \",\" + str(b) + \",\" + str(c) + \",\" + str(sum_ab) + \"\\n\");\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "main();\n"
+);
+check("21_stage4_f64_neg_abs_negative_floats",
+    r21["exit_code"] == 0 and r21["stdout"] == "1:425,425,425,0",
+    "stdout=" + r21["stdout"]);
+
+let r22 = _compile_and_run_x64("f64_cmp",
+    "fn main() {\n"
+    + "  let m5 = f64_neg(f64_from_i64(5));\n"
+    + "  let m2 = f64_neg(f64_from_i64(2));\n"
+    + "  let p3 = f64_from_i64(3);\n"
+    + "  let c1 = f64_lt(m5, m2);\n"
+    + "  let c2 = f64_lt(m2, m5);\n"
+    + "  let c3 = f64_le(m2, m2);\n"
+    + "  let c4 = f64_le(p3, m2);\n"
+    + "  let c5 = f64_eq(p3, f64_from_i64(3));\n"
+    + "  let c6 = f64_eq(m5, m2);\n"
+    + "  fd_write(1, str(c1) + str(c2) + str(c3) + str(c4) + str(c5) + str(c6) + \"\\n\");\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "main();\n"
+);
+check("22_stage4_f64_lt_le_eq_ordered",
+    r22["exit_code"] == 0 and r22["stdout"] == "101010",
+    "stdout=" + r22["stdout"]);
+
+let r23 = _compile_and_run_x64("f64_nan",
+    "fn main() {\n"
+    + "  let z = f64_from_i64(0);\n"
+    + "  let nan1 = f64_div(z, z);\n"
+    + "  let nan2 = f64_sqrt(f64_neg(f64_from_i64(1)));\n"
+    + "  let one = f64_from_i64(1);\n"
+    + "  let a = f64_lt(nan1, one);\n"
+    + "  let b = f64_lt(one, nan1);\n"
+    + "  let c = f64_le(nan1, nan1);\n"
+    + "  let d = f64_eq(nan1, nan1);\n"
+    + "  let e = f64_eq(nan2, nan2);\n"
+    + "  let f = f64_le(nan2, one);\n"
+    + "  fd_write(1, str(a) + str(b) + str(c) + str(d) + str(e) + str(f) + \"\\n\");\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "main();\n"
+);
+check("23_stage4_f64_nan_safe_comparisons",
+    r23["exit_code"] == 0 and r23["stdout"] == "000000",
+    "NaN lt/le/eq all 0 (stdout=" + r23["stdout"] + ")");
+
+let r24 = _compile_and_run_x64("f64_fma",
+    "fn main() {\n"
+    + "  let a = f64_div(f64_from_i64(5), f64_from_i64(2));\n"
+    + "  let b = f64_from_i64(4);\n"
+    + "  let c = f64_neg(f64_div(f64_from_i64(7), f64_from_i64(2)));\n"
+    + "  let r = f64_fma(a, b, c);\n"
+    + "  let sc = f64_to_i64(f64_mul(r, f64_from_i64(10)));\n"
+    + "  fd_write(1, str(sc) + \"\\n\");\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "main();\n"
+);
+check("24_stage4_f64_fma_sse2",
+    r24["exit_code"] == 0 and r24["stdout"] == "65",
+    "2.5*4.0 + (-3.5) = 6.5 -> scaled10=" + r24["stdout"]);
+
+let r25 = _compile_and_run_x64("f64_dot",
+    "fn main() {\n"
+    + "  let half = f64_div(f64_from_i64(1), f64_from_i64(2));\n"
+    + "  let two  = f64_from_i64(2);\n"
+    + "  let acc  = f64_from_i64(0);\n"
+    + "  let k = 1;\n"
+    + "  while k <= 50 {\n"
+    + "    let fk = f64_from_i64(k);\n"
+    + "    let ak = f64_mul(fk, half);\n"
+    + "    let bk = f64_mul(fk, two);\n"
+    + "    acc = f64_fma(ak, bk, acc);\n"
+    + "    k = k + 1;\n"
+    + "  }\n"
+    + "  fd_write(1, str(f64_to_i64(acc)) + \"\\n\");\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "main();\n"
+);
+check("25_stage4_f64_sse2_dot_product_loop",
+    r25["exit_code"] == 0 and r25["stdout"] == "42925",
+    "50-iter SSE2 f64_fma dot product=" + r25["stdout"] + " (expected 42925)");
+
+let ldd_dot = proc_spawn_wait("ldd", [r25["bin_path"]]);
+let ldd_dot_out = str(ldd_dot["stdout"]) + str(ldd_dot["stderr"]);
+let dot_static = str_contains(ldd_dot_out, "not a dynamic executable") or str_contains(ldd_dot_out, "statically linked");
+check("26_stage4_f64_binary_static_zero_libc",
+    r25["elf_len"] > 200 and dot_static,
+    "elf_bytes=" + str(r25["elf_len"]) + ", static_zero_libc=" + str(dot_static));
+
+let s4_rt_bin = _track_tmp("/tmp/pblang_v5230_s4_runtime_" + pid_tag);
+let s4_rt_src = fs_read("stdlib/devtools/sovereign_pure_runtime.sapp");
+let s4_rt_elf = X64.compile_fns(s4_rt_src);
+fs_write_bytes(s4_rt_bin, s4_rt_elf);
+proc_spawn_wait("/bin/chmod", ["755", s4_rt_bin]);
+let ldd_rt = proc_spawn_wait("ldd", [s4_rt_bin]);
+let ldd_rt_out = str(ldd_rt["stdout"]) + str(ldd_rt["stderr"]);
+let rt_static = str_contains(ldd_rt_out, "not a dynamic executable") or str_contains(ldd_rt_out, "statically linked");
+check("27_stage4_pure_runtime_compile_static_zero_libc",
+    len(s4_rt_elf) > 50000 and rt_static,
+    "size=" + str(len(s4_rt_elf)) + " B, static_zero_libc=" + str(rt_static));
+
+let rt_ver_r = proc_spawn_wait(s4_rt_bin, ["version", "--json"]);
+let rt_ver_j = try json_parse(str_trim(str(rt_ver_r["stdout"]))) catch map{};
+check("28_stage4_pure_runtime_version_json",
+    rt_ver_r["exit_code"] == 0 and is_map(rt_ver_j)
+        and str_starts_with(str(map_get(rt_ver_j, "semver", "")), "5.")
+        and str_contains(str(map_get(rt_ver_j, "version", "")), "stage4-pure")
+        and map_get(rt_ver_j, "stage4_zero_c", false) == true
+        and map_get(rt_ver_j, "native_f64_sse2", false) == true,
+    "version=" + str(map_get(rt_ver_j, "version", "")));
+
+let rt_doc_r = proc_spawn_wait(s4_rt_bin, ["doctor", "--json"]);
+let rt_doc_j = try json_parse(str_trim(str(rt_doc_r["stdout"]))) catch map{};
+check("29_stage4_pure_runtime_doctor_json_native_f64_sse2",
+    rt_doc_r["exit_code"] == 0 and is_map(rt_doc_j)
+        and str_starts_with(str(map_get(rt_doc_j, "version", "")), "5.")
+        and map_get(rt_doc_j, "stage4_zero_c", false) == true
+        and map_get(rt_doc_j, "native_f64_sse2", false) == true
+        and map_get(rt_doc_j, "pure_pblang_tools", false) == true
+        and map_get(rt_doc_j, "c_compiler_used", "") == "NONE"
+        and map_get(rt_doc_j, "libc_dependency", "") == "NONE",
+    "native_f64_sse2=true, stage4_zero_c=true, libc=NONE");
+
+let rt_bf_r = proc_spawn_wait(s4_rt_bin, ["bench-f64", "--json"]);
+let rt_bf_j = try json_parse(str_trim(str(rt_bf_r["stdout"]))) catch map{};
+check("30_stage4_pure_runtime_bench_f64_json",
+    rt_bf_r["exit_code"] == 0 and is_map(rt_bf_j)
+        and map_get(rt_bf_j, "ok", false) == true
+        and map_get(rt_bf_j, "native_f64_sse2", false) == true
+        and map_get(rt_bf_j, "sqrt2_scaled", 0) == 1414213
+        and map_get(rt_bf_j, "pi_approx_scaled", 0) == 3141592
+        and map_get(rt_bf_j, "dot_result", 0) == 125125
+        and map_get(rt_bf_j, "nan_safe_cmp", false) == true
+        and map_get(rt_bf_j, "libc_linked", true) == false,
+    "sqrt2_scaled=" + str(map_get(rt_bf_j, "sqrt2_scaled", 0))
+        + ", pi_scaled=" + str(map_get(rt_bf_j, "pi_approx_scaled", 0))
+        + ", dot=" + str(map_get(rt_bf_j, "dot_result", 0)));
+
+// ============================================================================
+// Group C — SSOT Advisor, Hygiene, Docs & OPSEC (Checks 31..36)
+// ============================================================================
+
+let ssot_chk = proc_spawn_wait("env", ["-u", "PBLANG_STDLIB_DIR", "PBLANG_STDLIB=/nonexistent", pblang_bin, "check", "stdlib/devtools/sovereign_ssot_advisor.sapp"]);
+let ssot_chk_out = str(ssot_chk["stdout"]) + "\n" + str(ssot_chk["stderr"]);
+let ssot_tmp_warn = _track_tmp("/tmp/pblang_v5230_ssot_warn_" + pid_tag + ".sapp");
+let ssot_tmp_std  = _track_tmp("/tmp/pblang_v5230_ssot_standalone_" + pid_tag + ".sapp");
+let ssot_tmp_dup  = _track_tmp("/tmp/pblang_v5230_ssot_allowdup_" + pid_tag + ".sapp");
+
+fs_write(ssot_tmp_warn,
+    "fn _my_clamp(v, lo, hi) {\n"
+    + "  if v < lo { return lo; }\n"
+    + "  if v > hi { return hi; }\n"
+    + "  return v;\n"
+    + "}\n"
+    + "println(_my_clamp(5, 0, 10));\n"
+);
+fs_write(ssot_tmp_std,
+    "// @standalone-ssot\n"
+    + "fn _my_clamp(v, lo, hi) {\n"
+    + "  if v < lo { return lo; }\n"
+    + "  if v > hi { return hi; }\n"
+    + "  return v;\n"
+    + "}\n"
+    + "println(_my_clamp(5, 0, 10));\n"
+);
+fs_write(ssot_tmp_dup,
+    "// @allow-dup\n"
+    + "fn _my_clamp(v, lo, hi) {\n"
+    + "  if v < lo { return lo; }\n"
+    + "  if v > hi { return hi; }\n"
+    + "  return v;\n"
+    + "}\n"
+    + "println(_my_clamp(5, 0, 10));\n"
+);
+
+let lint_nb = proc_spawn_wait(pblang_bin, ["lint", ssot_tmp_warn]);
+let lint_nb_out = str(lint_nb["stdout"]) + "\n" + str(lint_nb["stderr"]);
+let lint_strict_fail = proc_spawn_wait(pblang_bin, ["lint", "--strict-ssot", ssot_tmp_warn]);
+let lint_std_ok = proc_spawn_wait(pblang_bin, ["lint", "--strict-ssot", ssot_tmp_std]);
+let lint_dup_ok = proc_spawn_wait(pblang_bin, ["lint", "--strict-ssot", ssot_tmp_dup]);
+let ssot_rep_std = SSOT.ssot_advise_source(ssot_tmp_std, fs_read(ssot_tmp_std));
+let ssot_rep_dup = SSOT.ssot_advise_source(ssot_tmp_dup, fs_read(ssot_tmp_dup));
+
+check("31_ssot_advisor_zero_stdlib_pragmas_and_strict_mode",
+    ssot_chk["exit_code"] == 0 and str_contains(ssot_chk_out, "0 error(s), 0 warning(s)")
+        and lint_nb["exit_code"] == 0 and str_contains(lint_nb_out, "ssot-hint")
+        and lint_strict_fail["exit_code"] != 0
+        and lint_std_ok["exit_code"] == 0 and ssot_rep_std["hint_count"] == 0
+        and lint_dup_ok["exit_code"] == 0 and ssot_rep_dup["hint_count"] == 0,
+    "0-stdlib=0/0, non-blocking RC=0, --strict-ssot RC=" + str(lint_strict_fail["exit_code"])
+        + ", @standalone-ssot & @allow-dup RC=0");
+
+let ec_zchk = proc_spawn_wait("env", ["-u", "PBLANG_STDLIB_DIR", "PBLANG_STDLIB=/nonexistent", pblang_bin, "check", "stdlib/core/sovereign_engine_contracts.sapp"]);
+let ec_zchk_out = str(ec_zchk["stdout"]) + "\n" + str(ec_zchk["stderr"]);
+let ec_lnt = proc_spawn_wait(pblang_bin, ["lint", "--strict-ssot", "stdlib/core/sovereign_engine_contracts.sapp"]);
+let ec_lnt_out = str(ec_lnt["stdout"]) + "\n" + str(ec_lnt["stderr"]);
+check("32_contracts_leaf_zero_stdlib_check_and_strict_lint",
+    ec_zchk["exit_code"] == 0 and str_contains(ec_zchk_out, "0 error(s), 0 warning(s)")
+        and ec_lnt["exit_code"] == 0 and str_contains(ec_lnt_out, "0 error(s), 0 warning(s)"),
+    "zero-stdlib check=0/0, strict lint + --strict-ssot=0/0");
+
+let ra_r = proc_spawn_wait(pblang_bin, ["run", "--allow-all", "tools/pbreuse_audit.sapp", "--", "--json", "--strict"]);
+let ra_j = try json_parse(str_trim(str(ra_r["stdout"]))) catch map{};
+check("33_pbreuse_audit_strict_json_gate",
+    ra_r["exit_code"] == 0 and is_map(ra_j)
+        and map_get(ra_j, "ok", false) == true
+        and map_get(ra_j, "circular_import_cycles", -1) == 0
+        and map_get(ra_j, "fragile_stdlib_slash_imports", -1) == 0
+        and map_get(ra_j, "dynamic_stdlib_imports", -1) == 0
+        and map_get(ra_j, "cheatsheet_broken_paths", -1) == 0,
+    "ok=true, cycles=0, fragile=0, dyn=0, cheatsheet_broken=0");
+
+let priv_r = proc_spawn_wait(pblang_bin, ["run", "--allow-all", "tools/ci_docs_privacy_audit.sapp", "--", "--expected-version", "5.23.0"]);
+let priv_out = str_trim(str(priv_r["stdout"]));
+check("34_ci_docs_privacy_audit_5_23_0",
+    priv_r["exit_code"] == 0 and str_contains(priv_out, "Verified") and str_contains(priv_out, "v5.23.0"),
+    priv_out);
+
+let pbl_toml = fs_read("pblang.toml");
+let cargo_toml = fs_read("Cargo.toml");
+let cff_txt = fs_read("CITATION.cff");
+let vs_pkg = json_parse(fs_read("editors/vscode/package.json"));
+let chg_txt = fs_read("CHANGELOG.md");
+let sec_txt = fs_read("SECURITY.md");
+let rdm_txt = fs_read("README.md");
+let cs_txt = fs_read("CHEATSHEET.md");
+let gd_txt = fs_read("docs/DECOUPLED_REUSE_AND_DEPENDENCY_GUIDE.md");
+let lock_txt = fs_read("pblang.lock");
+let exp_msha = sha256(pbl_toml);
+check("35_docs_and_manifests_synced_5_23_0",
+    str_contains(pbl_toml, "version = \"5.23.0\"")
+        and str_contains(cargo_toml, "version = \"5.23.0\"")
+        and str_contains(cff_txt, "version: \"5.23.0\"")
+        and str(vs_pkg["version"]) == "5.23.0"
+        and str_contains(chg_txt, "## [5.23.0]")
+        and str_contains(sec_txt, "5.23")
+        and str_contains(rdm_txt, "5.23.0")
+        and str_contains(cs_txt, "5.23.0")
+        and str_contains(cs_txt, "stdlib:core/sovereign_engine_contracts.sapp")
+        and str_contains(cs_txt, "f64_from_i64")
+        and str_contains(cs_txt, "f64_fma")
+        and str_contains(gd_txt, "5.23.0")
+        and str_contains(gd_txt, "sovereign_engine_contracts.sapp")
+        and str_contains(lock_txt, "manifest_sha256 = \"" + exp_msha + "\""),
+    "all 10 docs/manifests synced to 5.23.0, manifest_sha256=" + str_slice(exp_msha, 0, 16) + "...");
+
+// Clean up all /tmp files before Check 36 verifies zero residue
+_cleanup_tmps();
+let leftover_tmps = [];
+let ti = 0;
+while ti < len(tmp_files) {
+    if fs_exists(tmp_files[ti]) {
+        push(leftover_tmps, tmp_files[ti]);
+    }
+    ti = ti + 1;
+}
+
+let opsec_markers = [
+    "/" + "home" + "/pan",
+    "/" + "media" + "/pan",
+    "Ext" + "HD",
+    "SPSSD" + "T7",
+    "@" + "gmail.com"
+];
+let scan_files = [
+    "stdlib/core/sovereign_engine_contracts.sapp",
+    "tests/v5230_stage4_f64_sse2_and_3tier_contracts_test.sapp",
+    "CHEATSHEET.md",
+    "docs/DECOUPLED_REUSE_AND_DEPENDENCY_GUIDE.md",
+    "README.md",
+    "CHANGELOG.md",
+    "SECURITY.md",
+    "CITATION.cff",
+    "pblang.toml",
+    "Cargo.toml",
+    "editors/vscode/package.json",
+    "pblang.lock"
+];
+let opsec_leaks = [];
+let fi = 0;
+while fi < len(scan_files) {
+    let sf = scan_files[fi];
+    let txt = fs_read(sf);
+    let mi = 0;
+    while mi < len(opsec_markers) {
+        if str_contains(txt, opsec_markers[mi]) {
+            push(opsec_leaks, sf + ":" + opsec_markers[mi]);
+        }
+        mi = mi + 1;
+    }
+    fi = fi + 1;
+}
+check("36_zero_opsec_leaks_and_zero_tmp_residue",
+    len(opsec_leaks) == 0 and len(leftover_tmps) == 0,
+    "scanned=" + str(len(scan_files)) + " files, leaks=0, tmp_cleaned=" + str(len(tmp_files)) + ", residue=0");
+
+println("=========================================================================");
+println(" PBLang v5.23.0 Verification Summary: passed=" + str(passed) + " failed=" + str(failed));
+println("=========================================================================");
+assert(failed == 0, "PBLang v5.23.0 test suite failed (" + str(failed) + " failure(s))");

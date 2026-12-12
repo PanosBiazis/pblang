@@ -1,3 +1,23 @@
+## [5.23.0] - 2026-12-12
+
+### Added (100% Pure `PBLang` `.sapp` — Stage-4 Native IEEE-754 `f64`/SSE2 & 3-Tier Sovereign Engine Contracts)
+- **Stage-4 Native IEEE-754 `f64`/SSE2 x86-64 Machine-Code Compiler & Zero-Libc Runtime (`stdlib/native/codegen_x64.sapp`, `stdlib/devtools/sovereign_pure_runtime.sapp`)**:
+  - Emits real hardware x86-64 SSE2 floating-point instructions directly into static zero-libc ELF64 binaries (`0` C compiler, `0` libc, `0` `.so`) across 13 native intrinsics: `f64_from_i64`, `f64_to_i64`, `f64_add`, `f64_sub`, `f64_mul`, `f64_div`, `f64_sqrt`, `f64_neg`, `f64_abs`, `f64_lt`, `f64_le`, `f64_eq`, and `f64_fma` (including NaN-safe comparisons, negative floats, and native SSE2 dot-product loops).
+  - Upgraded `sovereign_pure_runtime` to `5.23.0-stage4-pure` with `doctor --json` reporting `"native_f64_sse2":true` and built-in `bench-f64 --json` hardware SSE2 micro-benchmark (`sqrt2_scaled == 1414213`).
+- **3-Tier Sovereign Engine Contracts & Dual-Mode Differential Verifier (`stdlib/core/sovereign_engine_contracts.sapp`, `0` External Imports, strict lint `0/0`)**:
+  - `tier_catalog()` & fail-closed `tier_lookup(engine_id)` registry spanning **Tier 1 (`TIER_1_SOVEREIGN`)**, **Tier 2 (`TIER_2_DUAL_MODE`)**, and **Tier 3 (`TIER_3_ISOLATION`)** engines.
+  - `fault_contain(fn_thunk, fallback_val = nil)` — Rule #3 blast-radius fault containment eliminating unhandled exception propagation across subsystem boundaries.
+  - `dual_mode_exec(engine_id, mode, pure_fn, accel_fn, input, opts = nil)` — supports `"pure"`, `"accel"` (with automatic blast-isolated fallback to `pure_fn` when an optional accelerator is absent or throws), and `"differential"` (runs both backends, verifies `values_equivalent` parity within `eps`, fails closed on divergence while safely returning `pure_value`, and reports `pure_ms`, `accel_ms`, `speedup_x`, `parity_ok`, `blast_isolated`).
+  - `contract_verify_engine(spec_map)` — audits candidate engines against all 4 Sovereign Rules (`score`, `grade`, `rules_passed/4`, `findings`).
+  - `values_equivalent(a, b, eps = 1e-9)` — depth-bounded deep recursive structural and `eps`-tolerant numerical equivalence.
+- **Smart Non-Blocking SSOT & Duplication Advisor (`stdlib/devtools/sovereign_ssot_advisor.sapp`, `0` External Imports)**:
+  - Runs automatically inside `pblang lint` as a fast non-blocking advisory pass (`RC=0` by default, `--strict-ssot` opt-in `RC=1` for CI, `--no-ssot` silence flag) honoring `// @standalone-ssot` and `// @allow-dup` suppression pragmas.
+- **Comprehensive `v5.23.0` Verification Suite (`tests/v5230_stage4_f64_sse2_and_3tier_contracts_test.sapp`, `36/36 PASS`)**:
+  - Verifies 3-Tier Sovereign Engine Contracts & real `sha256_pb` vs native `sha256()` differential parity, all 13 Stage-4 native x86-64 SSE2 `f64_*` machine-code intrinsics & static zero-libc ELF64 runtime, SSOT advisor pragmas & `--strict-ssot`, zero-stdlib check & strict lint, `tools/pbreuse_audit.sapp --strict`, `tools/ci_docs_privacy_audit.sapp -- --expected-version 5.23.0`, and zero OPSEC leaks.
+
+### Improved & Synchronized
+- **Docs, Cheatsheet & Manifests Sync (`5.23.0`)**: Updated `CHEATSHEET.md` (with `stdlib:core/sovereign_engine_contracts.sapp` and Stage-4 Native IEEE-754 `f64`/SSE2 intrinsics), `docs/DECOUPLED_REUSE_AND_DEPENDENCY_GUIDE.md`, `README.md`, `SECURITY.md`, `CITATION.cff`, `pblang.toml`, `Cargo.toml`, `editors/vscode/package.json`, and `pblang.lock` (`manifest_sha256`).
+
 ## [5.22.0] - 2026-12-12
 
 ### Added (100% Pure `PBLang` `.sapp` — Decoupled Reuse, Leaf Micro-Kernels & Reuse Audit)
