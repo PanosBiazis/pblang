@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
 //
-// stdlib/math/sovereign_lean_auto_tactics.sapp — PBLang v5.26.0
+// stdlib/math/sovereign_lean_auto_tactics.sapp — PBLang v5.27.0
 // Lean-4.36-Class Automated Theorem Prover & Proof-Producing Tactic Engine.
 //
 // 100% Pure PBLang (.sapp). Zero external `stdlib:` imports (0-import leaf module).
@@ -30,7 +30,10 @@
 //  12. `tac_auto_super`      — Unified sovereign one-shot auto-prover cascading `norm_num` ->
 //                              `tauto` -> `ring` -> `field_simp` -> `omega` -> `linarith` ->
 //                              `nlinarith` -> `grind` -> `simp`.
-//  13. `pbmathlib_auto_suite` — 66 verified mathematical theorems across all automated tactics.
+//  13. `tac_calc` /          — Lean 4 chained equational/inequality `calc`, classical `by_cases`,
+//      `tac_by_cases` /        and automated polynomial/summation induction `induction_poly`.
+//      `tac_induction_poly`
+//  14. `pbmathlib_auto_suite` — 102 verified mathematical theorems across all automated tactics.
 //
 // Usage:
 //   let AUTO = import("stdlib:math/sovereign_lean_auto_tactics.sapp");
@@ -40,7 +43,7 @@
 //   let u = AUTO.tac_auto_super("a^2 + b^2 >= 2*a*b");
 //   let s = AUTO.pbmathlib_auto_suite();
 
-let LEAN_AUTO_VERSION = "5.26.0";
+let LEAN_AUTO_VERSION = "5.27.0";
 
 let _BI0 = bigint(0);
 let _BI1 = bigint(1);
@@ -4836,11 +4839,29 @@ fn tac_auto_super(goal_str, hyps_arr = nil, opts = nil) {
         }
     }
 
-    // 2. `tauto`: pure propositional tautologies (when goal has no arithmetic operators).
-    let has_arith_rel = str_contains(goal, "<=") or str_contains(goal, ">=") or str_contains(goal, "=") or str_contains(goal, "+") or str_contains(goal, "*");
-    if len(hyps) == 0 and not has_arith_rel {
+    // 2. `tauto`: pure propositional tautologies & propositional sequents `h1; ... |- goal`.
+    let is_prop_candidate = not (str_contains(goal, "<=") or str_contains(goal, ">=") or str_contains(goal, "=") or str_contains(goal, "+") or str_contains(goal, "*") or str_contains(goal, "/") or str_contains(goal, "^") or str_contains(goal, "forall") or str_contains(goal, "exists") or str_contains(goal, ","));
+    let hi_chk = 0;
+    while is_prop_candidate and hi_chk < len(hyps) {
+        let hs = str(hyps[hi_chk]);
+        if str_contains(hs, "<=") or str_contains(hs, ">=") or str_contains(hs, "=") or str_contains(hs, "+") or str_contains(hs, "*") or str_contains(hs, "/") or str_contains(hs, "^") or str_contains(hs, "forall") or str_contains(hs, "exists") or str_contains(hs, ",") {
+            is_prop_candidate = false;
+        }
+        hi_chk = hi_chk + 1;
+    }
+    if is_prop_candidate {
+        let prop_goal = goal;
+        if len(hyps) > 0 {
+            let wrapped = [];
+            let wi = 0;
+            while wi < len(hyps) {
+                push(wrapped, "(" + str_trim(str(hyps[wi])) + ")");
+                wi = wi + 1;
+            }
+            prop_goal = "(" + str_join(wrapped, " and ") + ") -> (" + goal + ")";
+        }
         push(tried, "tauto");
-        let r_tt = tac_tauto(goal);
+        let r_tt = tac_tauto(prop_goal);
         if r_tt["ok"] and r_tt["proved"] {
             return map{
                 ok: true,
@@ -4978,7 +4999,653 @@ fn tac_auto_super(goal_str, hyps_arr = nil, opts = nil) {
 }
 
 // ============================================================================
-// SECTION 13: AUTOMATED MATHLIB VERIFICATION SUITE (`pbmathlib_auto_suite`)
+// SECTION 13: HIGH-LEVEL LEAN 4 PROOF TACTICS (`tac_calc`, `tac_by_cases`, `tac_induction_poly`)
+// ============================================================================
+
+// Normalizes a `calc` relation operator string (`==` -> `=`), returning `""` if unsupported.
+// Complexity: O(1).
+fn _la_calc_norm_op(op_raw) {
+    let op = str_trim(str(op_raw));
+    if op == "==" or op == "=" { return "="; }
+    if op == "<=" or op == "<" or op == ">=" or op == ">" { return op; }
+    return "";
+}
+
+// Composes two transitive relations (`=`, `<=`, `<`, `>=`, `>`); returns `""` on direction conflict.
+// Complexity: O(1).
+fn _la_calc_compose_rel(r1, r2) {
+    if r1 == "=" { return r2; }
+    if r2 == "=" { return r1; }
+    if r1 == "<=" and r2 == "<=" { return "<="; }
+    if (r1 == "<" and (r2 == "<=" or r2 == "<")) or (r1 == "<=" and r2 == "<") { return "<"; }
+    if r1 == ">=" and r2 == ">=" { return ">="; }
+    if (r1 == ">" and (r2 == ">=" or r2 == ">")) or (r1 == ">=" and r2 == ">") { return ">"; }
+    return "";
+}
+
+// Dispatches one `calc` step `lhs <op> rhs` to its declared `by` tactic justification.
+// Complexity: O(selected tactic).
+fn _la_calc_verify_step(lhs, op, rhs, by_tac, hyps) {
+    let tac = str_lower(str_trim(str(by_tac)));
+    if tac == "" { tac = "auto"; }
+    let stmt = lhs + " " + op + " " + rhs;
+
+    if tac == "ring" {
+        if op != "=" {
+            return map{ ok: true, proved: false, tactic: "ring", error: "ring requires '=' relation" };
+        }
+        return tac_ring(lhs, rhs);
+    }
+    if tac == "field_simp" {
+        if op != "=" {
+            return map{ ok: true, proved: false, tactic: "field_simp", error: "field_simp requires '=' relation" };
+        }
+        return tac_field_simp(lhs, rhs);
+    }
+    if tac == "omega" {
+        return tac_omega(hyps, stmt);
+    }
+    if tac == "linarith" {
+        return tac_linarith(hyps, stmt);
+    }
+    if tac == "nlinarith" {
+        return tac_nlinarith(hyps, stmt);
+    }
+    if tac == "grind" {
+        return tac_grind(stmt, hyps);
+    }
+    if tac == "norm_num" {
+        return tac_norm_num(stmt);
+    }
+    if tac == "tauto" {
+        return tac_tauto(stmt);
+    }
+    if tac == "simp" {
+        if op == "=" {
+            let sl = tac_simp(lhs);
+            let sr = tac_simp(rhs);
+            if sl["ok"] and sr["ok"] and sl["result"] == sr["result"] {
+                return map{
+                    ok: true,
+                    proved: true,
+                    tactic: "simp",
+                    lhs_nf: sl["result"],
+                    rhs_nf: sr["result"]
+                };
+            }
+        }
+        let sq = tac_simp_query(stmt);
+        return sq;
+    }
+    if tac == "auto" or tac == "auto_super" {
+        return tac_auto_super(stmt, hyps);
+    }
+    return map{ ok: false, proved: false, tactic: tac, error: "calc: unknown tactic '" + tac + "'" };
+}
+
+// Lean 4 `calc` chained equational & inequality proof verifier.
+// Checks chain continuity (`step[i].rhs == step[i+1].lhs`), transitive relation composition,
+// and every step's `by` justification; fails closed if any link is broken or unproven.
+// Complexity: O(sum of step tactic costs).
+fn tac_calc(steps_arr, hyps_arr = nil) {
+    let base_hyps = if is_array(hyps_arr) { hyps_arr } else { [] };
+    if (not is_array(steps_arr)) or len(steps_arr) == 0 {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "calc",
+            conclusion: "",
+            relation: "",
+            steps_verified: 0,
+            total_steps: 0,
+            step_results: [],
+            certificate_verified: false,
+            error: "calc requires a non-empty array of step maps"
+        };
+    }
+
+    let n = len(steps_arr);
+    let step_results = [];
+    let steps_verified = 0;
+    let all_ok = true;
+    let fail_err = nil;
+    let first_lhs = "";
+    let last_rhs = "";
+    let prev_rhs = "";
+    let cur_rel = "=";
+
+    let i = 0;
+    while i < n {
+        let st = steps_arr[i];
+        if not is_map(st) {
+            all_ok = false;
+            if fail_err == nil { fail_err = "step " + str(i) + " is not a map"; }
+            push(step_results, map{ index: i, proved: false, error: "step is not a map" });
+            i = i + 1;
+            continue;
+        }
+        let lhs = str_trim(str(map_get(st, "lhs", "")));
+        let op = _la_calc_norm_op(map_get(st, "op", ""));
+        let rhs = str_trim(str(map_get(st, "rhs", "")));
+        let by_tac = str_trim(str(map_get(st, "by", "auto")));
+        let step_hyps = [];
+        let hi = 0;
+        while hi < len(base_hyps) { push(step_hyps, base_hyps[hi]); hi = hi + 1; }
+        let local_hyps = map_get(st, "hyps", nil);
+        if is_array(local_hyps) {
+            let lhi = 0;
+            while lhi < len(local_hyps) { push(step_hyps, local_hyps[lhi]); lhi = lhi + 1; }
+        }
+
+        if len(lhs) == 0 or len(rhs) == 0 or len(op) == 0 {
+            all_ok = false;
+            let msg = "step " + str(i) + " missing valid lhs, op, or rhs";
+            if fail_err == nil { fail_err = msg; }
+            push(step_results, map{ index: i, lhs: lhs, op: op, rhs: rhs, by: by_tac, proved: false, error: msg });
+            i = i + 1;
+            continue;
+        }
+
+        if i == 0 {
+            first_lhs = lhs;
+        } else {
+            if prev_rhs != lhs {
+                all_ok = false;
+                let cmsg = "chain continuity broken at step " + str(i) + ": expected lhs '" + prev_rhs + "', got '" + lhs + "'";
+                if fail_err == nil { fail_err = cmsg; }
+                push(step_results, map{ index: i, lhs: lhs, op: op, rhs: rhs, by: by_tac, proved: false, continuity_ok: false, error: cmsg });
+                prev_rhs = rhs;
+                last_rhs = rhs;
+                i = i + 1;
+                continue;
+            }
+        }
+
+        let next_rel = _la_calc_compose_rel(cur_rel, op);
+        if len(next_rel) == 0 {
+            all_ok = false;
+            let rmsg = "incompatible relation composition '" + cur_rel + "' followed by '" + op + "' at step " + str(i);
+            if fail_err == nil { fail_err = rmsg; }
+            push(step_results, map{ index: i, lhs: lhs, op: op, rhs: rhs, by: by_tac, proved: false, continuity_ok: true, relation_ok: false, error: rmsg });
+            prev_rhs = rhs;
+            last_rhs = rhs;
+            i = i + 1;
+            continue;
+        }
+        cur_rel = next_rel;
+
+        let res = _la_calc_verify_step(lhs, op, rhs, by_tac, step_hyps);
+        let step_ok = is_map(res) and map_get(res, "ok", false) == true and map_get(res, "proved", false) == true;
+        if step_ok {
+            steps_verified = steps_verified + 1;
+        } else {
+            all_ok = false;
+            if fail_err == nil { fail_err = "step " + str(i) + " (" + lhs + " " + op + " " + rhs + ") not proved by " + by_tac; }
+        }
+        push(step_results, map{
+            index: i,
+            lhs: lhs,
+            op: op,
+            rhs: rhs,
+            by: by_tac,
+            continuity_ok: true,
+            relation_ok: true,
+            proved: step_ok,
+            result: res
+        });
+        prev_rhs = rhs;
+        last_rhs = rhs;
+        i = i + 1;
+    }
+
+    let concl = if len(first_lhs) > 0 and len(last_rhs) > 0 and len(cur_rel) > 0 {
+        first_lhs + " " + cur_rel + " " + last_rhs
+    } else {
+        ""
+    };
+
+    return map{
+        ok: true,
+        proved: all_ok and steps_verified == n,
+        tactic: "calc",
+        conclusion: concl,
+        relation: cur_rel,
+        steps_verified: steps_verified,
+        total_steps: n,
+        step_results: step_results,
+        certificate_verified: all_ok and steps_verified == n,
+        error: fail_err
+    };
+}
+
+// Checks whether a trimmed string is a single simple identifier (e.g. `p`, `x1`).
+// Complexity: O(len(s)).
+fn _la_is_simple_ident(s) {
+    let n = len(s);
+    if n == 0 { return false; }
+    if not _la_char_ident_start(strcharcodeat(s, 0)) { return false; }
+    let i = 1;
+    while i < n {
+        if not _la_char_ident_part(strcharcodeat(s, i)) { return false; }
+        i = i + 1;
+    }
+    return str_lower(s) != "not";
+}
+
+// Computes the classical logical negation of an arithmetic relation or propositional formula.
+// Complexity: O(len(prop_str)).
+fn _la_negate_prop(prop_str) {
+    let p = str_trim(str(prop_str));
+    if len(p) == 0 { return "false"; }
+    if _la_split_top_once(p, "<->") != nil or _la_split_top_once(p, "->") != nil {
+        return "not (" + p + ")";
+    }
+    let sp_ge = _la_split_top_once(p, ">=");
+    if sp_ge != nil { return sp_ge[0] + " < " + sp_ge[1]; }
+    let sp_le = _la_split_top_once(p, "<=");
+    if sp_le != nil { return sp_le[0] + " > " + sp_le[1]; }
+    let sp_ne = _la_split_top_once(p, "!=");
+    if sp_ne != nil { return sp_ne[0] + " = " + sp_ne[1]; }
+    let sp_eq2 = _la_split_top_once(p, "==");
+    if sp_eq2 != nil { return sp_eq2[0] + " != " + sp_eq2[1]; }
+    let sp_eq = _la_split_top_once(p, "=");
+    if sp_eq != nil { return sp_eq[0] + " != " + sp_eq[1]; }
+    let sp_gt = _la_split_top_once(p, ">");
+    if sp_gt != nil { return sp_gt[0] + " <= " + sp_gt[1]; }
+    let sp_lt = _la_split_top_once(p, "<");
+    if sp_lt != nil { return sp_lt[0] + " >= " + sp_lt[1]; }
+    if _la_is_simple_ident(p) {
+        return "not " + p;
+    }
+    return "not (" + p + ")";
+}
+
+// Lean 4 `by_cases h : P` classical case-split proof tactic.
+// Independently discharges Branch 1 (`hyps + [P] |- goal`) and Branch 2 (`hyps + [not P] |- goal`)
+// via `tac_auto_super`, returning `proved: true` iff BOTH branches are proved.
+// Complexity: O(2 * tac_auto_super).
+fn tac_by_cases(case_prop_str, goal_str, hyps_arr = nil) {
+    let case_pos = str_trim(str(case_prop_str));
+    if len(case_pos) == 0 {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "by_cases",
+            certificate_verified: false,
+            error: "by_cases requires a non-empty case proposition"
+        };
+    }
+    let seq = _la_parse_sequent_str(goal_str, hyps_arr);
+    let goal = seq["goal"];
+    let base_hyps = seq["hyps"];
+    let case_neg = _la_negate_prop(case_pos);
+
+    let hyps_pos = [];
+    let hyps_neg = [];
+    let i = 0;
+    while i < len(base_hyps) {
+        push(hyps_pos, base_hyps[i]);
+        push(hyps_neg, base_hyps[i]);
+        i = i + 1;
+    }
+    push(hyps_pos, case_pos);
+    push(hyps_neg, case_neg);
+
+    let r_pos = tac_auto_super(goal, hyps_pos);
+    let r_neg = tac_auto_super(goal, hyps_neg);
+    let pos_ok = r_pos["ok"] and r_pos["proved"];
+    let neg_ok = r_neg["ok"] and r_neg["proved"];
+    let both_ok = pos_ok and neg_ok;
+
+    return map{
+        ok: true,
+        proved: both_ok,
+        tactic: "by_cases",
+        case_prop: case_pos,
+        negated_case: case_neg,
+        goal: goal,
+        branch_true: map{
+            assumption: case_pos,
+            proved: pos_ok,
+            winning_tactic: r_pos["winning_tactic"],
+            result: r_pos
+        },
+        branch_false: map{
+            assumption: case_neg,
+            proved: neg_ok,
+            winning_tactic: r_neg["winning_tactic"],
+            result: r_neg
+        },
+        certificate_verified: both_ok
+    };
+}
+
+// Splits a string on top-level commas `,` outside parentheses.
+// Complexity: O(len(s)).
+fn _la_split_top_commas(s) {
+    let txt = str(s);
+    let n = len(txt);
+    let out = [];
+    let depth = 0;
+    let start = 0;
+    let i = 0;
+    while i < n {
+        let ch = str_slice(txt, i, i + 1);
+        if ch == "(" { depth = depth + 1; }
+        elif ch == ")" { if depth > 0 { depth = depth - 1; } }
+        elif ch == "," and depth == 0 {
+            push(out, str_trim(str_slice(txt, start, i)));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    push(out, str_trim(str_slice(txt, start, n)));
+    return out;
+}
+
+// Extracts all `sum(idx, lo, hi, body)` or `sum(idx=lo..hi, body)` calls from `src`,
+// returning map{ template: str, sums: [...] }.
+// Complexity: O(len(src)).
+fn _la_extract_sum_calls(src) {
+    let s = str(src);
+    let n = len(s);
+    let parts = [];
+    let sums = [];
+    let i = 0;
+    while i < n {
+        let cc = strcharcodeat(s, i);
+        if _la_char_ident_start(cc) {
+            let st = i;
+            while i < n and _la_char_ident_part(strcharcodeat(s, i)) { i = i + 1; }
+            let wd = str_slice(s, st, i);
+            let k = i;
+            while k < n and _la_char_space(strcharcodeat(s, k)) { k = k + 1; }
+            if wd == "sum" and k < n and str_slice(s, k, k + 1) == "(" {
+                let depth = 1;
+                let p = k + 1;
+                while p < n and depth > 0 {
+                    let ch = str_slice(s, p, p + 1);
+                    if ch == "(" { depth = depth + 1; }
+                    elif ch == ")" { depth = depth - 1; }
+                    p = p + 1;
+                }
+                if depth != 0 {
+                    throw "induction_poly: unmatched '(' in sum(...)";
+                }
+                let inner = str_slice(s, k + 1, p - 1);
+                let args = _la_split_top_commas(inner);
+                let idx_var = "";
+                let lo_expr = "";
+                let hi_expr = "";
+                let body_expr = "";
+                if len(args) == 4 {
+                    idx_var = args[0];
+                    lo_expr = args[1];
+                    hi_expr = args[2];
+                    body_expr = args[3];
+                } elif len(args) == 2 {
+                    let r_eq = _la_split_top_once(args[0], "=");
+                    if r_eq == nil { throw "induction_poly: expected sum(i=lo..hi, body)"; }
+                    let r_dots = _la_split_top_once(r_eq[1], "..");
+                    if r_dots == nil { throw "induction_poly: expected '..' in sum range"; }
+                    idx_var = r_eq[0];
+                    lo_expr = r_dots[0];
+                    hi_expr = r_dots[1];
+                    body_expr = args[1];
+                } else {
+                    throw "induction_poly: sum expects 4 args sum(i, lo, hi, body) or 2 args sum(i=lo..hi, body)";
+                }
+                if not _la_is_simple_ident(idx_var) {
+                    throw "induction_poly: invalid summation index variable '" + idx_var + "'";
+                }
+                let ph = "__PB_SUM_" + str(len(sums));
+                push(sums, map{
+                    placeholder: ph,
+                    idx: idx_var,
+                    lo: lo_expr,
+                    hi: hi_expr,
+                    body: body_expr
+                });
+                push(parts, ph);
+                i = p;
+            } else {
+                push(parts, wd);
+            }
+        } else {
+            push(parts, str_slice(s, i, i + 1));
+            i = i + 1;
+        }
+    }
+    return map{ template: str_join(parts, ""), sums: sums };
+}
+
+// Parses a summation upper bound `hi_str` as `slope * vname + offset` with `1 <= slope <= 8`.
+// Complexity: O(len(hi_str)).
+fn _la_ind_parse_hi_linear(hi_str, vname) {
+    let hp = _la_ring_parse(hi_str);
+    let slope = _BI0;
+    let offset = _BI0;
+    let ks = map_keys(hp);
+    let i = 0;
+    while i < len(ks) {
+        let mk = ks[i];
+        if mk == "" {
+            offset = hp[mk];
+        } elif mk == vname {
+            slope = hp[mk];
+        } else {
+            throw "induction_poly: summation upper bound must be linear in '" + vname + "', got term '" + mk + "'";
+        }
+        i = i + 1;
+    }
+    if slope < _BI1 or slope > bigint(8) {
+        throw "induction_poly: summation upper bound slope must be an integer in [1, 8]";
+    }
+    return map{ slope: slope, offset: offset };
+}
+
+// Automated mathematical induction prover over Nat (`tac_induction_poly`) for closed-form
+// polynomial & summation identities `lhs(n) = rhs(n)` for all `n >= base_n`.
+// Independently verifies BOTH base case (`tac_norm_num`) AND inductive step (`tac_ring`).
+// Complexity: O(base_eval + tac_norm_num + tac_ring).
+fn tac_induction_poly(var_name, lhs_formula_str, rhs_formula_str, base_n = 0) {
+    let vname = str_trim(str(var_name));
+    let lhs_s = str_trim(str(lhs_formula_str));
+    let rhs_s = str_trim(str(rhs_formula_str));
+    let bn = floor(base_n);
+
+    if not _la_is_simple_ident(vname) {
+        return map{ ok: false, proved: false, tactic: "induction_poly", certificate_verified: false, error: "invalid induction variable '" + vname + "'" };
+    }
+    if bn < 0 {
+        return map{ ok: false, proved: false, tactic: "induction_poly", certificate_verified: false, error: "base_n must be >= 0 for induction over Nat" };
+    }
+
+    try {
+        // 1. Parse RHS as polynomial or constant-denominator rational polynomial `N(n) / D`.
+        let rhs_sides = [];
+        let rhs_rat = _la_fld_parse(rhs_s, rhs_sides);
+        let dks = map_keys(rhs_rat["den"]);
+        if len(dks) != 1 or dks[0] != "" {
+            throw "induction_poly: RHS denominator must be a non-zero integer constant";
+        }
+        let rhs_num_poly = rhs_rat["num"];
+        let rhs_den_bi = rhs_rat["den"][""];
+        if rhs_den_bi < _BI0 {
+            rhs_num_poly = _la_poly_neg(rhs_num_poly);
+            rhs_den_bi = _BI0 - rhs_den_bi;
+        }
+        let rhs_num_expr = if rhs_den_bi == _BI1 { rhs_s } else { _la_poly_to_str(rhs_num_poly) };
+
+        // 2. Extract any `sum(...)` terms from LHS and verify linear constant-coefficient structure.
+        let ex = _la_extract_sum_calls(lhs_s);
+        let tmpl = ex["template"];
+        let sums = ex["sums"];
+        let tmpl_poly = _la_ring_parse(tmpl);
+
+        let sum_phs = [];
+        let si = 0;
+        while si < len(sums) {
+            push(sum_phs, sums[si]["placeholder"]);
+            si = si + 1;
+        }
+
+        let p0_poly = map{};
+        let sum_coeffs = map{};
+        let tks = map_keys(tmpl_poly);
+        let ti = 0;
+        while ti < len(tks) {
+            let mk = tks[ti];
+            let coeff = tmpl_poly[mk];
+            if _la_vec_has(sum_phs, mk) {
+                sum_coeffs[mk] = coeff;
+            } elif str_contains(mk, "__PB_SUM_") {
+                throw "induction_poly: sum terms must appear linearly with constant integer coefficients";
+            } else {
+                p0_poly[mk] = coeff;
+            }
+            ti = ti + 1;
+        }
+
+        // 3. Validate each summation range & compute its base expansion + inductive step delta.
+        let subst_params = [vname];
+        let subst_base_vals = [str(bn)];
+        let delta_parts = [];
+
+        if len(map_keys(p0_poly)) > 0 {
+            let p0_str = _la_poly_to_str(p0_poly);
+            let p0_next = _la_subst_expr_vars(p0_str, [vname], [vname + " + 1"]);
+            let p0_diff = _la_poly_sub(_la_ring_parse(p0_next), p0_poly);
+            if len(map_keys(p0_diff)) > 0 {
+                push(delta_parts, _la_poly_to_str(p0_diff));
+            }
+        }
+
+        si = 0;
+        while si < len(sums) {
+            let sk = sums[si];
+            let body_poly = _la_ring_parse(sk["body"]);
+            let body_vars = _la_poly_vars(body_poly);
+            if sk["idx"] != vname and _la_vec_has(body_vars, vname) {
+                throw "induction_poly: summand body must not depend freely on induction variable '" + vname + "'";
+            }
+            let lo_bi = _la_nn_eval(sk["lo"]);
+            let hi_lin = _la_ind_parse_hi_linear(sk["hi"], vname);
+            let slope = hi_lin["slope"];
+            let offset = hi_lin["offset"];
+            let hi_base = slope * bigint(bn) + offset;
+            if hi_base < lo_bi - _BI1 {
+                throw "induction_poly: hi(base_n)=" + str(hi_base) + " < lo - 1 (" + str(lo_bi - _BI1) + ")";
+            }
+            if hi_base - lo_bi > bigint(256) {
+                throw "induction_poly: base case summation span exceeds safe bound 256";
+            }
+
+            // Build exact ground base-case sum expression at n = base_n.
+            let base_terms = [];
+            let cur_i = lo_bi;
+            while cur_i <= hi_base {
+                push(base_terms, "(" + _la_subst_expr_vars(sk["body"], [sk["idx"]], [str(cur_i)]) + ")");
+                cur_i = cur_i + _BI1;
+            }
+            let base_sum_str = if len(base_terms) == 0 { "0" } else { str_join(base_terms, " + ") };
+            push(subst_params, sk["placeholder"]);
+            push(subst_base_vals, base_sum_str);
+
+            // Build inductive delta: sum_{j=1..slope} body(hi(n) + j).
+            let step_terms = [];
+            let slope_n = floor(parse_number(str(slope)));
+            let j = 1;
+            while j <= slope_n {
+                let idx_expr = "(" + sk["hi"] + " + " + str(j) + ")";
+                push(step_terms, "(" + _la_subst_expr_vars(sk["body"], [sk["idx"]], [idx_expr]) + ")");
+                j = j + 1;
+            }
+            let delta_sum_str = str_join(step_terms, " + ");
+            let ck = if map_has(sum_coeffs, sk["placeholder"]) { sum_coeffs[sk["placeholder"]] } else { _BI0 };
+            if ck != _BI0 {
+                if ck == _BI1 {
+                    push(delta_parts, "(" + delta_sum_str + ")");
+                } else {
+                    push(delta_parts, str(ck) + "*(" + delta_sum_str + ")");
+                }
+            }
+            si = si + 1;
+        }
+
+        // 4. Base Case verification at vname = base_n via `tac_norm_num` (symbolic fallback `tac_ring`).
+        let lhs_base_raw = _la_subst_expr_vars(tmpl, subst_params, subst_base_vals);
+        let lhs_base_scaled = if rhs_den_bi == _BI1 { lhs_base_raw } else { str(rhs_den_bi) + "*(" + lhs_base_raw + ")" };
+        let rhs_base_expr = _la_subst_expr_vars(rhs_num_expr, [vname], [str(bn)]);
+        let base_stmt = "(" + lhs_base_scaled + ") = (" + rhs_base_expr + ")";
+        let base_tac_used = "norm_num";
+        let base_res = tac_norm_num(base_stmt);
+        if not base_res["ok"] {
+            base_tac_used = "ring";
+            base_res = tac_ring(lhs_base_scaled, rhs_base_expr);
+        }
+        let base_ok = base_res["ok"] and base_res["proved"];
+
+        // 5. Inductive Step verification `vname -> vname + 1` via `tac_ring`.
+        let delta_str = if len(delta_parts) == 0 { "0" } else { str_join(delta_parts, " + ") };
+        let scaled_delta = if rhs_den_bi == _BI1 { delta_str } else { str(rhs_den_bi) + "*(" + delta_str + ")" };
+        let rhs_next_expr = _la_subst_expr_vars(rhs_num_expr, [vname], [vname + " + 1"]);
+        let step_lhs = "(" + rhs_num_expr + ") + (" + scaled_delta + ")";
+        let step_rhs = rhs_next_expr;
+        let step_res = tac_ring(step_lhs, step_rhs);
+        let step_ok = step_res["ok"] and step_res["proved"];
+        let ih_stmt = if rhs_den_bi == _BI1 {
+            lhs_s + " = " + rhs_num_expr
+        } else {
+            str(rhs_den_bi) + "*(" + lhs_s + ") = " + rhs_num_expr
+        };
+
+        return map{
+            ok: true,
+            proved: base_ok and step_ok,
+            tactic: "induction_poly",
+            variable: vname,
+            base_n: bn,
+            lhs: lhs_s,
+            rhs: rhs_s,
+            base_case: map{
+                statement: base_stmt,
+                proved: base_ok,
+                tactic: base_tac_used,
+                result: base_res
+            },
+            inductive_step: map{
+                ih: ih_stmt,
+                step_lhs: step_lhs,
+                step_rhs: step_rhs,
+                delta: scaled_delta,
+                proved: step_ok,
+                tactic: "ring",
+                result: step_res
+            },
+            certificate: map{
+                method: "mathematical_induction_over_nat",
+                base_verified_by: base_tac_used,
+                step_verified_by: "ring",
+                scale_denominator: str(rhs_den_bi)
+            },
+            certificate_verified: base_ok and step_ok
+        };
+    } catch e {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "induction_poly",
+            variable: vname,
+            base_n: bn,
+            certificate_verified: false,
+            error: str(e)
+        };
+    }
+}
+
+// ============================================================================
+// SECTION 14: AUTOMATED MATHLIB VERIFICATION SUITE (`pbmathlib_auto_suite`)
 // ============================================================================
 
 // Helper to record one named theorem verification entry.
@@ -4998,15 +5665,22 @@ fn _la_s3_comp(p, q) {
     return [p[q[0]], p[q[1]], p[q[2]]];
 }
 
-// Runs and verifies 50 named mathematical theorems across `ring`, `linarith`, `omega`,
+// Componentwise XOR addition on Klein four-group V4 = Z/2Z x Z/2Z elements `[a0, a1]`.
+// Complexity: O(1).
+fn _la_klein4_add(a, b) {
+    return [(a[0] + b[0]) % 2, (a[1] + b[1]) % 2];
+}
+
+// Runs and verifies 102 named mathematical theorems across `ring`, `linarith`, `omega`,
 // `grind`, `#grind_lint`, `simp`/`simp?`, `norm_num`, `tauto`, `decide`, `termination_by`,
-// and finite algebraic structures (`Z/5Z`, `Z/6Z`, `S3`, Boolean lattice).
+// finite algebraic structures, `field_simp`, `nlinarith`, `auto_super`, `calc`, `by_cases`,
+// and `induction_poly`.
 // Complexity: O(suite).
 fn pbmathlib_auto_suite() {
     let t0 = clock() * 1000.0;
     let thms = [];
 
-    // --- Category 1: Commutative Ring Identities (10 theorems) ---
+    // --- Category 1: Commutative Ring & Linear Algebra Identities (16 theorems) ---
     let r1 = tac_ring("(a+b)^3", "a^3 + 3*a^2*b + 3*a*b^2 + b^3");
     _la_record_thm(thms, "ring_binomial_cube", "ring", r1["proved"], r1["diff_nf"]);
 
@@ -5037,6 +5711,27 @@ fn pbmathlib_auto_suite() {
     let r10 = tac_ring("(a+b)^2", "a^2 + b^2");
     _la_record_thm(thms, "ring_refute_freshmans_dream", "ring", (not r10["proved"]) and r10["counterexample"] != nil, r10["diff_nf"]);
 
+    let r11 = tac_ring("(a*d - b*c)*(e*h - f*g)", "(a*e + b*g)*(c*f + d*h) - (a*f + b*h)*(c*e + d*g)");
+    _la_record_thm(thms, "ring_det_2x2_multiplicative", "ring", r11["proved"], r11["diff_nf"]);
+
+    let r12_11 = tac_ring("(a^2 + b*c) - (a + d)*a + (a*d - b*c)", "0");
+    let r12_12 = tac_ring("(a*b + b*d) - (a + d)*b", "0");
+    let r12_21 = tac_ring("(c*a + d*c) - (a + d)*c", "0");
+    let r12_22 = tac_ring("(b*c + d^2) - (a + d)*d + (a*d - b*c)", "0");
+    _la_record_thm(thms, "ring_cayley_hamilton_2x2", "ring", r12_11["proved"] and r12_12["proved"] and r12_21["proved"] and r12_22["proved"], "all_4_entries=0");
+
+    let r13 = tac_ring("(a^2 + b^2 + c^2)*(x^2 + y^2 + z^2) - (a*x + b*y + c*z)^2", "(a*y - b*x)^2 + (a*z - c*x)^2 + (b*z - c*y)^2");
+    _la_record_thm(thms, "ring_lagrange_3d", "ring", r13["proved"], r13["diff_nf"]);
+
+    let r14 = tac_ring("(a1^2 + a2^2 + a3^2 + a4^2)*(b1^2 + b2^2 + b3^2 + b4^2)", "(a1*b1 - a2*b2 - a3*b3 - a4*b4)^2 + (a1*b2 + a2*b1 + a3*b4 - a4*b3)^2 + (a1*b3 - a2*b4 + a3*b1 + a4*b2)^2 + (a1*b4 + a2*b3 - a3*b2 + a4*b1)^2");
+    _la_record_thm(thms, "ring_euler_four_square", "ring", r14["proved"], r14["diff_nf"]);
+
+    let r15 = tac_ring("(m^2 - n^2)^2 + (2*m*n)^2", "(m^2 + n^2)^2");
+    _la_record_thm(thms, "ring_pythagorean_euclid", "ring", r15["proved"], r15["diff_nf"]);
+
+    let r16 = tac_ring("a^3 + b^3 + c^3 - 3*a*b*c", "(a + b + c)*(a^2 + b^2 + c^2 - a*b - b*c - c*a)");
+    _la_record_thm(thms, "ring_euler_cubic_symmetric", "ring", r16["proved"], r16["diff_nf"]);
+
     // --- Category 2: Linear Rational Arithmetic with Farkas Certificates (5 theorems) ---
     let l1 = tac_linarith(["x <= y", "y <= z"], "x <= z");
     _la_record_thm(thms, "linarith_transitivity", "linarith", l1["proved"] and l1["certificate_verified"], l1["certificate_type"]);
@@ -5053,7 +5748,7 @@ fn pbmathlib_auto_suite() {
     let l5 = tac_linarith(["2*x <= 3", "x > 1"], "false");
     _la_record_thm(thms, "linarith_honest_rational_gap", "linarith", l5["ok"] and (not l5["proved"]), "x=1.25 sat in Q");
 
-    // --- Category 3: Integer Presburger Arithmetic `omega` (6 theorems) ---
+    // --- Category 3: Integer Presburger Arithmetic `omega` (7 theorems) ---
     let o1 = tac_omega(["2*x = 3"], "false");
     _la_record_thm(thms, "omega_parity_gcd_obstruction", "omega", o1["proved"] and o1["certificate_verified"], o1["certificate_type"]);
 
@@ -5072,7 +5767,10 @@ fn pbmathlib_auto_suite() {
     let o6 = tac_omega(["3*x + 2*y <= 17", "x >= 3", "y >= 4"], "x = 3");
     _la_record_thm(thms, "omega_multivar_integer_pin", "omega", o6["proved"] and o6["certificate_verified"], o6["certificate_type"]);
 
-    // --- Category 4: `grind` Congruence Closure, E-Matching, Satellites & `#grind_lint` (6 theorems) ---
+    let o7 = tac_omega(["3*x + 6*y + 9*z = 10"], "false");
+    _la_record_thm(thms, "omega_diophantine_3var_gcd", "omega", o7["proved"] and o7["certificate_verified"], o7["certificate_type"]);
+
+    // --- Category 4: `grind` Congruence Closure, E-Matching, Satellites & `#grind_lint` (7 theorems) ---
     let g1 = tac_grind("g(f(a)) = d", ["a = b", "f(b) = c", "g(c) = d"]);
     _la_record_thm(thms, "grind_congruence_chain", "grind", g1["proved"] and g1["engine_used"] == "congruence_closure", g1["engine_used"]);
 
@@ -5092,6 +5790,9 @@ fn pbmathlib_auto_suite() {
     let gl_ok = grind_lint(["forall x, f(f(x)) = x"]);
     _la_record_thm(thms, "grind_lint_loop_detection", "grind", (not gl_bad["safe"]) and gl_bad["unsafe_count"] >= 2 and gl_ok["safe"], "bad=" + str(gl_bad["unsafe_count"]) + ",ok=safe");
 
+    let g7 = tac_grind("h(g(f(a)), f(p)) = h(g(f(d)), f(q))", ["a = b", "b = c", "c = d", "p = q"]);
+    _la_record_thm(thms, "grind_deep_congruence_chain_6", "grind", g7["proved"] and g7["engine_used"] == "congruence_closure", g7["engine_used"]);
+
     // --- Category 5: `simp` & `simp?` (5 theorems) ---
     let s1 = tac_simp("(x + 0) + (0 + y)");
     _la_record_thm(thms, "simp_additive_identity", "simp", s1["ok"] and s1["result"] == "x + y", s1["result"]);
@@ -5108,7 +5809,7 @@ fn pbmathlib_auto_suite() {
     let s5 = tac_simp_query("f(x + 0) * 1", ["my_fg: f(x) -> g(x)"]);
     _la_record_thm(thms, "simp_query_only_suggestion", "simp", s5["ok"] and s5["result"] == "g(x)" and str_starts_with(s5["suggestion"], "Try this: simp only ["), s5["suggestion"]);
 
-    // --- Category 6: `norm_num` Exact BigInt Evaluation (5 theorems) ---
+    // --- Category 6: `norm_num` Exact BigInt & Number Theory (9 theorems) ---
     let n1 = tac_norm_num("2^64 = 18446744073709551616");
     _la_record_thm(thms, "norm_num_pow_2_64", "norm_num", n1["proved"], n1["lhs_val"]);
 
@@ -5123,6 +5824,19 @@ fn pbmathlib_auto_suite() {
 
     let n5 = tac_norm_num("fact(20) = 2432902008176640000");
     _la_record_thm(thms, "norm_num_factorial_20", "norm_num", n5["proved"], n5["lhs_val"]);
+
+    let n6 = tac_norm_num("mod_pow(3, 16, 17) = 1");
+    _la_record_thm(thms, "norm_num_fermat_little_p17", "norm_num", n6["proved"], n6["lhs_val"]);
+
+    let n7 = tac_norm_num("mod_pow(5, 7918, 7919) = 1");
+    _la_record_thm(thms, "norm_num_fermat_little_p7919", "norm_num", n7["proved"], n7["lhs_val"]);
+
+    let n8 = tac_norm_num("fact(10) % 11 = 10");
+    _la_record_thm(thms, "norm_num_wilson_theorem_p11", "norm_num", n8["proved"], n8["lhs_val"]);
+
+    let n9_a = tac_norm_num("lcm(48, 180) = 720");
+    let n9_b = tac_norm_num("fact(10) / (fact(5) * fact(5)) = 252");
+    _la_record_thm(thms, "norm_num_lcm_and_binom_10_5", "norm_num", n9_a["proved"] and n9_b["proved"], "lcm=720,C(10,5)=252");
 
     // --- Category 7: `tauto` Propositional Logic (5 theorems) ---
     let t1 = tac_tauto("((p -> q) -> p) -> p");
@@ -5173,7 +5887,7 @@ fn pbmathlib_auto_suite() {
     });
     _la_record_thm(thms, "termination_reject_nondecreasing", "termination", (not tm2["terminates"]) and tm2["offending_call"] != nil, "offending_detected");
 
-    // --- Category 10: Finite Algebraic Structures (3 theorems) ---
+    // --- Category 10: Finite Algebraic Structures (7 theorems) ---
     let z5 = [0, 1, 2, 3, 4];
     let alg1 = verify_algebraic_laws("field", z5, fn(a, b) { return (a + b) % 5; }, map{ mul: fn(a, b) { return (a * b) % 5; } });
     _la_record_thm(thms, "algebra_z5_is_field", "algebra", alg1["ok"], "laws=" + str(len(alg1["laws_checked"])));
@@ -5187,6 +5901,22 @@ fn pbmathlib_auto_suite() {
     let alg3_grp = verify_algebraic_laws("group", s3, _la_s3_comp);
     let alg3_ab = verify_algebraic_laws("abelian_group", s3, _la_s3_comp);
     _la_record_thm(thms, "algebra_s3_nonabelian_group", "algebra", alg3_grp["ok"] and (not alg3_ab["ok"]) and alg3_ab["counterexample"] != nil, "s3_group_ok_ab_cex");
+
+    let z7 = [0, 1, 2, 3, 4, 5, 6];
+    let alg4 = verify_algebraic_laws("field", z7, fn(a, b) { return (a + b) % 7; }, map{ mul: fn(a, b) { return (a * b) % 7; } });
+    _la_record_thm(thms, "algebra_z7_is_field", "algebra", alg4["ok"], "laws=" + str(len(alg4["laws_checked"])));
+
+    let z4 = [0, 1, 2, 3];
+    let alg5_ring = verify_algebraic_laws("ring", z4, fn(a, b) { return (a + b) % 4; }, map{ mul: fn(a, b) { return (a * b) % 4; } });
+    let alg5_field = verify_algebraic_laws("field", z4, fn(a, b) { return (a + b) % 4; }, map{ mul: fn(a, b) { return (a * b) % 4; } });
+    _la_record_thm(thms, "algebra_z4_ring_nonfield", "algebra", alg5_ring["ok"] and (not alg5_field["ok"]) and alg5_field["counterexample"] != nil, "z4_ring_ok_field_cex");
+
+    let klein4 = [[0, 0], [0, 1], [1, 0], [1, 1]];
+    let alg6 = verify_algebraic_laws("abelian_group", klein4, _la_klein4_add);
+    _la_record_thm(thms, "algebra_klein4_abelian_group", "algebra", alg6["ok"], "laws=" + str(len(alg6["laws_checked"])));
+
+    let alg7 = verify_algebraic_laws("lattice", [false, true], fn(a, b) { return a and b; }, map{ join: fn(a, b) { return a or b; } });
+    _la_record_thm(thms, "algebra_bool2_lattice", "algebra", alg7["ok"], "laws=" + str(len(alg7["laws_checked"])));
 
     // --- Category 11: `field_simp` Rational Field Identities (5 theorems) ---
     let f1 = tac_field_simp("a/b + c/d", "(a*d + b*c)/(b*d)");
@@ -5204,7 +5934,7 @@ fn pbmathlib_auto_suite() {
     let f5 = tac_field_simp("a/b + c/d", "(a + c)/(b + d)");
     _la_record_thm(thms, "field_simp_refute_freshman_frac", "field_simp", (not f5["proved"]) and f5["counterexample"] != nil, "counterexample_found");
 
-    // --- Category 12: `nlinarith` Exact Sum-of-Squares & Positivstellensatz (7 theorems) ---
+    // --- Category 12: `nlinarith` Exact Sum-of-Squares & Positivstellensatz (12 theorems) ---
     let nl1 = tac_nlinarith([], "a^2 + b^2 >= 2*a*b");
     _la_record_thm(thms, "nlinarith_am_gm_2d", "nlinarith", nl1["proved"] and nl1["certificate_verified"], nl1["sos_expression"]);
 
@@ -5226,6 +5956,21 @@ fn pbmathlib_auto_suite() {
     let nl7 = tac_nlinarith([], "a^2 + b^2 >= 3*a*b");
     _la_record_thm(thms, "nlinarith_refute_false_ineq", "nlinarith", (not nl7["proved"]) and nl7["counterexample"] != nil, "counterexample_found");
 
+    let nl8 = tac_nlinarith([], "2*x^2 - 2*x*y + y^2 >= 0");
+    _la_record_thm(thms, "nlinarith_weighted_quadratic_sos", "nlinarith", nl8["proved"] and nl8["certificate_verified"], nl8["sos_expression"]);
+
+    let nl9 = tac_nlinarith([], "(a + b)^2 >= 4*a*b");
+    _la_record_thm(thms, "nlinarith_am_gm_square_four_ab", "nlinarith", nl9["proved"] and nl9["certificate_verified"], nl9["sos_expression"]);
+
+    let nl10 = tac_nlinarith([], "(a + b + c)^2 >= 3*(a*b + b*c + c*a)");
+    _la_record_thm(thms, "nlinarith_am_gm_3var_symmetric", "nlinarith", nl10["proved"] and nl10["certificate_verified"], nl10["sos_expression"]);
+
+    let nl11 = tac_nlinarith([], "x^2 + x*y + y^2 + 1 > 0");
+    _la_record_thm(thms, "nlinarith_quadratic_strict_pos", "nlinarith", nl11["proved"] and nl11["certificate_verified"], nl11["sos_expression"]);
+
+    let nl12 = tac_nlinarith(["x >= 1", "x <= 3"], "-x^2 + 4*x - 3 >= 0");
+    _la_record_thm(thms, "nlinarith_positivstellensatz_interval", "nlinarith", nl12["proved"] and nl12["certificate_verified"], nl12["sos_expression"]);
+
     // --- Category 13: `auto_super` Sovereign One-Shot Auto-Prover (4 theorems) ---
     let au1 = tac_auto_super("a/b + c/d = (a*d + b*c)/(b*d)");
     _la_record_thm(thms, "auto_super_routes_field_simp", "auto_super", au1["proved"] and au1["winning_tactic"] == "field_simp", au1["winning_tactic"]);
@@ -5239,6 +5984,74 @@ fn pbmathlib_auto_suite() {
     let au4_t = tac_auto_super("((p -> q) -> p) -> p");
     let au4_o = tac_auto_super("2*x + 4*y = 3 |- false");
     _la_record_thm(thms, "auto_super_routes_tauto_and_omega", "auto_super", au4_t["proved"] and au4_t["winning_tactic"] == "tauto" and au4_o["proved"] and au4_o["winning_tactic"] == "omega", au4_t["winning_tactic"] + "+" + au4_o["winning_tactic"]);
+
+    // --- Category 14: `calc` Chained Equational & Inequality Proofs (5 theorems) ---
+    let c1 = tac_calc([
+        map{ lhs: "(a + b)^2", op: "=", rhs: "a^2 + 2*a*b + b^2", by: "ring" },
+        map{ lhs: "a^2 + 2*a*b + b^2", op: ">=", rhs: "4*a*b", by: "nlinarith" }
+    ]);
+    _la_record_thm(thms, "calc_am_gm_square_chain", "calc", c1["proved"] and c1["steps_verified"] == 2 and c1["conclusion"] == "(a + b)^2 >= 4*a*b", c1["conclusion"]);
+
+    let c2 = tac_calc([
+        map{ lhs: "x", op: "<=", rhs: "y", by: "linarith" },
+        map{ lhs: "y", op: "<", rhs: "z", by: "linarith" },
+        map{ lhs: "z", op: "<=", rhs: "w", by: "linarith" }
+    ], ["x <= y", "y < z", "z <= w"]);
+    _la_record_thm(thms, "calc_three_step_mixed_transitivity", "calc", c2["proved"] and c2["steps_verified"] == 3 and c2["conclusion"] == "x < w", c2["conclusion"]);
+
+    let c3 = tac_calc([
+        map{ lhs: "(a^2 - b^2)/(a - b)", op: "=", rhs: "a + b", by: "field_simp" },
+        map{ lhs: "a + b", op: "=", rhs: "b + a", by: "ring" }
+    ]);
+    _la_record_thm(thms, "calc_rational_to_ring_chain", "calc", c3["proved"] and c3["steps_verified"] == 2 and c3["relation"] == "=", c3["conclusion"]);
+
+    let c4 = tac_calc([
+        map{ lhs: "(a^2 + b^2)*(c^2 + d^2)", op: "=", rhs: "(a*c + b*d)^2 + (a*d - b*c)^2", by: "ring" },
+        map{ lhs: "(a*c + b*d)^2 + (a*d - b*c)^2", op: ">=", rhs: "(a*c + b*d)^2", by: "nlinarith" }
+    ]);
+    _la_record_thm(thms, "calc_cauchy_lagrange_chain", "calc", c4["proved"] and c4["steps_verified"] == 2 and c4["relation"] == ">=", c4["conclusion"]);
+
+    let c5_brk = tac_calc([
+        map{ lhs: "(a + b)^2", op: "=", rhs: "a^2 + 2*a*b + b^2", by: "ring" },
+        map{ lhs: "a^2 + b^2", op: ">=", rhs: "2*a*b", by: "nlinarith" }
+    ]);
+    let c5_dir = tac_calc([
+        map{ lhs: "x", op: "<=", rhs: "y", by: "linarith" },
+        map{ lhs: "y", op: ">=", rhs: "z", by: "linarith" }
+    ], ["x <= y", "y >= z"]);
+    _la_record_thm(thms, "calc_reject_broken_chain_and_bad_dir", "calc", (not c5_brk["proved"]) and (not c5_dir["proved"]), "fail_closed_verified");
+
+    // --- Category 15: `by_cases` Classical Case Splits (4 theorems) ---
+    let bc1 = tac_by_cases("p", "q", ["p -> q", "not p -> q"]);
+    _la_record_thm(thms, "by_cases_propositional_elim", "by_cases", bc1["proved"] and bc1["branch_true"]["proved"] and bc1["branch_false"]["proved"], bc1["branch_true"]["winning_tactic"] + "+" + bc1["branch_false"]["winning_tactic"]);
+
+    let bc2 = tac_by_cases("p", "p or not p");
+    _la_record_thm(thms, "by_cases_propositional_lem", "by_cases", bc2["proved"] and bc2["branch_true"]["proved"] and bc2["branch_false"]["proved"], bc2["case_prop"] + "/" + bc2["negated_case"]);
+
+    let bc3 = tac_by_cases("x >= 0", "y >= 0", ["y >= x", "y >= -x"]);
+    _la_record_thm(thms, "by_cases_arith_abs_bound", "by_cases", bc3["proved"] and bc3["branch_true"]["proved"] and bc3["branch_false"]["proved"], bc3["case_prop"] + "/" + bc3["negated_case"]);
+
+    let bc4 = tac_by_cases("x >= 1", "x^2 >= x", ["x >= 0"]);
+    _la_record_thm(thms, "by_cases_refute_unproven_branch", "by_cases", (not bc4["proved"]) and bc4["branch_true"]["proved"] and (not bc4["branch_false"]["proved"]), "branch_false_rejected");
+
+    // --- Category 16: `induction_poly` Mathematical Induction over Nat (6 theorems) ---
+    let ind1 = tac_induction_poly("n", "2*sum(i, 0, n, i)", "n*(n + 1)", 0);
+    _la_record_thm(thms, "induction_gauss_sum", "induction_poly", ind1["proved"] and ind1["base_case"]["proved"] and ind1["inductive_step"]["proved"], "base=norm_num,step=ring");
+
+    let ind2 = tac_induction_poly("n", "6*sum(i, 0, n, i^2)", "n*(n + 1)*(2*n + 1)", 0);
+    _la_record_thm(thms, "induction_sum_of_squares", "induction_poly", ind2["proved"] and ind2["base_case"]["proved"] and ind2["inductive_step"]["proved"], "base=norm_num,step=ring");
+
+    let ind3 = tac_induction_poly("n", "4*sum(i, 0, n, i^3)", "n^2*(n + 1)^2", 0);
+    _la_record_thm(thms, "induction_sum_of_cubes", "induction_poly", ind3["proved"] and ind3["base_case"]["proved"] and ind3["inductive_step"]["proved"], "base=norm_num,step=ring");
+
+    let ind4 = tac_induction_poly("n", "sum(i, 0, n - 1, 2*i + 1)", "n^2", 0);
+    _la_record_thm(thms, "induction_sum_of_odds", "induction_poly", ind4["proved"] and ind4["base_case"]["proved"] and ind4["inductive_step"]["proved"], "base=norm_num,step=ring");
+
+    let ind5 = tac_induction_poly("n", "sum(i, 0, n, i)", "n*(n + 1)/2", 0);
+    _la_record_thm(thms, "induction_triangular_rational", "induction_poly", ind5["proved"] and ind5["base_case"]["proved"] and ind5["inductive_step"]["proved"], "scale_den=2");
+
+    let ind6 = tac_induction_poly("n", "2*sum(i, 0, n, i)", "n*(n + 2)", 0);
+    _la_record_thm(thms, "induction_refute_false_sum", "induction_poly", (not ind6["proved"]) and ind6["base_case"]["proved"] and (not ind6["inductive_step"]["proved"]), "step_refuted");
 
     let proved_cnt = 0;
     let i = 0;
@@ -5281,4 +6094,7 @@ export verify_algebraic_laws;
 export tac_field_simp;
 export tac_nlinarith;
 export tac_auto_super;
+export tac_calc;
+export tac_by_cases;
+export tac_induction_poly;
 export pbmathlib_auto_suite;

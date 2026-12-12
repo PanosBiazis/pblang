@@ -1,6 +1,6 @@
 # PBLang Cheat Sheet (for Humans & LLMs)
 
-> **Version:** `PBLang 5.26.0` · **File extension:** `.sapp` · **Zero external runtime dependencies**  
+> **Version:** `PBLang 5.27.0` · **File extension:** `.sapp` · **Zero external runtime dependencies**  
 > Designed as a single-page, high-signal reference so both **human developers** and **LLMs / AI coding agents** can write idiomatic, decoupled, compile-clean `.sapp` code on the first try.
 
 ---
@@ -15,8 +15,8 @@ pblang repl                                 # Launch interactive REPL
 pblang check app.sapp                       # Static type, safety & @nogc check (0 errors = ready)
 pblang lint app.sapp                        # Pure-PBLang strict static lint + Levenshtein hints (tools/pblint.sapp)
 pblang test tests/                          # Run test suite (--coverage for HTML/JSON coverage)
-pblang run tools/pbprove.sapp -- mathlib --json  # Lean-4.36-class automated theorem prover (82+ verified theorems, 0 sorry)
-pblang run tools/pbprove.sapp -- bench --json    # Automated tactic latency benchmark (grind/ring/omega/linarith/simp/norm_num/tauto/decide)
+pblang run tools/pbprove.sapp -- mathlib --json  # PBMathlib 132+ Lean-4.36-class prover (132+ verified theorems, 0 sorry)
+pblang run tools/pbprove.sapp -- bench --json    # Automated tactic latency benchmark (calc/by_cases/induct/grind/ring/omega/linarith/nlinarith/simp/norm_num/tauto/decide)
 pblang run tools/pbtest_isolated.sapp --allow-all -- --root . --workers 4 --changed --json  # Smart isolated least-privilege test runner
 pblang run tools/pbflow.sapp -- test --workers 4   # Human-first isolated test runner via pbflow (headless DISPLAY, auto-cleaned TMPDIR)
 pblang fmt --write app.sapp                 # Format .sapp source files
@@ -153,7 +153,7 @@ Choose the **lightest tier** that solves your task so modules stay fast, auditab
 | Tier | Coupling & Load Cost | When to Use | Canonical Entrypoints |
 | :--- | :--- | :--- | :--- |
 | **Tier 1: Zero-Cost VM Builtins** | `0` imports · native C/SIMD speed | Everyday hashing, JSON, clamping, array/map queries, contiguous SIMD math | `sha256()`, `json_parse()`, `num_clamp()`, `array_contains()`, `map_keys()`, `f64buf_*`, `hpc_gemm()`, `bitnet_matvec()` |
-| **Tier 2: 0-Import Leaf Micro-Kernels** | `1` leaf import · `0` transitive deps | Lean-4.36-class automated theorem proving (`grind`/`ring`/`omega`/`linarith`/`simp`/`norm_num`/`tauto`/`decide`/`verify_termination`/`verify_algebraic_laws`), 3-Tier engine contracts / fault containment / dual-mode differential verifier, smart isolated least-privilege test runner, binary wire framing, ASCII/escape/edit-distance helpers, CLI args/boxes, civil dates | `stdlib:math/sovereign_lean_auto_tactics.sapp` · `stdlib:core/sovereign_engine_contracts.sapp` · `stdlib:testing/sovereign_isolated_test_runner.sapp` · `stdlib:core/binary_codec.sapp` · `stdlib:core/text_primitives.sapp` · `stdlib:core/cli_common.sapp` · `stdlib:civil_date.sapp` |
+| **Tier 2: 0-Import Leaf Micro-Kernels** | `1` leaf import · `0` transitive deps | `PBMathlib 132+` Lean-4.36-class automated theorem proving (`calc`/`by_cases`/`induction`/`grind`/`ring`/`field_simp`/`omega`/`linarith`/`nlinarith`/`simp`/`norm_num`/`tauto`/`decide`/`verify_termination`/`verify_algebraic_laws`), 3-Tier engine contracts / fault containment / dual-mode differential verifier, smart isolated least-privilege test runner, binary wire framing, ASCII/escape/edit-distance helpers, CLI args/boxes, civil dates | `stdlib:math/sovereign_lean_auto_tactics.sapp` · `stdlib:core/sovereign_engine_contracts.sapp` · `stdlib:testing/sovereign_isolated_test_runner.sapp` · `stdlib:core/binary_codec.sapp` · `stdlib:core/text_primitives.sapp` · `stdlib:core/cli_common.sapp` · `stdlib:civil_date.sapp` |
 | **Tier 3A: Ergonomic / Functional Layers** | `1` self-contained `0`-import module | Batteries-included files/CSV/config/BM25/redact/TUI (`easy.sapp`) vs monadic `ok`/`err`/combinators/formatters (`prelude.sapp`) | `stdlib:easy.sapp` vs `stdlib:prelude.sapp` |
 | **Tier 3B: Full-Stack Domain Engines** | `0`-import domain engines (no cross-engine tangle) | Full RFC-3339/IANA TZ/Base32/58/Glob, multi-core governance/rate-limiting, SQL-Lite DataFrames, B-Tree/LRU/Deque collections, synthetic data generation | `stdlib:core/sovereign_datetime_tz_codec_kit.sapp` · `stdlib:core/sovereign_multicore_resource_governor.sapp` · `stdlib:data/sovereign_dataframe_sql_engine.sapp` · `stdlib:collections/sovereign_collections.sapp` |
 | **Tier 3C: Disambiguating Similar Names** | Pick exact domain engine — never import both blindly | `ai/sovereign_synthetic_data_generator.sapp` = ML training/curriculum corpus generator (`AI`-focused); `data/sovereign_synthetic_data_generator.sapp` = universal 64-lang / 28-script / 12-modality structured dataset & `sdg_audit_quality` generator | `stdlib:ai/sovereign_synthetic_data_generator.sapp` vs `stdlib:data/sovereign_synthetic_data_generator.sapp` |
@@ -164,14 +164,14 @@ Choose the **lightest tier** that solves your task so modules stay fast, auditab
 
 | Runtime / Layer | Source Location | Static / Linked Dependencies | Optional Lazy `dlopen` | Rust / Shell-Out |
 | :--- | :--- | :--- | :--- | :--- |
-| **Stage-3 Host Runtime (`pblang`)** | `runtime_stage3/` (Pure C99 host VM + x64 JIT/OSR + AVX2/FMA/SHA-NI + CLI; `0` C LOC changed in `v5.26.0`) | **ONLY `libc.so.6` + `libm.so.6`** (`ldd` verified) | OpenSSL, SQLite3, X11, FreeType, zlib, OpenCL (lazy `zr_ocl_get()` avoids ~90 MB cold RSS on CPU `hpc_gemm`) | **`0` Rust** (`0` `_ZN` symbols in active `pblang`), **`0` `system()` / `popen()`** |
-| **Stage-4 Native ELF64 (`sovereign_pure_runtime` + `codegen_x64`)** | `stdlib/devtools/sovereign_pure_runtime.sapp` · `stdlib/native/codegen_x64.sapp` | **`0` C, `0` Rust, `0` libc, `0` `.so`** (static x86-64 ELF64 using direct Linux syscalls + **Leaf XMM-Pinning (`xmm8..xmm15`)**, **`f64_gt/ge/min/max`**, **0-Libc Native Heap Buffers (`s4_bytes_*`/`s4_i64_*`/`s4_f64_*`)**, **Direct XMM `f64` Lowering** & **Signed Power-of-2 Strength Reduction**) | None (100% freestanding static ELF64) | **`0` Rust**, **`0` C**, **`0` external deps** |
+| **Stage-3 Host Runtime (`pblang`)** | `runtime_stage3/` (Pure C99 host VM + x64 JIT/OSR + AVX2/FMA/SHA-NI + CLI; `0` C LOC changed in `v5.27.0`) | **ONLY `libc.so.6` + `libm.so.6`** (`ldd` verified) | OpenSSL, SQLite3, X11, FreeType, zlib, OpenCL (lazy `zr_ocl_get()` avoids ~90 MB cold RSS on CPU `hpc_gemm`) | **`0` Rust** (`0` `_ZN` symbols in active `pblang`), **`0` `system()` / `popen()`** |
+| **Stage-4 Native ELF64 (`sovereign_pure_runtime` + `codegen_x64`)** | `stdlib/devtools/sovereign_pure_runtime.sapp` · `stdlib/native/codegen_x64.sapp` | **`0` C, `0` Rust, `0` libc, `0` `.so`** (static x86-64 ELF64 using direct Linux syscalls + **256-bit AVX2+FMA 0-Libc Vector Intrinsics (`s4_f64_dot/sum/axpy/gemm`)**, **8–9 GPR Register Allocator**, **Branchless Conditional Increments**, **Tail Call Optimization (TCO)**, **Leaf XMM-Pinning (`xmm8..xmm15`)**, **`f64_gt/ge/min/max`**, **0-Libc Native Heap Buffers (`s4_bytes_*`/`s4_i64_*`/`s4_f64_*`)**, **Direct XMM `f64` Lowering** & **Signed Power-of-2 Strength Reduction**) | None (100% freestanding static ELF64) | **`0` Rust**, **`0` C**, **`0` external deps** |
 | **Standard Library & `60` CLI Tools** | `stdlib/`, `tools/` | **100% Pure `PBLang` (`.sapp`)** | None | **`0` Python, `0` Node.js, `0` Rust** |
 | **Legacy Rust Workspace** | `crates/` + `Cargo.toml` | Archived reference bootstrap workspace only (not used by active `pblang` binary or releases) | — | Reference only |
 
 ---
 
-## 6. Hardware-Near-Peak Optimization, Stage-4 Leaf XMM-Pinning, 0-Libc Heap Buffers & Lean-4.36-Class Prover
+## 6. Hardware-Near-Peak Optimization, Stage-4 256-bit AVX2+FMA / 8–9 GPR / TCO & `PBMathlib 132+` Prover
 
 ### Zero-Copy SIMD `f64buf` (`hpc_gemm`, `f64buf_matvec`, `bitnet_matvec` & Runtime `SHA-NI`)
 
@@ -185,12 +185,17 @@ let c = hpc_gemm(a, b, 2, 2, 2);                   // 2x2 * 2x2 dense GEMM
 let y = f64buf_matvec(a, f64buf_from_array([1.0, 1.0]), 2, 2);
 ```
 
-### Stage-4 Leaf XMM-Pinning (`xmm8..xmm15`), `f64_gt/ge/min/max` & 0-Libc Native Heap Buffers (`stdlib:native/codegen_x64.sapp`)
+### Stage-4 256-bit AVX2+FMA 0-Libc Vector Intrinsics, 8–9 GPR Allocator, Branchless Predication, TCO & Leaf XMM-Pinning (`stdlib:native/codegen_x64.sapp`)
 
-When compiling standalone static zero-libc x86-64 ELF64 binaries via `codegen_x64.compile_fns(...)`, Stage-4 pins hot `f64` locals of leaf functions directly in dedicated SSE2 registers (`xmm8..xmm15`, eliminating stack reloads in tight numeric loops), fuses nested IEEE-754 `f64` trees in `xmm0..xmm7` with caller-saved spill safety around user calls, emits direct `if f64_gt(...)` / `if f64_ge(...)` branches, lowers signed integer `/` & `%` by powers of 2 without `idiv`, and provides **0-libc native heap buffers** backed directly by Linux `mmap` syscalls:
+When compiling standalone static zero-libc x86-64 ELF64 binaries via `codegen_x64.compile_fns(...)`, Stage-4 packs **8–9 hot integer locals into GPR registers**, pins hot `f64` locals of leaf functions in dedicated SSE2 registers (`xmm8..xmm15`), lowers simple conditional increments (`if cond { c = c + 1; }`) **branchlessly** (`setcc`/`cmov`), eliminates stack growth on self-tail-recursive calls via **Tail Call Optimization (TCO)** (e.g., `sum_tail(100000, 0)` runs in $O(1)$ stack), fuses nested IEEE-754 `f64` trees in `xmm0..xmm7` with caller-saved spill safety, preserves explicit trap-on-overflow safety when `set_overflow_check(true)` is enabled, provides **0-libc native heap buffers** backed by direct Linux `mmap`, and emits **256-bit AVX2+FMA hardware vector kernels** (`ymm0..ymm15`, 4×`f64`/iter + exact scalar tails on any unaligned length):
 
-| Intrinsic | Hardware / Syscall Operation | Description |
+| Intrinsic / Optimization | Hardware / Syscall Operation | Description |
 | :--- | :--- | :--- |
+| `s4_f64_dot(a, b, n)` | 256-bit `vmovupd` + `vfmadd231pd` + tail | 0-libc 256-bit AVX2+FMA dot product over `s4_f64_*` buffers (exact parity on any unaligned `n` & `100,000+` vectors) |
+| `s4_f64_sum(a, n)` | 256-bit `vaddpd` + horizontal reduce + tail | 0-libc 256-bit AVX2 horizontal reduction sum of an `s4_f64_*` buffer |
+| `s4_f64_axpy(y, x, alpha, n)` | 256-bit `vbroadcastsd` + `vfmadd231pd` + `vmovupd` | 0-libc 256-bit AVX2+FMA in-place `y[i] += alpha * x[i]` with exact unaligned scalar tail |
+| `s4_f64_gemm(a, b, c, m, k, n)` | 256-bit AVX2+FMA 2-row×8-double micro-kernel + SSE2 fallback | 0-libc dense matrix multiply `C[m×n] = A[m×k] * B[k×n]` (exact parity on unaligned `13×17×11` & `64×64×64`) |
+| 8–9 GPR Allocator, Branchless Predication & TCO | `rbx/r12..r15/rsi/rdi/r8..r11`, `setcc`/`adc`, tail `jmp` | Eliminates inner-loop spills (Prime Sieve `100k`, N-Body, Quicksort), branch mispredicts (Monte Carlo), and stack overflow on deep tail recursion (`sum_tail(100000, 0)`) |
 | `f64_from_i64(n)` / `f64_to_i64(x)` | `cvtsi2sd` / `cvttsd2si` | Convert signed `i64` ↔ IEEE-754 `f64` (direct XMM / leaf `xmm8..xmm15` pinned path) |
 | `f64_add/sub/mul/div(a, b)` | `addsd` / `subsd` / `mulsd` / `divsd` | Hardware double-precision arithmetic fused directly in XMM registers |
 | `f64_sqrt(a)` / `f64_fma(a, b, c)` | `sqrtsd` / `mulsd` + `addsd` | Hardware square root and fused multiply-add (`a * b + c`) |
@@ -198,23 +203,26 @@ When compiling standalone static zero-libc x86-64 ELF64 binaries via `codegen_x6
 | `f64_lt/le/eq/gt/ge(a, b)` | `ucomisd` (NaN-safe, direct branch) | Ordered IEEE-754 comparisons returning `1` or `0` (`NaN` always returns `0`; direct `if f64_gt/ge` fusion) |
 | `f64_min(a, b)` / `f64_max(a, b)` | `minsd` / `maxsd` | Hardware IEEE-754 minimum and maximum in XMM registers |
 | `s4_bytes_alloc(n)` / `s4_bytes_get(buf, i)` / `s4_bytes_set(buf, i, v)` | `mmap` + `movzx`/`mov` byte | 0-libc native byte arrays (e.g., Sieve of Eratosthenes `100,000` → `9592` primes, zero `libc`) |
-| `s4_i64_alloc(n)` / `s4_i64_get(buf, i)` / `s4_i64_set(buf, i, v)` | `mmap` + scaled `[reg + idx*8]` | 0-libc native `i64` arrays (e.g., native Quicksort `10,000` ints, zero `libc`) |
-| `s4_f64_alloc(n)` / `s4_f64_get(buf, i)` / `s4_f64_set(buf, i, v)` | `mmap` + direct `movsd` XMM load/store | 0-libc native `f64` arrays (direct XMM dot product & Mandelbrot, zero `libc`) |
+| `s4_i64_alloc(n)` / `s4_i64_get(buf, i)` / `s4_i64_set(buf, i, v)` | `mmap` + scaled `[reg + idx*8]` | 0-libc native `i64` arrays (e.g., native Quicksort `10,000` ints + binary search, zero `libc`) |
+| `s4_f64_alloc(n)` / `s4_f64_get(buf, i)` / `s4_f64_set(buf, i, v)` | `mmap` + direct `movsd` XMM load/store | 0-libc native `f64` arrays (N-Body, Mandelbrot & 256-bit AVX2+FMA vector kernels, zero `libc`) |
 
-### Lean-4.36-Class Automated Theorem Prover (`stdlib:math/sovereign_lean_auto_tactics.sapp` & `tools/pbprove.sapp`)
+### `PBMathlib 132+` Lean-4.36-Class Automated Theorem Prover (`stdlib:math/sovereign_lean_auto_tactics.sapp` & `tools/pbprove.sapp`)
 
-Zero-import automated decision procedures and tactic engine (`0` external imports, `0` C LOC, `82+` combined CIC + auto-proved theorems with `0 sorry`):
+Zero-import automated decision procedures and tactic engine (`0` external imports, `0` C LOC, `132+` combined CIC + auto-proved theorems with `0 sorry`, covering classical linear algebra, inequalities, algebra, induction & structured proof chains):
 
 | Export / CLI | Lean-4.36 Equivalent | Capabilities |
 | :--- | :--- | :--- |
+| `tac_calc` | `calc` | Fail-closed multi-step equational & inequality chains (e.g., `(a+b)^2 = a^2+2*a*b+b^2 >= 4*a*b`), rejecting any broken link |
+| `tac_by_cases` | `by_cases` | Automated arithmetic (`x >= 0` / `x < 0`) and propositional case-splitting prover, rejecting unprovable goals |
+| `tac_induction_poly` | `induction n with` | Symbolic polynomial mathematical induction prover (Gauss sum, sum of squares, sum of cubes, sum of odds), rejecting false formulas |
 | `tac_grind` / `grind_lint` | `grind` / `#grind_lint` | E-graph congruence closure (`a = b, f(b) = c ⊢ f(a) = c`) + satellite `ring` & `omega` + non-terminating rewrite linter (`f(x) → f(f(x))`) |
-| `tac_ring` | `ring` | Multivariate polynomial ring normalizer (`(a+b)^3`, Brahmagupta–Fibonacci identity) with concrete counterexamples on false goals |
-| `tac_omega` / `tac_linarith` | `omega` / `linarith` | Integer Presburger + GCD divisibility (`2x + 4y = 3 ⊢ false`) and rational linear arithmetic with verified Farkas certificates |
+| `tac_ring` / `tac_field_simp` | `ring` / `field_simp` | Multivariate polynomial ring normalizer (`det(AB)=det(A)det(B)`, Lagrange 3D, Euler 4-square) & rational denominator clearing with side-conditions |
+| `tac_omega` / `tac_linarith` / `tac_nlinarith` | `omega` / `linarith` / `nlinarith` | Integer Presburger + GCD divisibility (`2x + 4y = 3 ⊢ false`), Farkas-certified rational linear arithmetic, and SOS nonlinear inequalities (3-var AM-GM, 3D Cauchy-Schwarz) |
 | `tac_simp` / `tac_simp_query` | `simp` / `simp?` | Algebraic/rewrite simplifier returning exact `"Try this: simp only [...]"` lemma traces |
 | `tac_norm_num` | `norm_num` | Exact arbitrary-precision `bigint` normalization (`2^64`, `gcd`, `is_prime`, `mod_pow`) |
 | `tac_tauto` / `tac_decide` | `tauto` / `decide` | Classical propositional tautology prover with countermodels & finite-domain `forall`/`exists` decision procedure |
-| `verify_termination` / `verify_algebraic_laws` | `termination_by` / `Mathlib` laws | Lexicographic well-founded termination verifier (Ackermann) & finite Group/Ring/Field axiom verifier (`Z/5Z`, `Z/6Z`, `S3`) |
-| `tools/pbprove.sapp` | `lake build` / CLI prover | `pblang run tools/pbprove.sapp -- mathlib --json` (`82+` theorems, `0 sorry`) & `bench --json` |
+| `verify_termination` / `verify_algebraic_laws` | `termination_by` / `Mathlib` laws | Lexicographic well-founded termination verifier (Ackermann) & finite Group/Ring/Field/Lattice axiom verifier (`Z/7Z`, `Z/4Z`, Klein-4, Boolean Lattice, `S3`) |
+| `tools/pbprove.sapp` | `lake build` / CLI prover | `pblang run tools/pbprove.sapp -- mathlib --json` (`132+` theorems, `0 sorry`), `calc`, `by_cases`, `induct`, and `bench --json` |
 
 ### Multi-Core OS Threads, Memory Tuning & Zero-GC Hot Loops
 

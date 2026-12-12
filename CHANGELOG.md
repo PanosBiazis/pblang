@@ -1,3 +1,22 @@
+## [5.27.0] - 2026-12-12
+
+### Added (100% Pure `PBLang` `.sapp` — `0` C LOC Changed: Stage-4 256-bit AVX2+FMA 0-Libc Vector Intrinsics, 8–9 GPR Allocator, Branchless Predication, TCO & `PBMathlib 132+`)
+- **Stage-4 Native x86-64 256-bit AVX2+FMA 0-Libc Vector Intrinsics, 8–9 GPR Register Allocator, Branchless Predication & TCO (`stdlib/native/codegen_x64.sapp`, `stdlib/devtools/sovereign_pure_runtime.sapp` `5.27.0-stage4-pure`)**:
+  - **256-bit AVX2+FMA 0-Libc Native Vector Intrinsics (`s4_f64_dot`, `s4_f64_sum`, `s4_f64_axpy`, `s4_f64_gemm`)**: Direct hardware `ymm` vector loops (`vmovupd`, `vfmadd231pd`, `vaddpd`, `vbroadcastsd`) with exact unaligned scalar tails (verified against scalar reference on `[0, 1, 3, 5, 17, 1027]`, `100,000`-element dot product, and `13×17×11` unaligned + `64×64×64` dense GEMM — 100% static 0-libc ELF64!).
+  - **Expanded 8–9 GPR Register Allocator & Direct `s4_bytes_set(..., 1)`**: Keeps hot integer locals in hardware GPRs across tight leaf/non-leaf loops (Prime Sieve `100,000 == 9592`, N-Body `10,000` steps, Quicksort `10,000` + Binary Search, Mandelbrot `100×100`).
+  - **Branchless Conditional Increments & Constant-Stack Tail Call Optimization (TCO)**: Lowers simple conditional counter increments (`if f64_le(...) { inside = inside + 1; }` and `if x > 0 { c = c + 1; }`) without branch mispredictions (exact parity on Monte Carlo `100,000` trials), optimizes self-tail-recursive functions into constant-stack jumps (`sum_tail(100000, 0) == 5000050000` with zero stack overflow alongside true recursion `tak(18, 12, 6) == 7` and `ack(3, 6) == 509`), and preserves strict overflow trapping when `set_overflow_check(true)` is active.
+  - **Stage-4 Pure Runtime (`5.27.0-stage4-pure`)**: Synchronized static zero-libc ELF64 runtime (`version --json`, `doctor --json`, `bench-f64 --json`).
+- **0-Import `PBMathlib 132+` Lean-4.36-Class Automated Theorem Prover (`stdlib/math/sovereign_lean_auto_tactics.sapp`, `tools/pbprove.sapp`, `0` External Imports, strict lint `0/0`)**:
+  - **`tac_calc` (Equational & Inequality Proof Chains)**: Verifies multi-step chained `=` / `<=` / `>=` derivations (e.g., `(a+b)^2 = a^2+2*a*b+b^2 >= 4*a*b`) while rejecting any broken link fail-closed.
+  - **`tac_by_cases` (Arithmetic & Propositional Case Splitting)**: Splits goals cleanly across exhaustive cases (e.g., `x >= 0` / `x < 0` and propositional splits) and rejects unprovable goals.
+  - **`tac_induction_poly` (Polynomial Mathematical Induction)**: Automatically verifies base case + inductive step for closed-form polynomial summations (Gauss sum, sum of squares, sum of cubes, sum of odds) and rejects false formulas.
+  - **Expanded `PBMathlib 132+` Classical Canon (`>= 95` Auto + `37` CIC = `132+` Verified Theorems, `0 sorry`)**: Adds classical linear algebra (`det(AB) = det(A)det(B)` 2×2, Lagrange 3D, Euler 4-square), classical inequalities (3-var AM-GM, 3D Cauchy-Schwarz, weighted SOS), and algebraic structures (`Z/7Z` Field, `Z/4Z` Ring non-Field, Klein-4 Abelian Group, Boolean Lattice), plus `tools/pbprove.sapp` subcommands `calc`, `by_cases`, `induct`, `mathlib --json`, and `bench --json`.
+- **Comprehensive `v5.27.0` Verification Suite (`tests/v5270_stage4_avx2_9gpr_tco_and_pbmathlib130_test.sapp`, `42/42 PASS`)**:
+  - Verifies Stage-4 256-bit AVX2+FMA `s4_f64_dot/sum/axpy/gemm` (unaligned & large workloads), 8–9 GPR allocator, branchless conditional increments & Monte Carlo `100k`, Leaf 8-GPR Prime Sieve `100k`, N-Body `10k`, Quicksort `10k` + Binary Search, Mandelbrot `100×100`, true recursion `tak`/`ack` + TCO `sum_tail(100000, 0)`, Safe Overflow Mode, `5.27.0-stage4-pure` runtime, `PBMathlib 132+` (`tac_calc`, `tac_by_cases`, `tac_induction_poly`, classical linear algebra/inequalities/algebra, `tools/pbprove.sapp`), `0/0` check & `--strict-ssot` lint, dynamic `5.x` manifest/lockfile SHA-256 parity, `pbreuse_audit --strict`, `ci_docs_privacy_audit`, and zero OPSEC/temp residue.
+
+### Improved & Synchronized
+- **Docs, Cheatsheet & Manifests Sync (`5.27.0`)**: Updated `CHEATSHEET.md`, `docs/DECOUPLED_REUSE_AND_DEPENDENCY_GUIDE.md`, `tools/README.md`, `tests/README.md`, `README.md`, `SECURITY.md`, `CITATION.cff`, `pblang.toml`, `Cargo.toml`, `editors/vscode/package.json`, `tools/pbdoctor.sapp`, and `pblang.lock` (`manifest_sha256`).
+
 ## [5.26.0] - 2026-12-12
 
 ### Added (100% Pure `PBLang` `.sapp` — `0` C LOC Changed: Stage-4 Leaf XMM-Pinning, 0-Libc Native Heap Buffers & Lean-4.36-Class Automated Theorem Prover)
