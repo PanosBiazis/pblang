@@ -901,22 +901,35 @@ static inline PbValue vm_pop(PbVM *vm) {
 /* ---- GC Object Allocation & Generational Write Barriers ---- */
 
 static volatile uint64_t g_zr_null_vm_barrier = 0;
+#if !(defined(__GCC_ATOMIC_LLONG_LOCK_FREE) && (__GCC_ATOMIC_LLONG_LOCK_FREE >= 2)) \
+    && !defined(_WIN32) && !defined(__wasi__) && !defined(__wasm__)
+static pthread_mutex_t g_zr_null_vm_barrier_mu = PTHREAD_MUTEX_INITIALIZER;
+#endif
 
 static inline void zr_null_barrier_bump(void) {
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(__GCC_ATOMIC_LLONG_LOCK_FREE) && (__GCC_ATOMIC_LLONG_LOCK_FREE >= 2)
     __atomic_fetch_add(&g_zr_null_vm_barrier, 1ULL, __ATOMIC_RELEASE);
 #elif defined(_WIN32)
     InterlockedIncrement64((volatile LONG64 *)&g_zr_null_vm_barrier);
+#elif !defined(__wasi__) && !defined(__wasm__)
+    pthread_mutex_lock(&g_zr_null_vm_barrier_mu);
+    g_zr_null_vm_barrier++;
+    pthread_mutex_unlock(&g_zr_null_vm_barrier_mu);
 #else
     g_zr_null_vm_barrier++;
 #endif
 }
 
 static inline uint64_t zr_null_barrier_load(void) {
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(__GCC_ATOMIC_LLONG_LOCK_FREE) && (__GCC_ATOMIC_LLONG_LOCK_FREE >= 2)
     return __atomic_load_n(&g_zr_null_vm_barrier, __ATOMIC_ACQUIRE);
 #elif defined(_WIN32)
     return (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&g_zr_null_vm_barrier, 0, 0);
+#elif !defined(__wasi__) && !defined(__wasm__)
+    pthread_mutex_lock(&g_zr_null_vm_barrier_mu);
+    uint64_t v = g_zr_null_vm_barrier;
+    pthread_mutex_unlock(&g_zr_null_vm_barrier_mu);
+    return v;
 #else
     return g_zr_null_vm_barrier;
 #endif
