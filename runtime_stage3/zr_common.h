@@ -97,8 +97,8 @@ typedef int zr_sock_t;
 #include <string.h>
 #include <time.h>
 
-#define PBLANG_ZR_VERSION "5.24.0"
-#define PBLANG_ZR_BANNER  "pblang 5.24.0 (sovereign zero-rust runtime)"
+#define PBLANG_ZR_VERSION "5.25.0"
+#define PBLANG_ZR_BANNER  "pblang 5.25.0 (sovereign zero-rust runtime)"
 
 #if defined(__GNUC__) || defined(__clang__)
 #define ZR_LIKELY(x)   __builtin_expect(!!(x), 1)
@@ -107,6 +107,123 @@ typedef int zr_sock_t;
 #define ZR_LIKELY(x)   (x)
 #define ZR_UNLIKELY(x) (x)
 #endif
+
+/* ---- Unified Portable Runtime CPU SIMD & SHA-NI Detection (Zero __builtin_cpu_supports) ---- */
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(__wasi__) && !defined(__wasm__) && !defined(__EMSCRIPTEN__)
+#include <immintrin.h>
+#define ZR_X86_64_SIMD_MV 1
+#else
+#define ZR_X86_64_SIMD_MV 0
+#endif
+
+enum {
+    ZR_SIMD_SCALAR  = 0,
+    ZR_SIMD_NEON    = 1,
+    ZR_SIMD_SSE2    = 2,
+    ZR_SIMD_AVX2    = 3,
+    ZR_SIMD_AVX512F = 4
+};
+
+static void zr_cpu_probe_features(int *out_lvl, const char **out_name, int *out_shani) {
+    static int probed = 0;
+    static int cached_lvl = ZR_SIMD_SCALAR;
+    static const char *cached_name = "scalar";
+    static int cached_shani = 0;
+    if (!probed) {
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(__wasi__) && !defined(__wasm__) && !defined(__EMSCRIPTEN__)
+        uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+        __asm__ __volatile__("cpuid"
+                             : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                             : "a"(0), "c"(0));
+        uint32_t max_leaf = eax;
+        int lvl = ZR_SIMD_SSE2;
+        const char *nm = "sse2";
+        int shani = 0;
+
+        if (max_leaf >= 1u) {
+            uint32_t a1 = 0, b1 = 0, c1 = 0, d1 = 0;
+            __asm__ __volatile__("cpuid"
+                                 : "=a"(a1), "=b"(b1), "=c"(c1), "=d"(d1)
+                                 : "a"(1), "c"(0));
+            bool has_ssse3   = ((c1 >> 9)  & 1u) != 0u;
+            bool has_fma     = ((c1 >> 12) & 1u) != 0u;
+            bool has_sse41   = ((c1 >> 19) & 1u) != 0u;
+            bool has_osxsave = ((c1 >> 27) & 1u) != 0u;
+            bool has_avx     = ((c1 >> 28) & 1u) != 0u;
+            uint32_t xcr0_lo = 0, xcr0_hi = 0;
+            if (has_osxsave) {
+                __asm__ __volatile__(".byte 0x0f, 0x01, 0xd0"
+                                     : "=a"(xcr0_lo), "=d"(xcr0_hi)
+                                     : "c"(0));
+            }
+            bool os_ymm = has_osxsave && ((xcr0_lo & 0x6u) == 0x6u);
+            bool os_zmm = has_osxsave && ((xcr0_lo & 0xe6u) == 0xe6u);
+
+            if (max_leaf >= 7u) {
+                uint32_t a7 = 0, b7 = 0, c7 = 0, d7 = 0;
+                __asm__ __volatile__("cpuid"
+                                     : "=a"(a7), "=b"(b7), "=c"(c7), "=d"(d7)
+                                     : "a"(7), "c"(0));
+                bool has_avx2     = ((b7 >> 5)  & 1u) != 0u;
+                bool has_avx512f  = ((b7 >> 16) & 1u) != 0u;
+                bool has_sha      = ((b7 >> 29) & 1u) != 0u;
+                bool has_avx512vl = ((b7 >> 31) & 1u) != 0u;
+                if (has_sha && has_sse41 && has_ssse3) shani = 1;
+                if (os_ymm && has_avx) {
+                    if (has_avx512f && has_avx512vl && has_avx2 && has_fma && os_zmm) {
+                        lvl = ZR_SIMD_AVX512F;
+                        nm = "avx512f";
+                    } else if (has_avx2 && has_fma) {
+                        lvl = ZR_SIMD_AVX2;
+                        nm = "avx2";
+                    }
+                }
+            }
+        }
+        cached_lvl = lvl;
+        cached_name = nm;
+        cached_shani = shani;
+#elif defined(__AVX512F__)
+        cached_lvl = ZR_SIMD_AVX512F;
+        cached_name = "avx512f";
+#elif defined(__AVX2__)
+        cached_lvl = ZR_SIMD_AVX2;
+        cached_name = "avx2";
+#elif defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+        cached_lvl = ZR_SIMD_SSE2;
+        cached_name = "sse2";
+#elif defined(__aarch64__) || defined(_M_ARM64) || defined(__ARM_NEON) || defined(__ARM_NEON__)
+        cached_lvl = ZR_SIMD_NEON;
+        cached_name = "neon";
+#elif defined(__riscv_vector) || defined(__riscv_v)
+        cached_lvl = ZR_SIMD_SCALAR;
+        cached_name = "rvv";
+#elif defined(__wasm_simd128__)
+        cached_lvl = ZR_SIMD_SCALAR;
+        cached_name = "wasm_simd";
+#else
+        cached_lvl = ZR_SIMD_SCALAR;
+        cached_name = "scalar";
+#endif
+        probed = 1;
+    }
+    if (out_lvl) *out_lvl = cached_lvl;
+    if (out_name) *out_name = cached_name;
+    if (out_shani) *out_shani = cached_shani;
+}
+
+static inline int zr_cpu_simd_level(const char **out_name) {
+    int lvl = ZR_SIMD_SCALAR;
+    zr_cpu_probe_features(&lvl, out_name, NULL);
+    return lvl;
+}
+
+static inline bool zr_cpu_has_shani(void) {
+    int shani = 0;
+    zr_cpu_probe_features(NULL, NULL, &shani);
+    return shani != 0;
+}
 
 /* ---- Memory Helpers ---- */
 
@@ -674,40 +791,30 @@ static void zr_sha1(const uint8_t *msg, size_t len, uint8_t out[20]) {
     }
 }
 
-/* ---- SHA-256 & HMAC-SHA256 (FIPS 180-4) ---- */
+/* ---- Zero-Alloc Streaming SHA-256 & HMAC-SHA256 (FIPS 180-4 + Runtime SHA-NI) ---- */
 
 static inline uint32_t zr_rotr32(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }
 
-static void zr_sha256(const uint8_t *msg, size_t len, uint8_t out[32]) {
-    static const uint32_t K[64] = {
-        0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
-        0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
-        0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
-        0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
-        0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
-        0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
-        0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
-        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
-    };
-    uint32_t h[8] = {
-        0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
-        0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u
-    };
-    size_t new_len = len + 1;
-    while ((new_len % 64) != 56) new_len++;
-    uint8_t *buf = (uint8_t *)zr_xcalloc(new_len + 8, 1);
-    if (len > 0) memcpy(buf, msg, len);
-    buf[len] = 0x80;
-    uint64_t bit_len = (uint64_t)len * 8ULL;
-    for (int i = 0; i < 8; i++) buf[new_len + i] = (uint8_t)((bit_len >> (56 - 8 * i)) & 0xFFu);
+static const uint32_t ZR_SHA256_K[64] = {
+    0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+    0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+    0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+    0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+    0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+    0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+    0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+    0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+};
 
-    for (size_t off = 0; off < new_len + 8; off += 64) {
+static void zr_sha256_compress_scalar(uint32_t h[8], const uint8_t *blocks, size_t num_blocks) {
+    for (size_t blk = 0; blk < num_blocks; blk++) {
+        const uint8_t *p = blocks + blk * 64u;
         uint32_t w[64];
         for (int i = 0; i < 16; i++) {
-            w[i] = ((uint32_t)buf[off + i * 4] << 24) |
-                   ((uint32_t)buf[off + i * 4 + 1] << 16) |
-                   ((uint32_t)buf[off + i * 4 + 2] << 8) |
-                   ((uint32_t)buf[off + i * 4 + 3]);
+            w[i] = ((uint32_t)p[i * 4] << 24) |
+                   ((uint32_t)p[i * 4 + 1] << 16) |
+                   ((uint32_t)p[i * 4 + 2] << 8) |
+                   ((uint32_t)p[i * 4 + 3]);
         }
         for (int i = 16; i < 64; i++) {
             uint32_t s0 = zr_rotr32(w[i - 15], 7) ^ zr_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
@@ -718,7 +825,7 @@ static void zr_sha256(const uint8_t *msg, size_t len, uint8_t out[32]) {
         for (int i = 0; i < 64; i++) {
             uint32_t S1 = zr_rotr32(e, 6) ^ zr_rotr32(e, 11) ^ zr_rotr32(e, 25);
             uint32_t ch = (e & f) ^ ((~e) & g);
-            uint32_t t1 = hh + S1 + ch + K[i] + w[i];
+            uint32_t t1 = hh + S1 + ch + ZR_SHA256_K[i] + w[i];
             uint32_t S0 = zr_rotr32(a, 2) ^ zr_rotr32(a, 13) ^ zr_rotr32(a, 22);
             uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
             uint32_t t2 = S0 + maj;
@@ -727,13 +834,201 @@ static void zr_sha256(const uint8_t *msg, size_t len, uint8_t out[32]) {
         h[0] += a; h[1] += b; h[2] += c; h[3] += d;
         h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
     }
-    free(buf);
-    for (int i = 0; i < 8; i++) {
-        out[i * 4 + 0] = (uint8_t)(h[i] >> 24);
-        out[i * 4 + 1] = (uint8_t)(h[i] >> 16);
-        out[i * 4 + 2] = (uint8_t)(h[i] >> 8);
-        out[i * 4 + 3] = (uint8_t)(h[i]);
+}
+
+#if ZR_X86_64_SIMD_MV
+static __attribute__((target("sha,sse4.1"))) void zr_sha256_compress_shani(uint32_t state[8], const uint8_t *blocks, size_t num_blocks) {
+    __m128i tmp = _mm_loadu_si128((const __m128i *)&state[0]);
+    __m128i state1 = _mm_loadu_si128((const __m128i *)&state[4]);
+    tmp = _mm_shuffle_epi32(tmp, 0xB1);
+    state1 = _mm_shuffle_epi32(state1, 0x1B);
+    __m128i state0 = _mm_alignr_epi8(tmp, state1, 8);
+    state1 = _mm_blend_epi16(state1, tmp, 0xF0);
+    const __m128i shuf_mask = _mm_set_epi64x(0x0c0d0e0f08090a0bLL, 0x0405060700010203LL);
+
+    for (size_t blk = 0; blk < num_blocks; blk++) {
+        const uint8_t *p = blocks + blk * 64u;
+        __m128i abef_save = state0;
+        __m128i cdgh_save = state1;
+        __m128i msg0, msg1, msg2, msg3, msg;
+
+        /* Rounds 0..3 */
+        msg0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p + 0)), shuf_mask);
+        msg = _mm_add_epi32(msg0, _mm_loadu_si128((const __m128i *)&ZR_SHA256_K[0]));
+        state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+        msg = _mm_shuffle_epi32(msg, 0x0E);
+        state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+
+        /* Rounds 4..7 */
+        msg1 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p + 16)), shuf_mask);
+        msg = _mm_add_epi32(msg1, _mm_loadu_si128((const __m128i *)&ZR_SHA256_K[4]));
+        state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+        msg = _mm_shuffle_epi32(msg, 0x0E);
+        state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+        msg0 = _mm_sha256msg1_epu32(msg0, msg1);
+
+        /* Rounds 8..11 */
+        msg2 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p + 32)), shuf_mask);
+        msg = _mm_add_epi32(msg2, _mm_loadu_si128((const __m128i *)&ZR_SHA256_K[8]));
+        state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+        msg = _mm_shuffle_epi32(msg, 0x0E);
+        state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+        msg1 = _mm_sha256msg1_epu32(msg1, msg2);
+
+        /* Rounds 12..15 */
+        msg3 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p + 48)), shuf_mask);
+        msg = _mm_add_epi32(msg3, _mm_loadu_si128((const __m128i *)&ZR_SHA256_K[12]));
+        state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+        tmp = _mm_alignr_epi8(msg3, msg2, 4);
+        msg0 = _mm_add_epi32(msg0, tmp);
+        msg0 = _mm_sha256msg2_epu32(msg0, msg3);
+        msg = _mm_shuffle_epi32(msg, 0x0E);
+        state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+        msg2 = _mm_sha256msg1_epu32(msg2, msg3);
+
+#define ZR_SHA256_NI_ROUND4(cur, nxt, prev2, prev1, koff) do { \
+    msg = _mm_add_epi32((cur), _mm_loadu_si128((const __m128i *)&ZR_SHA256_K[(koff)])); \
+    state1 = _mm_sha256rnds2_epu32(state1, state0, msg); \
+    tmp = _mm_alignr_epi8((cur), (prev1), 4); \
+    (nxt) = _mm_add_epi32((nxt), tmp); \
+    (nxt) = _mm_sha256msg2_epu32((nxt), (cur)); \
+    msg = _mm_shuffle_epi32(msg, 0x0E); \
+    state0 = _mm_sha256rnds2_epu32(state0, state1, msg); \
+    (prev1) = _mm_sha256msg1_epu32((prev1), (cur)); \
+    (void)(prev2); \
+} while (0)
+
+        ZR_SHA256_NI_ROUND4(msg0, msg1, msg2, msg3, 16);
+        ZR_SHA256_NI_ROUND4(msg1, msg2, msg3, msg0, 20);
+        ZR_SHA256_NI_ROUND4(msg2, msg3, msg0, msg1, 24);
+        ZR_SHA256_NI_ROUND4(msg3, msg0, msg1, msg2, 28);
+        ZR_SHA256_NI_ROUND4(msg0, msg1, msg2, msg3, 32);
+        ZR_SHA256_NI_ROUND4(msg1, msg2, msg3, msg0, 36);
+        ZR_SHA256_NI_ROUND4(msg2, msg3, msg0, msg1, 40);
+        ZR_SHA256_NI_ROUND4(msg3, msg0, msg1, msg2, 44);
+        ZR_SHA256_NI_ROUND4(msg0, msg1, msg2, msg3, 48);
+
+#undef ZR_SHA256_NI_ROUND4
+
+        /* Rounds 52..55 */
+        msg = _mm_add_epi32(msg1, _mm_loadu_si128((const __m128i *)&ZR_SHA256_K[52]));
+        state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+        tmp = _mm_alignr_epi8(msg1, msg0, 4);
+        msg2 = _mm_add_epi32(msg2, tmp);
+        msg2 = _mm_sha256msg2_epu32(msg2, msg1);
+        msg = _mm_shuffle_epi32(msg, 0x0E);
+        state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+
+        /* Rounds 56..59 */
+        msg = _mm_add_epi32(msg2, _mm_loadu_si128((const __m128i *)&ZR_SHA256_K[56]));
+        state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+        tmp = _mm_alignr_epi8(msg2, msg1, 4);
+        msg3 = _mm_add_epi32(msg3, tmp);
+        msg3 = _mm_sha256msg2_epu32(msg3, msg2);
+        msg = _mm_shuffle_epi32(msg, 0x0E);
+        state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+
+        /* Rounds 60..63 */
+        msg = _mm_add_epi32(msg3, _mm_loadu_si128((const __m128i *)&ZR_SHA256_K[60]));
+        state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+        msg = _mm_shuffle_epi32(msg, 0x0E);
+        state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+
+        state0 = _mm_add_epi32(state0, abef_save);
+        state1 = _mm_add_epi32(state1, cdgh_save);
     }
+
+    tmp = _mm_shuffle_epi32(state0, 0x1B);
+    state1 = _mm_shuffle_epi32(state1, 0xB1);
+    state0 = _mm_blend_epi16(tmp, state1, 0xF0);
+    state1 = _mm_alignr_epi8(state1, tmp, 8);
+    _mm_storeu_si128((__m128i *)&state[0], state0);
+    _mm_storeu_si128((__m128i *)&state[4], state1);
+}
+#endif
+
+static inline void zr_sha256_compress(uint32_t h[8], const uint8_t *blocks, size_t num_blocks) {
+    if (num_blocks == 0) return;
+#if ZR_X86_64_SIMD_MV
+    if (ZR_LIKELY(zr_cpu_has_shani())) {
+        zr_sha256_compress_shani(h, blocks, num_blocks);
+        return;
+    }
+#endif
+    zr_sha256_compress_scalar(h, blocks, num_blocks);
+}
+
+typedef struct {
+    uint32_t h[8];
+    uint64_t total_len;
+    uint8_t  block[64];
+    size_t   used;
+} ZrSha256Ctx;
+
+static inline void zr_sha256_init(ZrSha256Ctx *ctx) {
+    ctx->h[0] = 0x6a09e667u; ctx->h[1] = 0xbb67ae85u;
+    ctx->h[2] = 0x3c6ef372u; ctx->h[3] = 0xa54ff53au;
+    ctx->h[4] = 0x510e527fu; ctx->h[5] = 0x9b05688cu;
+    ctx->h[6] = 0x1f83d9abu; ctx->h[7] = 0x5be0cd19u;
+    ctx->total_len = 0;
+    ctx->used = 0;
+}
+
+static void zr_sha256_update(ZrSha256Ctx *ctx, const void *data, size_t len) {
+    if (len == 0 || !data) return;
+    const uint8_t *p = (const uint8_t *)data;
+    ctx->total_len += (uint64_t)len;
+    if (ctx->used > 0) {
+        size_t need = 64u - ctx->used;
+        if (len < need) {
+            memcpy(ctx->block + ctx->used, p, len);
+            ctx->used += len;
+            return;
+        }
+        memcpy(ctx->block + ctx->used, p, need);
+        zr_sha256_compress(ctx->h, ctx->block, 1u);
+        p += need;
+        len -= need;
+        ctx->used = 0;
+    }
+    if (len >= 64u) {
+        size_t full_blocks = len >> 6;
+        zr_sha256_compress(ctx->h, p, full_blocks);
+        p += full_blocks << 6;
+        len &= 63u;
+    }
+    if (len > 0) {
+        memcpy(ctx->block, p, len);
+        ctx->used = len;
+    }
+}
+
+static void zr_sha256_final(ZrSha256Ctx *ctx, uint8_t out[32]) {
+    uint64_t bit_len = ctx->total_len * 8ULL;
+    ctx->block[ctx->used++] = 0x80u;
+    if (ctx->used > 56u) {
+        if (ctx->used < 64u) memset(ctx->block + ctx->used, 0, 64u - ctx->used);
+        zr_sha256_compress(ctx->h, ctx->block, 1u);
+        ctx->used = 0;
+    }
+    if (ctx->used < 56u) memset(ctx->block + ctx->used, 0, 56u - ctx->used);
+    for (int i = 0; i < 8; i++) {
+        ctx->block[56 + i] = (uint8_t)((bit_len >> (56 - 8 * i)) & 0xFFu);
+    }
+    zr_sha256_compress(ctx->h, ctx->block, 1u);
+    for (int i = 0; i < 8; i++) {
+        out[i * 4 + 0] = (uint8_t)(ctx->h[i] >> 24);
+        out[i * 4 + 1] = (uint8_t)(ctx->h[i] >> 16);
+        out[i * 4 + 2] = (uint8_t)(ctx->h[i] >> 8);
+        out[i * 4 + 3] = (uint8_t)(ctx->h[i]);
+    }
+}
+
+static void zr_sha256(const uint8_t *msg, size_t len, uint8_t out[32]) {
+    ZrSha256Ctx ctx;
+    zr_sha256_init(&ctx);
+    if (len > 0 && msg) zr_sha256_update(&ctx, msg, len);
+    zr_sha256_final(&ctx, out);
 }
 
 static void zr_hmac_sha256(const uint8_t *key, size_t klen, const uint8_t *msg, size_t mlen, uint8_t out[32]) {
@@ -749,17 +1044,18 @@ static void zr_hmac_sha256(const uint8_t *key, size_t klen, const uint8_t *msg, 
         o_pad[i] = kblock[i] ^ 0x5Cu;
         i_pad[i] = kblock[i] ^ 0x36u;
     }
-    uint8_t *inner = (uint8_t *)zr_xmalloc(64 + mlen);
-    memcpy(inner, i_pad, 64);
-    if (mlen > 0) memcpy(inner + 64, msg, mlen);
     uint8_t inner_hash[32];
-    zr_sha256(inner, 64 + mlen, inner_hash);
-    free(inner);
+    ZrSha256Ctx ictx;
+    zr_sha256_init(&ictx);
+    zr_sha256_update(&ictx, i_pad, 64);
+    if (mlen > 0 && msg) zr_sha256_update(&ictx, msg, mlen);
+    zr_sha256_final(&ictx, inner_hash);
 
-    uint8_t outer[96];
-    memcpy(outer, o_pad, 64);
-    memcpy(outer + 64, inner_hash, 32);
-    zr_sha256(outer, 96, out);
+    ZrSha256Ctx octx;
+    zr_sha256_init(&octx);
+    zr_sha256_update(&octx, o_pad, 64);
+    zr_sha256_update(&octx, inner_hash, 32);
+    zr_sha256_final(&octx, out);
 }
 
 /* ---- SHA-512 (FIPS 180-4) ---- */
@@ -1590,17 +1886,6 @@ static inline bool zr_base64_decode(const char *src, size_t len, uint8_t **out_b
 static inline void zr_sha1_oneshot(const void *msg, size_t len, uint8_t out[20]) { zr_sha1((const uint8_t *)msg, len, out); }
 static inline void zr_sha256_oneshot(const void *msg, size_t len, uint8_t out[32]) { zr_sha256((const uint8_t *)msg, len, out); }
 static inline void zr_sha512_oneshot(const void *msg, size_t len, uint8_t out[64]) { zr_sha512((const uint8_t *)msg, len, out); }
-
-typedef struct {
-    ZrBuf buf;
-} ZrSha256Ctx;
-
-static inline void zr_sha256_init(ZrSha256Ctx *ctx) { zr_buf_init(&ctx->buf); }
-static inline void zr_sha256_update(ZrSha256Ctx *ctx, const void *data, size_t len) { zr_buf_append(&ctx->buf, data, len); }
-static inline void zr_sha256_final(ZrSha256Ctx *ctx, uint8_t out[32]) {
-    zr_sha256((const uint8_t *)(ctx->buf.data ? ctx->buf.data : ""), ctx->buf.len, out);
-    zr_buf_free(&ctx->buf);
-}
 
 /* ---- v3.0.0 Atomic Refcount, Nanosecond Timer & Case-Insensitive Helpers ---- */
 

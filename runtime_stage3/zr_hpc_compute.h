@@ -49,14 +49,6 @@
  * 1. CPU Thread Count & Runtime SIMD ISA Detection
  * ============================================================================ */
 
-enum {
-    ZR_SIMD_SCALAR  = 0,
-    ZR_SIMD_NEON    = 1,
-    ZR_SIMD_SSE2    = 2,
-    ZR_SIMD_AVX2    = 3,
-    ZR_SIMD_AVX512F = 4
-};
-
 static int zr_hpc_detect_cpu_threads(void) {
 #if defined(_WIN32)
     SYSTEM_INFO si;
@@ -73,71 +65,8 @@ static int zr_hpc_detect_cpu_threads(void) {
 #endif
 }
 
-static int zr_hpc_detect_simd_level(const char **out_name) {
-    static int cached_lvl = -1;
-    static const char *cached_name = "scalar";
-    if (cached_lvl >= 0) {
-        if (out_name) *out_name = cached_name;
-        return cached_lvl;
-    }
-
-#if ZR_HPC_X86_64_MV
-    uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
-    __asm__ __volatile__("cpuid"
-                         : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
-                         : "a"(0), "c"(0));
-    uint32_t max_leaf = eax;
-    int lvl = ZR_SIMD_SSE2;
-    const char *nm = "sse2";
-
-    if (max_leaf >= 1) {
-        __asm__ __volatile__("cpuid"
-                             : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
-                             : "a"(1), "c"(0));
-        bool osxsave = ((ecx >> 27) & 1u) != 0;
-        bool has_avx = ((ecx >> 28) & 1u) != 0;
-        bool has_fma = ((ecx >> 12) & 1u) != 0;
-        uint32_t xcr0_lo = 0, xcr0_hi = 0;
-        if (osxsave) {
-            __asm__ __volatile__(".byte 0x0f, 0x01, 0xd0"
-                                 : "=a"(xcr0_lo), "=d"(xcr0_hi)
-                                 : "c"(0));
-        }
-        bool os_ymm = osxsave && ((xcr0_lo & 0x6u) == 0x6u);
-        bool os_zmm = osxsave && ((xcr0_lo & 0xe6u) == 0xe6u);
-
-        if (max_leaf >= 7 && os_ymm && has_avx) {
-            uint32_t eax7 = 0, ebx7 = 0, ecx7 = 0, edx7 = 0;
-            __asm__ __volatile__("cpuid"
-                                 : "=a"(eax7), "=b"(ebx7), "=c"(ecx7), "=d"(edx7)
-                                 : "a"(7), "c"(0));
-            bool has_avx2     = ((ebx7 >> 5) & 1u) != 0;
-            bool has_avx512f  = ((ebx7 >> 16) & 1u) != 0;
-            bool has_avx512vl = ((ebx7 >> 31) & 1u) != 0;
-            if (has_avx512f && has_avx512vl && has_avx2 && has_fma && os_zmm) {
-                lvl = ZR_SIMD_AVX512F;
-                nm = "avx512f";
-            } else if (has_avx2 && has_fma) {
-                lvl = ZR_SIMD_AVX2;
-                nm = "avx2";
-            }
-        }
-    }
-    cached_lvl = lvl;
-    cached_name = nm;
-#elif defined(__aarch64__) || defined(_M_ARM64) || defined(__ARM_NEON)
-    cached_lvl = ZR_SIMD_NEON;
-    cached_name = "neon";
-#elif defined(__SSE2__) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
-    cached_lvl = ZR_SIMD_SSE2;
-    cached_name = "sse2";
-#else
-    cached_lvl = ZR_SIMD_SCALAR;
-    cached_name = "scalar";
-#endif
-
-    if (out_name) *out_name = cached_name;
-    return cached_lvl;
+static inline int zr_hpc_detect_simd_level(const char **out_name) {
+    return zr_cpu_simd_level(out_name);
 }
 
 /* ============================================================================
@@ -1331,13 +1260,18 @@ static bool bi_hpc_gemm(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     bool want_gpu = (strcmp(req_backend, "gpu") == 0 ||
                      strcmp(req_backend, "opencl") == 0 ||
                      strcmp(req_backend, "hybrid") == 0);
-    ZrOpenCLState *cl = zr_ocl_get();
-    if (strcmp(req_backend, "auto") == 0 && cl->available && (M * K * N >= (size_t)512 * 512 * 512)) {
-        want_gpu = true;
+    bool auto_gpu = (strcmp(req_backend, "auto") == 0 &&
+                     ((double)M * (double)K * (double)N >= 134217728.0));
+    ZrOpenCLState *cl = NULL;
+    if (want_gpu || auto_gpu) {
+        cl = zr_ocl_get();
+        if (auto_gpu && cl->available) {
+            want_gpu = true;
+        }
     }
 
     /* Pre-warm OpenCL program outside timed kernel execution when GPU requested */
-    if (want_gpu && cl->available) {
+    if (want_gpu && cl && cl->available) {
         zr_mutex_lock(&cl->mu);
         (void)zr_ocl_ensure_kernels_locked(cl);
         zr_mutex_unlock(&cl->mu);
@@ -1348,7 +1282,7 @@ static bool bi_hpc_gemm(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     int threads_used = 1;
     const char *used_backend = "cpu_simd_fp64";
 
-    if (want_gpu && cl->available) {
+    if (want_gpu && cl && cl->available) {
         if (zr_gemm_opencl_run(cl, A, B, C, M, K, N, fp32_fast)) {
             used_gpu = true;
             used_backend = fp32_fast ? "opencl_gpu_fp32_tiled16x16" : "opencl_gpu_ozaki4_fp64_tiled16x16";

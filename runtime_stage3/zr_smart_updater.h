@@ -25,7 +25,7 @@
 #include <sys/stat.h>
 #endif
 
-#define ZR_SU_SEMVER "5.24.0"
+#define ZR_SU_SEMVER "5.25.0"
 static bool zr_su_json_extract_str(const char *json, const char *key, char *out, size_t cap);
 #define ZR_SU_MAX_ENTRIES 10000
 #define ZR_SU_MAX_BYTES   (256ULL * 1024ULL * 1024ULL)
@@ -1090,7 +1090,6 @@ static bool zr_su_hash_package_tree_v2(const char *root, char out_hex[65], char 
     }
     uint8_t dig[32];
     zr_sha256_final(&ctx, dig);
-    zr_buf_free(&ctx.buf);
     zr_su_elist_free(&entries);
 
     static const char hx[] = "0123456789abcdef";
@@ -1121,7 +1120,6 @@ static void zr_su_compute_tree_digest(const ZrSuEntryList *files, char out_hex[6
     }
     uint8_t dig[32];
     zr_sha256_final(&ctx, dig);
-    zr_buf_free(&ctx.buf);
     static const char hx[] = "0123456789abcdef";
     for (int i = 0; i < 32; i++) {
         out_hex[i * 2]     = hx[(dig[i] >> 4) & 0xF];

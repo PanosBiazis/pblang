@@ -1,6 +1,6 @@
 # PBLang Verification & Safety Test Suite (`tests/`)
 
-This directory contains the automated verification tests for **PBLang `5.24.0`**, spanning the complete `v5.0.0 → v5.24.0` evolution: **Universal Smart & Isolated Test Runner** (`stdlib/testing/sovereign_isolated_test_runner.sapp`, `tools/pbtest_isolated.sapp`, `pbflow test`), Stage-4 Native IEEE-754 `f64`/SSE2 x86-64 Machine-Code Compiler & Zero-Libc Runtime, 3-Tier Sovereign Engine Contracts & Dual-Mode Differential Verifier, Non-Blocking SSOT Advisor, Decoupled 0-Import Leaf Micro-Kernels & Reuse Auditor, hardened Zero-Rust multi-core VM/JIT & capability sandbox, Ed25519 manifest binding, Multi-Core Resource Governor & DateTime/TZ/Codec kits, Columnar DataFrame + Read-Only SQL-Lite Engine, Micro-Profiler / DocGen / JSON Schema Validator, Real-Time OS Shield AV & Multi-Sensor HW RAPL/Power Probe, `PBW2` BitNet (`mul=0`) & `PBW1`/`PBZ2` Compression, Parallel Map-Reduce & HNSW-Lite ANN, 16-Shard BM25/RAG, Scoped Audited Lab Overrides, 64-Lang Synthetic DataGen, Visual Design System, Omni-Polyglot v4, all **24 Sovereign Pillars**, Complete `MSC2020 (00–97)` & `CAD`/`CIC` Proof Kernel, Stage-4 Zero-C self-hosting compilers, and public release hygiene.
+This directory contains the automated verification tests for **PBLang `5.25.0`**, spanning the complete `v5.0.0 → v5.25.0` evolution: **Extreme Performance Stage-4 Direct XMM `f64` Lowering & Exact Signed Power-of-2 Strength Reduction + Stage-3 JIT/SIMD/SHA-NI Engine Overhaul** (`tests/v5250_extreme_perf_stage4_xmm_jit_simd_test.sapp`), Universal Smart & Isolated Test Runner (`stdlib/testing/sovereign_isolated_test_runner.sapp`, `tools/pbtest_isolated.sapp`, `pbflow test`), Stage-4 Native IEEE-754 `f64`/SSE2 x86-64 Machine-Code Compiler & Zero-Libc Runtime, 3-Tier Sovereign Engine Contracts & Dual-Mode Differential Verifier, Non-Blocking SSOT Advisor, Decoupled 0-Import Leaf Micro-Kernels & Reuse Auditor, hardened Zero-Rust multi-core VM/JIT & capability sandbox, Ed25519 manifest binding, Multi-Core Resource Governor & DateTime/TZ/Codec kits, Columnar DataFrame + Read-Only SQL-Lite Engine, Micro-Profiler / DocGen / JSON Schema Validator, Real-Time OS Shield AV & Multi-Sensor HW RAPL/Power Probe, `PBW2` BitNet (`mul=0`) & `PBW1`/`PBZ2` Compression, Parallel Map-Reduce & HNSW-Lite ANN, 16-Shard BM25/RAG, Scoped Audited Lab Overrides, 64-Lang Synthetic DataGen, Visual Design System, Omni-Polyglot v4, all **24 Sovereign Pillars**, Complete `MSC2020 (00–97)` & `CAD`/`CIC` Proof Kernel, Stage-4 Zero-C self-hosting compilers, and public release hygiene.
 
 ---
 
@@ -11,7 +11,8 @@ This directory contains the automated verification tests for **PBLang `5.24.0`**
 pblang run tools/pbtest_isolated.sapp --allow-all -- --root . --workers 4 --changed --json
 pblang run tools/pbflow.sapp -- test --workers 4
 
-# 0b. Latest v5.16–v5.24 Sovereign Pure-PBLang Flagship Suites:
+# 0b. Latest v5.16–v5.25 Sovereign Pure-PBLang Flagship Suites:
+pblang run tests/v5250_extreme_perf_stage4_xmm_jit_simd_test.sapp --allow-all
 pblang run tests/v5240_isolated_smart_test_runner_test.sapp --allow-all
 pblang run tests/v5230_stage4_f64_sse2_and_3tier_contracts_test.sapp --allow-all
 pblang run tests/v5220_decoupled_reuse_dedup_docs_test.sapp --allow-all
@@ -56,10 +57,11 @@ pblang run tests/public_release_readiness_test.sapp --allow-all
 
 ## Directory Layout
 
-### `v5.8.0 – v5.24.0` Modern Pure-PBLang Release Suites
+### `v5.8.0 – v5.25.0` Modern Pure-PBLang Release Suites
 
 | Path | Description |
 | :--- | :--- |
+| [v5250_extreme_perf_stage4_xmm_jit_simd_test.sapp](v5250_extreme_perf_stage4_xmm_jit_simd_test.sapp) | Verifies Stage-4 Native x86-64 Direct XMM `f64` Expression Lowering (with caller-saved spill safety) & Exact Signed Power-of-2 `/` & `%` Strength Reduction, Stage-3 `OP_MOD` x64 JIT + `OP_DIV`/`OP_MOD` OSR, Builtin IC shadow invalidation, lazy `PbStr` hashing & `PbMapEntry` hash tags, zero-alloc RFC-8259 JSON, streaming `SHA-NI` SHA-256/HMAC, branchless AVX2+FMA `bitnet_matvec` & `f64buf_*`, lazy OpenCL `hpc_gemm`, `memchr`/`memcpy` `str_split`/`slice`/`str_join`, manifest parity, and zero OPSEC/temp residue (`36/36 PASS`). |
 | [v5240_isolated_smart_test_runner_test.sapp](v5240_isolated_smart_test_runner_test.sapp) | Verifies the 0-import `stdlib/testing/sovereign_isolated_test_runner.sapp` engine, `tools/pbtest_isolated.sapp` CLI & `pbflow test`: least-privilege auto-sandbox classification & `// @test-caps:` overrides, headless `DISPLAY` unset isolation, auto-cleaned per-test `TMPDIR`, `tests/live/` default skip, isolated failure capture, `--workers 2`, `--strict-sandbox`, `--timeout 1` infinite-loop kill, post-run workspace hygiene checks, manifest parity, and zero OPSEC/temp residue (`32/32 PASS`). |
 | [v5230_stage4_f64_sse2_and_3tier_contracts_test.sapp](v5230_stage4_f64_sse2_and_3tier_contracts_test.sapp) | Verifies Stage-4 Native IEEE-754 `f64`/SSE2 x86-64 machine code (all 13 `f64_*` intrinsics & static zero-libc ELF64 runtime), 3-Tier Sovereign Engine Contracts & real `sha256_pb` vs native differential verification, and Non-Blocking SSOT Advisor (`36/36 PASS`). |
 | [v5220_decoupled_reuse_dedup_docs_test.sapp](v5220_decoupled_reuse_dedup_docs_test.sapp) | Verifies the 3 zero-import leaf micro-kernels (`binary_codec`, `text_primitives`, `cli_common`), flagship docstrings + `O(...)` complexity, `CHEATSHEET.md` path integrity, and `tools/pbreuse_audit.sapp --strict` (`36/36 PASS`). |

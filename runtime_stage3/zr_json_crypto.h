@@ -44,8 +44,29 @@ static PbStr *zj_parse_raw_str(ZrJsonParser *p) {
         return NULL;
     }
     p->pos++; /* skip '"' */
+    size_t start = p->pos;
+    size_t scan = start;
+    while (scan < p->len) {
+        unsigned char c = (unsigned char)p->s[scan];
+        if (c == '"') {
+            p->pos = scan + 1;
+            return vm_new_str(p->vm, p->s + start, scan - start);
+        }
+        if (c < 0x20) {
+            snprintf(p->err, sizeof(p->err), "unescaped control character in JSON string");
+            return NULL;
+        }
+        if (c == '\\') break;
+        scan++;
+    }
+    if (scan >= p->len) {
+        snprintf(p->err, sizeof(p->err), "unterminated string in JSON");
+        return NULL;
+    }
     ZrBuf b;
     zr_buf_init(&b);
+    if (scan > start) zr_buf_append(&b, p->s + start, scan - start);
+    p->pos = scan;
     while (p->pos < p->len) {
         unsigned char c = (unsigned char)p->s[p->pos++];
         if (c == '"') {
@@ -295,25 +316,31 @@ static bool zr_json_parse_str(PbVM *vm, const char *s, size_t len, PbValue *out,
 /* ---- RFC 8259 JSON Serializer ---- */
 static void zj_append_escaped_str(ZrBuf *b, const char *s, size_t len) {
     zr_buf_push_u8(b, '"');
-    for (size_t i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)s[i];
+    size_t i = 0;
+    while (i < len) {
+        size_t run_start = i;
+        while (i < len) {
+            unsigned char c = (unsigned char)s[i];
+            if (c < 0x20 || c == '"' || c == '\\') break;
+            i++;
+        }
+        if (i > run_start) zr_buf_append(b, s + run_start, i - run_start);
+        if (i >= len) break;
+        unsigned char c = (unsigned char)s[i++];
         switch (c) {
-            case '"':  zr_buf_append_cstr(b, "\\\""); break;
-            case '\\': zr_buf_append_cstr(b, "\\\\"); break;
-            case '\b': zr_buf_append_cstr(b, "\\b"); break;
-            case '\f': zr_buf_append_cstr(b, "\\f"); break;
-            case '\n': zr_buf_append_cstr(b, "\\n"); break;
-            case '\r': zr_buf_append_cstr(b, "\\r"); break;
-            case '\t': zr_buf_append_cstr(b, "\\t"); break;
-            default:
-                if (c < 0x20) {
-                    char u[8];
-                    snprintf(u, sizeof(u), "\\u%04x", (unsigned)c);
-                    zr_buf_append_cstr(b, u);
-                } else {
-                    zr_buf_push_u8(b, c);
-                }
+            case '"':  zr_buf_append(b, "\\\"", 2); break;
+            case '\\': zr_buf_append(b, "\\\\", 2); break;
+            case '\b': zr_buf_append(b, "\\b", 2); break;
+            case '\f': zr_buf_append(b, "\\f", 2); break;
+            case '\n': zr_buf_append(b, "\\n", 2); break;
+            case '\r': zr_buf_append(b, "\\r", 2); break;
+            case '\t': zr_buf_append(b, "\\t", 2); break;
+            default: {
+                char u[8];
+                snprintf(u, sizeof(u), "\\u%04x", (unsigned)c);
+                zr_buf_append(b, u, 6);
                 break;
+            }
         }
     }
     zr_buf_push_u8(b, '"');
@@ -321,19 +348,19 @@ static void zj_append_escaped_str(ZrBuf *b, const char *s, size_t len) {
 
 static void zr_sort_map_entries(PbMapEntry **ents, size_t n) {
     if (n < 2) return;
-    size_t gap = n >> 1;
-    while (gap > 0) {
-        for (size_t i = gap; i < n; i++) {
+    if (n <= 16) {
+        for (size_t i = 1; i < n; i++) {
             PbMapEntry *tmp = ents[i];
             size_t j = i;
-            while (j >= gap && zr_cmp_pbstr_ptr(&ents[j - gap]->key, &tmp->key) > 0) {
-                ents[j] = ents[j - gap];
-                j -= gap;
+            while (j > 0 && zr_cmp_pbstr_ptr(&ents[j - 1]->key, &tmp->key) > 0) {
+                ents[j] = ents[j - 1];
+                j--;
             }
             ents[j] = tmp;
         }
-        gap >>= 1;
+        return;
     }
+    qsort(ents, n, sizeof(PbMapEntry *), pb_map_entry_cmp);
 }
 
 static bool zr_json_stringify_into(PbVM *vm, PbValue v, ZrBuf *b, int depth) {
@@ -343,10 +370,11 @@ static bool zr_json_stringify_into(PbVM *vm, PbValue v, ZrBuf *b, int depth) {
     }
     switch (v.tag) {
         case VAL_NIL:
-            zr_buf_append_cstr(b, "null");
+            zr_buf_append(b, "null", 4);
             return true;
         case VAL_BOOL:
-            zr_buf_append_cstr(b, v.u.b ? "true" : "false");
+            if (v.u.b) zr_buf_append(b, "true", 4);
+            else zr_buf_append(b, "false", 5);
             return true;
         case VAL_NUM: {
             if (!isfinite(v.u.num)) {
@@ -356,15 +384,16 @@ static bool zr_json_stringify_into(PbVM *vm, PbValue v, ZrBuf *b, int depth) {
             char nb[64];
             double n = (v.u.num == 0.0) ? 0.0 : v.u.num;
             if (floor(n) == n && n >= -9007199254740991.0 && n <= 9007199254740991.0) {
-                snprintf(nb, sizeof(nb), "%lld", (long long)n);
+                char ib[32];
+                size_t il = zr_i64_to_buf((int64_t)n, ib);
+                zr_buf_append(b, ib, il);
             } else {
-                snprintf(nb, sizeof(nb), "%.17g", n);
-                double rt = strtod(nb, NULL);
-                char nb15[64];
-                snprintf(nb15, sizeof(nb15), "%.15g", n);
-                if (strtod(nb15, NULL) == rt) snprintf(nb, sizeof(nb), "%s", nb15);
+                snprintf(nb, sizeof(nb), "%.15g", n);
+                if (strtod(nb, NULL) != n) {
+                    snprintf(nb, sizeof(nb), "%.17g", n);
+                }
+                zr_buf_append_cstr(b, nb);
             }
-            zr_buf_append_cstr(b, nb);
             return true;
         }
         case VAL_OBJ: {
@@ -407,7 +436,10 @@ static bool zr_json_stringify_into(PbVM *vm, PbValue v, ZrBuf *b, int depth) {
                     PbMap *m = (PbMap *)o;
                     zr_buf_push_u8(b, '{');
                     if (m->count > 0) {
-                        PbMapEntry **ents = (PbMapEntry **)zr_xmalloc(m->count * sizeof(PbMapEntry *));
+                        PbMapEntry *stack_ents[64];
+                        PbMapEntry **ents = (m->count <= 64u)
+                            ? stack_ents
+                            : (PbMapEntry **)zr_xmalloc(m->count * sizeof(PbMapEntry *));
                         size_t k = 0;
                         for (size_t i = 0; i < m->used; i++) {
                             if (m->entries[i].active && m->entries[i].key) ents[k++] = &m->entries[i];
@@ -418,11 +450,11 @@ static bool zr_json_stringify_into(PbVM *vm, PbValue v, ZrBuf *b, int depth) {
                             zj_append_escaped_str(b, ents[i]->key->chars, ents[i]->key->len);
                             zr_buf_push_u8(b, ':');
                             if (!zr_json_stringify_into(vm, ents[i]->val, b, depth + 1)) {
-                                free(ents);
+                                if (ents != stack_ents) free(ents);
                                 return false;
                             }
                         }
-                        free(ents);
+                        if (ents != stack_ents) free(ents);
                     }
                     zr_buf_push_u8(b, '}');
                     return true;

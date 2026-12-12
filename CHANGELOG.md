@@ -1,3 +1,24 @@
+## [5.25.0] - 2026-12-12
+
+### Extreme Performance — Stage-4 Direct XMM `f64` Lowering & Stage-3 Engine Overhaul
+- **Stage-4 Pure-`PBLang` Native x86-64 Direct XMM `f64` Expression Lowering & Exact Signed Power-of-2 Strength Reduction (`stdlib/native/codegen_x64.sapp`, `stdlib/devtools/sovereign_pure_runtime.sapp` `5.25.0-stage4-pure`)**:
+  - **Direct XMM `f64` Expression Fusion**: Lowers nested `f64_*` expression trees directly in hardware SSE2 XMM registers (`xmm0..xmm7`) without redundant GPR bit-pack round-trips (`movq rax <-> xmm`), preserving full caller-saved XMM spill safety whenever floating-point expressions interleave with user function calls.
+  - **Exact Signed Power-of-2 `/` & `%` Strength Reduction**: Replaces expensive `idiv` instructions on signed integer division and modulo by compile-time powers of 2 (`2, 4, 8, 16, ...`) with exact branchless sign-adjusted shifts/masks matching truncating-toward-zero semantics across negative and positive operands (`-7/2==-3`, `-7%2==-1`, `-9/4==-2`, `-9%4==-1`), plus fast `(-x % 2) == 0` parity and multiply-by-3 strength reduction.
+  - **Stage-4 Zero-Libc Runtime (`5.25.0-stage4-pure`)**: Static zero-libc ELF64 runtime synchronized to `5.25.0-stage4-pure` (`version --json`, `doctor --json`, `bench-f64 --json`).
+- **Stage-3 Host VM / JIT / SIMD / Crypto Performance Engine Overhaul (`runtime_stage3/`)**:
+  - **x64 JIT `OP_MOD` & `OP_DIV`/`OP_MOD` OSR**: Compiled `OP_MOD` natively in the x64 JIT and enabled On-Stack Replacement (OSR) for hot single-call loops containing `OP_DIV` and `OP_MOD`, with exact `> 2^53` bailout parity and clean runtime error trapping on modulo/division by zero.
+  - **Lazy `PbStr` Hashing, Uninit Allocation, Shadow-Invalidated Builtin IC & Zero-RAM `PbMapEntry` Hash Tag**: Deferred string hashing until map/equality demand, eliminated zero-fill overhead on uninitialized string buffers, pre-sized `vm->builtins`, cached builtin dispatch with strict shadow invalidation when user code rebinds a builtin identifier (e.g. `let abs = fn(x) { ... }`), and embedded a zero-extra-RAM 32-bit hash tag in `PbMapEntry` with pointer equality short-circuiting.
+  - **Zero-Alloc RFC-8259 `json_parse` / `json_stringify`**: Fast-path unescaped string parsing/emitting, full Unicode/escape/float fidelity, and stack-to-heap `qsort` deterministic key ordering for large maps (`> 64` keys).
+  - **Lazy `zr_ocl_get()` in `hpc_gemm`**: Deferred OpenCL driver probing until an OpenCL/GPU backend is actually requested, eliminating `~90 MB` of cold OpenCL RSS on the `backend: "cpu"` path.
+  - **Branchless AVX2+FMA `bitnet_matvec` & `f64buf_*` Kernels**: Vectorized branchless ternary `bitnet_matvec` (preserving exact `mul_ops == 0`, `add_ops`/`sub_ops` accounting and scalar parity on unaligned & aligned shapes) alongside AVX2+FMA `f64buf_dot`/`sum`/`add`/`sub`/`mul`/`scale`/`axpy` with exact tail handling on unaligned lengths.
+  - **Zero-Alloc Streaming `zr_sha256` with Runtime `SHA-NI`**: Hardware `SHA-NI` accelerated streaming SHA-256 & RFC-4231 HMAC-SHA256 with zero intermediate heap allocations.
+  - **`memchr` / `memcpy` String Fast Paths**: Accelerated `str_split`, `slice`, and `str_join` (all-string fast path plus mixed-type fallback) using hardware-optimized `memchr` and `memcpy`.
+- **Comprehensive `v5.25.0` Extreme Performance & Correctness Verification Suite (`tests/v5250_extreme_perf_stage4_xmm_jit_simd_test.sapp`, `36/36 PASS`)**:
+  - Verifies Stage-4 signed power-of-2 strength reduction, Collatz `1..50,000` native ELF64 parity, deep XMM `f64` expression fusion & caller-saved XMM spill safety, Stage-4 `5.25.0-stage4-pure` runtime, Stage-3 `OP_MOD` JIT/OSR edge cases, Builtin IC shadow invalidation, lazy `PbStr` hash & 10,000-key map torture, RFC-8259 JSON round-trips & >64-key deterministic sorting, NIST FIPS 180-4 SHA-256 & RFC-4231 HMAC-SHA256 vectors, `bitnet_matvec` & `f64buf_*` unaligned AVX2 parity, `hpc_gemm` CPU `128x128` parity, `str_split`/`slice`/`str_join`, `--strict-ssot` lint, `pbreuse_audit --strict`, `ci_docs_privacy_audit`, dynamic `5.x` manifest parity, and zero OPSEC/temp residue.
+
+### Improved & Synchronized
+- **Docs, Cheatsheet & Manifests Sync (`5.25.0`)**: Updated `CHEATSHEET.md`, `docs/DECOUPLED_REUSE_AND_DEPENDENCY_GUIDE.md`, `tests/README.md`, `README.md`, `SECURITY.md`, `CITATION.cff`, `pblang.toml`, `Cargo.toml`, `editors/vscode/package.json`, `tools/pbdoctor.sapp`, and `pblang.lock` (`manifest_sha256`).
+
 ## [5.24.0] - 2026-12-12
 
 ### Added (100% Pure `PBLang` `.sapp` — Universal Smart & Isolated Test Runner)

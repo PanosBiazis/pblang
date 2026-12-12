@@ -713,7 +713,16 @@ static bool bi_slice(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
         size_t cnt = (size_t)(en - st);
         vm_push_root(vm, argv[0]);
         PbArray *dst = pb_array_new(vm, cnt);
-        for (size_t i = 0; i < cnt; i++) pb_array_push(vm, dst, src->items[(size_t)st + i]);
+        src = AS_ARRAY(argv[0]);
+        if (cnt > 0) {
+            memcpy(dst->items, src->items + (size_t)st, cnt * sizeof(PbValue));
+            dst->len = cnt;
+            if (dst->obj.gc_gen != 0) {
+                for (size_t i = 0; i < cnt; i++) {
+                    vm_write_barrier(vm, (PbObj *)dst, dst->items[i]);
+                }
+            }
+        }
         vm_pop_roots(vm, 1);
         PbValue r = val_obj(dst);
         r.taint = argv[0].taint;
@@ -826,15 +835,41 @@ static bool bi_str_split(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
             pb_array_push(vm, arr, ch);
             pos += adv;
         }
+    } else if (delim->len == 1) {
+        unsigned char dc = (unsigned char)delim->chars[0];
+        size_t pos = 0;
+        for (;;) {
+            const char *found = (pos < s->len) ? (const char *)memchr(s->chars + pos, dc, s->len - pos) : NULL;
+            if (!found) {
+                PbValue part = val_obj(pb_str_new(vm, s->chars + pos, s->len - pos));
+                part.taint = taint;
+                pb_array_push(vm, arr, part);
+                break;
+            }
+            size_t flen = (size_t)(found - (s->chars + pos));
+            PbValue part = val_obj(pb_str_new(vm, s->chars + pos, flen));
+            part.taint = taint;
+            pb_array_push(vm, arr, part);
+            pos += flen + 1u;
+        }
     } else {
+        unsigned char d0 = (unsigned char)delim->chars[0];
+        size_t dlen = delim->len;
         size_t pos = 0;
         for (;;) {
             const char *found = NULL;
-            for (size_t i = pos; i + delim->len <= s->len; i++) {
-                if (memcmp(s->chars + i, delim->chars, delim->len) == 0) {
-                    found = s->chars + i;
+            const char *p = s->chars + pos;
+            size_t rem = s->len - pos;
+            while (rem >= dlen) {
+                const char *m = (const char *)memchr(p, d0, rem - dlen + 1u);
+                if (!m) break;
+                if (memcmp(m, delim->chars, dlen) == 0) {
+                    found = m;
                     break;
                 }
+                size_t adv = (size_t)(m - p) + 1u;
+                p += adv;
+                rem -= adv;
             }
             if (!found) {
                 PbValue part = val_obj(pb_str_new(vm, s->chars + pos, s->len - pos));
@@ -846,7 +881,7 @@ static bool bi_str_split(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
             PbValue part = val_obj(pb_str_new(vm, s->chars + pos, flen));
             part.taint = taint;
             pb_array_push(vm, arr, part);
-            pos += flen + delim->len;
+            pos += flen + dlen;
         }
     }
     vm_pop_roots(vm, 3);
@@ -862,7 +897,53 @@ static bool bi_str_join(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     }
     PbArray *arr = AS_ARRAY(argv[0]);
     PbStr *sep = AS_STR(argv[1]);
-    uint8_t taint = argv[0].taint | (arr->len > 1 ? argv[1].taint : 0);
+    uint8_t base_taint = argv[0].taint | (arr->len > 1 ? argv[1].taint : 0);
+    uint8_t taint = base_taint;
+    bool all_str = true;
+    size_t tot = 0;
+    for (size_t i = 0; i < arr->len; i++) {
+        taint |= arr->items[i].taint;
+        if (!is_obj_type(arr->items[i], OBJ_STR)) {
+            all_str = false;
+            break;
+        }
+        size_t ilen = AS_STR(arr->items[i])->len;
+        if (tot > SIZE_MAX - ilen) { all_str = false; break; }
+        tot += ilen;
+        if (i > 0) {
+            if (tot > SIZE_MAX - sep->len) { all_str = false; break; }
+            tot += sep->len;
+        }
+    }
+    if (all_str) {
+        vm_push_root(vm, argv[0]);
+        vm_push_root(vm, argv[1]);
+        PbStr *res = (PbStr *)vm_alloc_obj_uninit(vm, sizeof(PbStr) + tot + 1, OBJ_STR);
+        arr = AS_ARRAY(argv[0]);
+        sep = AS_STR(argv[1]);
+        size_t pos = 0;
+        for (size_t i = 0; i < arr->len; i++) {
+            if (i > 0 && sep->len > 0) {
+                memcpy(res->chars + pos, sep->chars, sep->len);
+                pos += sep->len;
+            }
+            PbStr *it = AS_STR(arr->items[i]);
+            if (it->len > 0) {
+                memcpy(res->chars + pos, it->chars, it->len);
+                pos += it->len;
+            }
+        }
+        res->chars[tot] = '\0';
+        res->len = tot;
+        res->hash = 0ULL;
+        vm->string_allocs++;
+        vm_pop_roots(vm, 2);
+        PbValue r = val_obj(res);
+        r.taint = taint;
+        *out = r;
+        return true;
+    }
+    taint = base_taint;
     ZrBuf b;
     zr_buf_init(&b);
     for (size_t i = 0; i < arr->len; i++) {
@@ -991,12 +1072,12 @@ static bool bi_str_repeat(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     if (s->len > (64u * 1024u * 1024u) / n) return vm_error(vm, "str_repeat(): result exceeds 64 MiB limit");
     size_t tot = s->len * n;
     vm_push_root(vm, argv[0]);
-    PbStr *res = (PbStr *)vm_alloc_obj(vm, sizeof(PbStr) + tot + 1, OBJ_STR);
+    PbStr *res = (PbStr *)vm_alloc_obj_uninit(vm, sizeof(PbStr) + tot + 1, OBJ_STR);
     s = AS_STR(argv[0]);
     for (size_t i = 0; i < n; i++) memcpy(res->chars + i * s->len, s->chars, s->len);
     res->chars[tot] = '\0';
     res->len = tot;
-    res->hash = zr_fnv1a(res->chars, tot);
+    res->hash = 0ULL;
     vm->string_allocs++;
     vm_pop_roots(vm, 1);
     PbValue r = val_obj(res);

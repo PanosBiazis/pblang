@@ -3783,7 +3783,7 @@ static uint32_t zc_add_const(ZrCompiler *c, PbValue v) {
             if (v.tag == VAL_NUM && cur.as.num == v.as.num && signbit(cur.as.num) == signbit(v.as.num)) return i;
             if (is_obj_type(v, OBJ_STR) && is_obj_type(cur, OBJ_STR)) {
                 PbStr *sa = AS_STR(cur), *sb = AS_STR(v);
-                if (sa->hash == sb->hash && sa->len == sb->len && memcmp(sa->chars, sb->chars, sa->len) == 0)
+                if (sa == sb || (sa->len == sb->len && pb_str_hash(sa) == pb_str_hash(sb) && memcmp(sa->chars, sb->chars, sa->len) == 0))
                     return i;
             }
         }

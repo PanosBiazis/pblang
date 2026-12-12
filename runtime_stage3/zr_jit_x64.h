@@ -255,20 +255,41 @@ static inline int32_t jslot_disp(uint32_t slot) {
     return -(int32_t)((slot + 1u) * 8u);
 }
 
+#ifdef _WIN32
+#define ZR_JIT_REG_SLOTS 4u  /* xmm2..xmm5 are volatile on Win64 */
+#else
+#define ZR_JIT_REG_SLOTS 12u /* xmm2..xmm13 are volatile on SysV x86_64 */
+#endif
+
+static inline void jemit_sse2_rr(ZrJitEmit *e, uint8_t pfx, uint8_t op, uint8_t reg, uint8_t rm) {
+    jemit_u8(e, pfx);
+    uint8_t rex = (uint8_t)(0x40u | ((reg >= 8u) ? 4u : 0u) | ((rm >= 8u) ? 1u : 0u));
+    if (rex != 0x40u) jemit_u8(e, rex);
+    jemit_u8(e, 0x0F);
+    jemit_u8(e, op);
+    jemit_u8(e, (uint8_t)(0xC0u | ((reg & 7u) << 3) | (rm & 7u)));
+}
+
+static inline void jemit_sse2_rip(ZrJitEmit *e, uint8_t pfx, uint8_t op, uint8_t reg) {
+    jemit_u8(e, pfx);
+    if (reg >= 8u) jemit_u8(e, 0x44);
+    jemit_u8(e, 0x0F);
+    jemit_u8(e, op);
+    jemit_u8(e, (uint8_t)(((reg & 7u) << 3) | 0x05u));
+}
+
 /* Load slot into xmm<xmm_reg> (xmm_reg in 0..5).
  * When use_reg_slots is true (leaf functions with no recursive calls),
- * slots 0..3 live directly in volatile SSE2 registers xmm2..xmm5! */
+ * slots 0..ZR_JIT_REG_SLOTS-1 live directly in volatile SSE2 registers! */
 static void jemit_load_slot_xmm_ex(ZrJitEmit *e, uint8_t xmm_reg, uint32_t slot, bool use_reg_slots) {
-    if (use_reg_slots && slot < 4u) {
+    if (use_reg_slots && slot < ZR_JIT_REG_SLOTS) {
         uint8_t sreg = (uint8_t)(2u + slot);
         if (xmm_reg == sreg) return;
-        jemit_u8(e, 0xF2);
-        jemit_u8(e, 0x0F);
-        jemit_u8(e, 0x10);
-        jemit_u8(e, (uint8_t)(0xC0u | ((xmm_reg & 7u) << 3) | (sreg & 7u)));
+        jemit_sse2_rr(e, 0xF2, 0x10, xmm_reg, sreg);
         return;
     }
     jemit_u8(e, 0xF2);
+    if (xmm_reg >= 8u) jemit_u8(e, 0x44);
     jemit_u8(e, 0x0F);
     jemit_u8(e, 0x10);
     jemit_u8(e, (uint8_t)(0x85u | ((xmm_reg & 7u) << 3)));
@@ -276,16 +297,14 @@ static void jemit_load_slot_xmm_ex(ZrJitEmit *e, uint8_t xmm_reg, uint32_t slot,
 }
 
 static void jemit_store_slot_xmm_ex(ZrJitEmit *e, uint32_t slot, uint8_t xmm_reg, bool use_reg_slots) {
-    if (use_reg_slots && slot < 4u) {
+    if (use_reg_slots && slot < ZR_JIT_REG_SLOTS) {
         uint8_t sreg = (uint8_t)(2u + slot);
         if (sreg == xmm_reg) return;
-        jemit_u8(e, 0xF2);
-        jemit_u8(e, 0x0F);
-        jemit_u8(e, 0x10);
-        jemit_u8(e, (uint8_t)(0xC0u | ((sreg & 7u) << 3) | (xmm_reg & 7u)));
+        jemit_sse2_rr(e, 0xF2, 0x10, sreg, xmm_reg);
         return;
     }
     jemit_u8(e, 0xF2);
+    if (xmm_reg >= 8u) jemit_u8(e, 0x44);
     jemit_u8(e, 0x0F);
     jemit_u8(e, 0x11);
     jemit_u8(e, (uint8_t)(0x85u | ((xmm_reg & 7u) << 3)));
@@ -374,18 +393,59 @@ static void *zr_jit_alloc_wx(const uint8_t *code, size_t len, size_t *out_alloc_
 #endif
 }
 
-static void zr_jit_free_code(PbFunc *fn) {
-    if (!fn || !fn->jit_code) return;
+typedef int (*ZrOsrJitLoopFn)(double *regs, const uint8_t *exited_ptr);
+
+typedef struct {
+    const PbFunc  *fn;
+    uint32_t       head_ip;
+    uint32_t       jump_ip;
+    void          *code;
+    size_t         code_bytes;
+    ZrOsrJitLoopFn entry;
+} ZrOsrJitCacheEntry;
+
+#define ZR_OSR_JIT_CACHE_SZ 32
+static ZrOsrJitCacheEntry zr_osr_jit_cache[ZR_OSR_JIT_CACHE_SZ];
+static uint32_t zr_osr_jit_cache_rr = 0;
+
+static void zr_osr_jit_evict_func(const PbFunc *fn) {
+    if (!fn) return;
+    for (int i = 0; i < ZR_OSR_JIT_CACHE_SZ; i++) {
+        if (zr_osr_jit_cache[i].fn == fn && zr_osr_jit_cache[i].code) {
 #ifdef _WIN32
-    VirtualFree(fn->jit_code, 0, MEM_RELEASE);
+            VirtualFree(zr_osr_jit_cache[i].code, 0, MEM_RELEASE);
 #else
-    if (fn->jit_code_bytes > 0) {
-        munmap(fn->jit_code, fn->jit_code_bytes);
-    }
+            if (zr_osr_jit_cache[i].code_bytes > 0) {
+                munmap(zr_osr_jit_cache[i].code, zr_osr_jit_cache[i].code_bytes);
+            }
 #endif
+            memset(&zr_osr_jit_cache[i], 0, sizeof(zr_osr_jit_cache[i]));
+        }
+    }
+}
+
+static void zr_jit_free_code(PbFunc *fn) {
+    if (!fn) return;
+    zr_osr_jit_evict_func(fn);
+    if (fn->jit_code) {
+#ifdef _WIN32
+        VirtualFree(fn->jit_code, 0, MEM_RELEASE);
+#else
+        if (fn->jit_code_bytes > 0) {
+            munmap(fn->jit_code, fn->jit_code_bytes);
+        }
+#endif
+    }
     fn->jit_code = NULL;
     fn->jit_code_bytes = 0;
     fn->jit_fn = NULL;
+    free(fn->jit_osr_ips);
+    free(fn->jit_osr_sps);
+    free(fn->jit_osr_fns);
+    fn->jit_osr_ips = NULL;
+    fn->jit_osr_sps = NULL;
+    fn->jit_osr_fns = NULL;
+    fn->jit_osr_count = 0;
 }
 
 static bool zr_jit_compile_func(PbVM *vm, PbFunc *fn) {
@@ -504,7 +564,8 @@ static bool zr_jit_compile_func(PbVM *vm, PbFunc *fn) {
             case OP_ADD:
             case OP_SUB:
             case OP_MUL:
-            case OP_DIV: {
+            case OP_DIV:
+            case OP_MOD: {
                 if (sp < 2 || tcur[sp - 2] != JTAG_NUM || tcur[sp - 1] != JTAG_NUM) { ok = false; break; }
                 sp--;
                 tcur[sp - 1] = JTAG_NUM;
@@ -625,12 +686,38 @@ static bool zr_jit_compile_func(PbVM *vm, PbFunc *fn) {
     bool use_reg_slots = (self_kind == 0);
     bool has_div = false;
     uint8_t *is_jtarget = (uint8_t *)zr_xcalloc((size_t)n + 1, 1);
+    uint32_t osr_ips[16];
+    uint32_t osr_sps[16];
+    size_t   osr_offs[16];
+    uint32_t osr_cnt = 0;
     for (uint32_t k = 0; k < n; k++) {
         if (visited[k]) {
             uint8_t kop = fn->code[k].orig_op ? fn->code[k].orig_op : fn->code[k].op;
-            if (kop == OP_DIV) has_div = true;
+            if (kop == OP_DIV || kop == OP_MOD) has_div = true;
             if ((kop == OP_JUMP || kop == OP_JUMP_IF_FALSE || kop == OP_JUMP_IF_TRUE) && fn->code[k].arg <= n) {
-                is_jtarget[fn->code[k].arg] = 1;
+                uint32_t tgt = fn->code[k].arg;
+                is_jtarget[tgt] = 1;
+                if (kop == OP_JUMP && tgt <= k && visited[tgt] && osr_cnt < 16u) {
+                    bool dup = false;
+                    for (uint32_t oi = 0; oi < osr_cnt; oi++) {
+                        if (osr_ips[oi] == tgt) { dup = true; break; }
+                    }
+                    if (!dup && sp_at[tgt] <= ZR_JIT_MAX_SLOTS) {
+                        bool slots_ok = true;
+                        for (uint32_t s = 0; s < sp_at[tgt]; s++) {
+                            if (tags_at[tgt][s] != JTAG_NUM && tags_at[tgt][s] != JTAG_BOOL) {
+                                slots_ok = false;
+                                break;
+                            }
+                        }
+                        if (slots_ok) {
+                            osr_ips[osr_cnt] = tgt;
+                            osr_sps[osr_cnt] = sp_at[tgt];
+                            osr_offs[osr_cnt] = 0;
+                            osr_cnt++;
+                        }
+                    }
+                }
             }
         }
     }
@@ -693,7 +780,7 @@ static bool zr_jit_compile_func(PbVM *vm, PbFunc *fn) {
 
     /* 2. Internal recursive entry jit_body */
     size_t jit_body_off = em.len;
-    uint32_t stack_needed = (use_reg_slots && max_slots <= 4u) ? 0u : max_slots;
+    uint32_t stack_needed = (use_reg_slots && max_slots <= ZR_JIT_REG_SLOTS) ? 0u : max_slots;
     uint32_t frame_slots = (stack_needed + 1u) & ~1u; /* even count -> 16-byte stack alignment */
     int32_t frame_bytes = (int32_t)(frame_slots * 8u);
     /* push rbp ; mov rbp, rsp */
@@ -752,7 +839,7 @@ static bool zr_jit_compile_func(PbVM *vm, PbFunc *fn) {
         if ((ins->op == OP_LT_LOCAL_CONST_JMPF || ins->op == OP_LT_LOCAL_LOCAL_JMPF) &&
             ins->fused_skip == 4 && ip + 4u < n) {
             uint8_t lv_reg = 0;
-            if (use_reg_slots && ins->arg < 4u) {
+            if (use_reg_slots && ins->arg < ZR_JIT_REG_SLOTS) {
                 lv_reg = (uint8_t)(2u + ins->arg);
             } else if (!(ip == 0u && !use_reg_slots && fn->arity >= 1u && ins->arg == 0u && !is_jtarget[0])) {
                 jemit_load_slot_xmm_ex(&em, 0, ins->arg, use_reg_slots);
@@ -774,21 +861,18 @@ static bool zr_jit_compile_func(PbVM *vm, PbFunc *fn) {
                 } else {
                     jemit_const_xmm(&em, 1, cd);
                 }
-            } else if (use_reg_slots && ins->arg2 < 4u) {
+            } else if (use_reg_slots && ins->arg2 < ZR_JIT_REG_SLOTS) {
                 rv_reg = (uint8_t)(2u + ins->arg2);
             } else {
                 jemit_load_slot_xmm_ex(&em, 1, ins->arg2, use_reg_slots);
             }
             uint8_t ck = (uint8_t)(ins->ic_slot & 3);
-            jemit_u8(&em, 0x66);
-            jemit_u8(&em, 0x0F);
-            jemit_u8(&em, 0x2E);
             if (ck == 0 || ck == 1) {
                 /* LT / LE: ucomisd rv_reg, lv_reg */
-                jemit_u8(&em, (uint8_t)(0xC0u | ((rv_reg & 7u) << 3) | (lv_reg & 7u)));
+                jemit_sse2_rr(&em, 0x66, 0x2E, rv_reg, lv_reg);
             } else {
                 /* GT / GE: ucomisd lv_reg, rv_reg */
-                jemit_u8(&em, (uint8_t)(0xC0u | ((lv_reg & 7u) << 3) | (rv_reg & 7u)));
+                jemit_sse2_rr(&em, 0x66, 0x2E, lv_reg, rv_reg);
             }
             /* ja (0x77) for LT/GT, jae (0x73) for LE/GE — false on NaN (CF=1, ZF=1)! */
             jemit_u8(&em, (ck == 0 || ck == 2) ? 0x77 : 0x73);
@@ -810,31 +894,22 @@ static bool zr_jit_compile_func(PbVM *vm, PbFunc *fn) {
             double cd = fn->consts[ins->arg2].as.num;
             int cidx = -1;
             JIT_CPOOL_IDX(cd, cidx);
-            if (use_reg_slots && ins->arg < 4u && cidx >= 0) {
+            if (use_reg_slots && ins->arg < ZR_JIT_REG_SLOTS && cidx >= 0) {
                 /* Direct single-instruction `addsd/subsd xmm<2+slot>, [rip + disp32]`! */
                 uint8_t dreg = (uint8_t)(2u + ins->arg);
-                jemit_u8(&em, 0xF2);
-                jemit_u8(&em, 0x0F);
-                jemit_u8(&em, ins->ic_slot ? 0x5C : 0x58);
-                jemit_u8(&em, (uint8_t)(((dreg & 7u) << 3) | 0x05u));
+                jemit_sse2_rip(&em, 0xF2, ins->ic_slot ? 0x5C : 0x58, dreg);
                 jpush_reloc(&relocs, &reloc_len, &reloc_cap, em.len, (uint32_t)cidx, 4);
                 jemit_i32(&em, 0);
             } else if (cidx >= 0) {
                 jemit_load_slot_xmm_ex(&em, 0, ins->arg, use_reg_slots);
-                jemit_u8(&em, 0xF2);
-                jemit_u8(&em, 0x0F);
-                jemit_u8(&em, ins->ic_slot ? 0x5C : 0x58);
-                jemit_u8(&em, 0x05);
+                jemit_sse2_rip(&em, 0xF2, ins->ic_slot ? 0x5C : 0x58, 0);
                 jpush_reloc(&relocs, &reloc_len, &reloc_cap, em.len, (uint32_t)cidx, 4);
                 jemit_i32(&em, 0);
                 jemit_store_slot_xmm_ex(&em, ins->arg, 0, use_reg_slots);
             } else {
                 jemit_load_slot_xmm_ex(&em, 0, ins->arg, use_reg_slots);
                 jemit_const_xmm(&em, 1, cd);
-                jemit_u8(&em, 0xF2);
-                jemit_u8(&em, 0x0F);
-                jemit_u8(&em, ins->ic_slot ? 0x5C : 0x58);
-                jemit_u8(&em, 0xC1);
+                jemit_sse2_rr(&em, 0xF2, ins->ic_slot ? 0x5C : 0x58, 0, 1);
                 jemit_store_slot_xmm_ex(&em, ins->arg, 0, use_reg_slots);
             }
             for (uint32_t sk = 1; sk <= 3u; sk++) ip_off[ip + sk] = em.len;
@@ -846,14 +921,12 @@ static bool zr_jit_compile_func(PbVM *vm, PbFunc *fn) {
             if (ip + 3u < n && visited[ip + 3u] && !is_jtarget[ip + 3u]) {
                 uint8_t nop = fn->code[ip + 3u].orig_op ? fn->code[ip + 3u].orig_op : fn->code[ip + 3u].op;
                 uint32_t dst = fn->code[ip + 3u].arg;
-                if (nop == OP_SET_LOCAL && use_reg_slots && dst == ins->arg && dst < 4u && ins->arg2 < 4u) {
-                    /* Single 4-byte instruction: `addsd/subsd xmm<2+dst>, xmm<2+arg2>`! */
+                if (nop == OP_SET_LOCAL && use_reg_slots && dst == ins->arg &&
+                    dst < ZR_JIT_REG_SLOTS && ins->arg2 < ZR_JIT_REG_SLOTS) {
+                    /* Single instruction: `addsd/subsd xmm<2+dst>, xmm<2+arg2>`! */
                     uint8_t dreg = (uint8_t)(2u + dst);
                     uint8_t sreg = (uint8_t)(2u + ins->arg2);
-                    jemit_u8(&em, 0xF2);
-                    jemit_u8(&em, 0x0F);
-                    jemit_u8(&em, ins->ic_slot ? 0x5C : 0x58);
-                    jemit_u8(&em, (uint8_t)(0xC0u | ((dreg & 7u) << 3) | (sreg & 7u)));
+                    jemit_sse2_rr(&em, 0xF2, ins->ic_slot ? 0x5C : 0x58, dreg, sreg);
                     for (uint32_t sk = 1; sk <= 3u; sk++) ip_off[ip + sk] = em.len;
                     ip += 3u;
                     continue;
@@ -861,10 +934,7 @@ static bool zr_jit_compile_func(PbVM *vm, PbFunc *fn) {
             }
             jemit_load_slot_xmm_ex(&em, 0, ins->arg, use_reg_slots);
             jemit_load_slot_xmm_ex(&em, 1, ins->arg2, use_reg_slots);
-            jemit_u8(&em, 0xF2);
-            jemit_u8(&em, 0x0F);
-            jemit_u8(&em, ins->ic_slot ? 0x5C : 0x58);
-            jemit_u8(&em, 0xC1);
+            jemit_sse2_rr(&em, 0xF2, ins->ic_slot ? 0x5C : 0x58, 0, 1);
             jemit_store_slot_xmm_ex(&em, sp, 0, use_reg_slots);
             for (uint32_t sk = 1; sk <= 2u; sk++) ip_off[ip + sk] = em.len;
             ip += 2u;
@@ -876,18 +946,12 @@ static bool zr_jit_compile_func(PbVM *vm, PbFunc *fn) {
             int cidx = -1;
             JIT_CPOOL_IDX(cd, cidx);
             if (cidx >= 0) {
-                jemit_u8(&em, 0xF2);
-                jemit_u8(&em, 0x0F);
-                jemit_u8(&em, ins->ic_slot ? 0x5C : 0x58);
-                jemit_u8(&em, 0x05);
+                jemit_sse2_rip(&em, 0xF2, ins->ic_slot ? 0x5C : 0x58, 0);
                 jpush_reloc(&relocs, &reloc_len, &reloc_cap, em.len, (uint32_t)cidx, 4);
                 jemit_i32(&em, 0);
             } else {
                 jemit_const_xmm(&em, 1, cd);
-                jemit_u8(&em, 0xF2);
-                jemit_u8(&em, 0x0F);
-                jemit_u8(&em, ins->ic_slot ? 0x5C : 0x58);
-                jemit_u8(&em, 0xC1);
+                jemit_sse2_rr(&em, 0xF2, ins->ic_slot ? 0x5C : 0x58, 0, 1);
             }
             /* Fast-path for 1-arg self-recursive call (`fib(n - 1)`): xmm0 already holds arg0! */
             if (!use_reg_slots && !has_div && fn->arity == 1u && sp >= 1u &&
@@ -916,6 +980,178 @@ static bool zr_jit_compile_func(PbVM *vm, PbFunc *fn) {
             case OP_CONSTANT: {
                 PbValue cv = fn->consts[ins->arg];
                 double d = (cv.tag == VAL_BOOL) ? (cv.as.b ? 1.0 : 0.0) : cv.as.num;
+                /* Fuse OP_CONSTANT (numeric) with immediately following binary op */
+                if (cv.tag == VAL_NUM && sp >= 1u && ip + 1u < n && visited[ip + 1u] && !is_jtarget[ip + 1u]) {
+                    uint8_t nop = fn->code[ip + 1u].orig_op ? fn->code[ip + 1u].orig_op : fn->code[ip + 1u].op;
+                    if (nop == OP_ADD || nop == OP_SUB || nop == OP_MUL) {
+                        int cidx = -1;
+                        JIT_CPOOL_IDX(d, cidx);
+                        if (cidx >= 0) {
+                            uint8_t sse_op = (nop == OP_ADD) ? 0x58 : (nop == OP_SUB) ? 0x5C : 0x59;
+                            if (use_reg_slots && (sp - 1u) < ZR_JIT_REG_SLOTS) {
+                                jemit_sse2_rip(&em, 0xF2, sse_op, (uint8_t)(2u + sp - 1u));
+                                jpush_reloc(&relocs, &reloc_len, &reloc_cap, em.len, (uint32_t)cidx, 4);
+                                jemit_i32(&em, 0);
+                            } else {
+                                jemit_load_slot_xmm_ex(&em, 0, sp - 1u, use_reg_slots);
+                                jemit_sse2_rip(&em, 0xF2, sse_op, 0);
+                                jpush_reloc(&relocs, &reloc_len, &reloc_cap, em.len, (uint32_t)cidx, 4);
+                                jemit_i32(&em, 0);
+                                jemit_store_slot_xmm_ex(&em, sp - 1u, 0, use_reg_slots);
+                            }
+                            ip_off[ip + 1u] = em.len;
+                            ip += 1u;
+                            break;
+                        }
+                    } else if (nop == OP_DIV && d != 0.0 && isfinite(d)) {
+                        uint64_t dbits = 0;
+                        memcpy(&dbits, &d, 8);
+                        bool is_pow2 = ((dbits & 0x000FFFFFFFFFFFFFULL) == 0ULL) &&
+                                       (fabs(d) >= 1e-100 && fabs(d) <= 1e100);
+                        double opd = is_pow2 ? (1.0 / d) : d;
+                        uint8_t sse_op = is_pow2 ? 0x59 : 0x5E; /* exact mulsd(1/2^k) vs divsd */
+                        int cidx = -1;
+                        JIT_CPOOL_IDX(opd, cidx);
+                        if (cidx >= 0) {
+                            if (use_reg_slots && (sp - 1u) < ZR_JIT_REG_SLOTS) {
+                                jemit_sse2_rip(&em, 0xF2, sse_op, (uint8_t)(2u + sp - 1u));
+                                jpush_reloc(&relocs, &reloc_len, &reloc_cap, em.len, (uint32_t)cidx, 4);
+                                jemit_i32(&em, 0);
+                            } else {
+                                jemit_load_slot_xmm_ex(&em, 0, sp - 1u, use_reg_slots);
+                                jemit_sse2_rip(&em, 0xF2, sse_op, 0);
+                                jpush_reloc(&relocs, &reloc_len, &reloc_cap, em.len, (uint32_t)cidx, 4);
+                                jemit_i32(&em, 0);
+                                jemit_store_slot_xmm_ex(&em, sp - 1u, 0, use_reg_slots);
+                            }
+                            ip_off[ip + 1u] = em.len;
+                            ip += 1u;
+                            break;
+                        }
+                    } else if (nop == OP_MOD && d >= 2.0 && d <= 1048576.0) {
+                        uint64_t dbits = 0;
+                        memcpy(&dbits, &d, 8);
+                        bool is_pow2 = ((dbits & 0x000FFFFFFFFFFFFFULL) == 0ULL);
+                        /* Super-fast exact branch fusion: `(x % 2^k == 0)` / `(x % 2^k != 0)` + JMPF + POP!
+                         * Exact mathematical theorem for |x| < 2^63:
+                         *   fmod(x, 2^k) == 0.0  <=>  x == (double)(int64_t)x  AND  ((int64_t)x & (2^k - 1)) == 0 */
+                        if (is_pow2 && ip + 5u < n &&
+                            visited[ip + 2u] && visited[ip + 3u] && visited[ip + 4u] && visited[ip + 5u] &&
+                            !is_jtarget[ip + 2u] && !is_jtarget[ip + 3u] && !is_jtarget[ip + 4u] && !is_jtarget[ip + 5u]) {
+                            uint8_t op2 = fn->code[ip + 2u].orig_op ? fn->code[ip + 2u].orig_op : fn->code[ip + 2u].op;
+                            uint8_t op3 = fn->code[ip + 3u].orig_op ? fn->code[ip + 3u].orig_op : fn->code[ip + 3u].op;
+                            uint8_t op4 = fn->code[ip + 4u].orig_op ? fn->code[ip + 4u].orig_op : fn->code[ip + 4u].op;
+                            uint8_t op5 = fn->code[ip + 5u].orig_op ? fn->code[ip + 5u].orig_op : fn->code[ip + 5u].op;
+                            if (op2 == OP_CONSTANT && fn->code[ip + 2u].arg < fn->const_len &&
+                                fn->consts[fn->code[ip + 2u].arg].tag == VAL_NUM &&
+                                fn->consts[fn->code[ip + 2u].arg].as.num == 0.0 &&
+                                (op3 == OP_EQ || op3 == OP_NOT_EQ) &&
+                                op4 == OP_JUMP_IF_FALSE && op5 == OP_POP) {
+                                uint32_t mask = (uint32_t)((int64_t)d - 1);
+                                uint8_t ra = 0;
+                                if (use_reg_slots && (sp - 1u) < ZR_JIT_REG_SLOTS) ra = (uint8_t)(2u + sp - 1u);
+                                else jemit_load_slot_xmm_ex(&em, 0, sp - 1u, use_reg_slots);
+                                /* cvttsd2si rax, ra */
+                                jemit_u8(&em, 0xF2);
+                                jemit_u8(&em, (ra >= 8u) ? 0x49 : 0x48);
+                                jemit_u8(&em, 0x0F); jemit_u8(&em, 0x2C);
+                                jemit_u8(&em, (uint8_t)(0xC0u | (ra & 7u)));
+                                /* Bailout only if rax == INT64_MIN (NaN/Inf/|x|>=2^63):
+                                 * mov rcx, rax; add rcx, rcx; jne +6; test rax, rax; js bailout?
+                                 * Even shorter: mov rcx, 0x8000000000000000; cmp rax, rcx; je bailout */
+                                jemit_u8(&em, 0x48); jemit_u8(&em, 0xB9);
+                                jemit_u64(&em, 0x8000000000000000ULL);
+                                static const uint8_t cmp_min[3] = { 0x48, 0x39, 0xC8 }; /* cmp rax, rcx */
+                                jemit_bytes(&em, cmp_min, 3);
+                                jemit_u8(&em, 0x0F); jemit_u8(&em, 0x84); /* je bailout */
+                                jpush_reloc(&relocs, &reloc_len, &reloc_cap, em.len, 0, 3);
+                                jemit_i32(&em, 0);
+                                /* cvtsi2sd xmm1, rax ; ucomisd ra, xmm1 */
+                                static const uint8_t cvt_back[5] = { 0xF2, 0x48, 0x0F, 0x2A, 0xC8 };
+                                jemit_bytes(&em, cvt_back, 5);
+                                jemit_sse2_rr(&em, 0x66, 0x2E, ra, 1);
+                                if (op3 == OP_EQ) {
+                                    /* Must be exact integer (!PF && ZF) AND (eax & mask) == 0 */
+                                    jemit_u8(&em, 0x75); /* jne false_stub */
+                                    size_t jne1 = em.len; jemit_u8(&em, 0);
+                                    /* test eax, imm32 */
+                                    jemit_u8(&em, 0xA9); jemit_i32(&em, (int32_t)mask);
+                                    jemit_u8(&em, 0x74); /* je fallthrough (true!) */
+                                    size_t je_ok = em.len; jemit_u8(&em, 0);
+                                    /* false_stub: */
+                                    em.buf[jne1] = (uint8_t)(em.len - (jne1 + 1u));
+                                    static const uint8_t z0[4] = { 0x66, 0x0F, 0x57, 0xC0 };
+                                    jemit_bytes(&em, z0, 4);
+                                    jemit_store_slot_xmm_ex(&em, sp - 1u, 0, use_reg_slots);
+                                    jemit_u8(&em, 0xE9);
+                                    jpush_reloc(&relocs, &reloc_len, &reloc_cap, em.len, fn->code[ip + 4u].arg, 0);
+                                    jemit_i32(&em, 0);
+                                    em.buf[je_ok] = (uint8_t)(em.len - (je_ok + 1u));
+                                } else {
+                                    /* True iff NOT exact integer OR (eax & mask) != 0 */
+                                    jemit_u8(&em, 0x75); /* jne fallthrough (true!) */
+                                    size_t jne_ok1 = em.len; jemit_u8(&em, 0);
+                                    jemit_u8(&em, 0xA9); jemit_i32(&em, (int32_t)mask);
+                                    jemit_u8(&em, 0x75); /* jne fallthrough (true!) */
+                                    size_t jne_ok2 = em.len; jemit_u8(&em, 0);
+                                    static const uint8_t z0[4] = { 0x66, 0x0F, 0x57, 0xC0 };
+                                    jemit_bytes(&em, z0, 4);
+                                    jemit_store_slot_xmm_ex(&em, sp - 1u, 0, use_reg_slots);
+                                    jemit_u8(&em, 0xE9);
+                                    jpush_reloc(&relocs, &reloc_len, &reloc_cap, em.len, fn->code[ip + 4u].arg, 0);
+                                    jemit_i32(&em, 0);
+                                    em.buf[jne_ok1] = (uint8_t)(em.len - (jne_ok1 + 1u));
+                                    em.buf[jne_ok2] = (uint8_t)(em.len - (jne_ok2 + 1u));
+                                }
+                                for (uint32_t sk = 1u; sk <= 5u; sk++) ip_off[ip + sk] = em.len;
+                                ip += 5u;
+                                break;
+                            }
+                        }
+                        int inv_idx = -1, d_idx = -1;
+                        if (is_pow2) {
+                            JIT_CPOOL_IDX(1.0 / d, inv_idx);
+                            if (d != 2.0) JIT_CPOOL_IDX(d, d_idx);
+                        }
+                        if (is_pow2 && inv_idx >= 0 && (d == 2.0 || d_idx >= 0)) {
+                            /* Fast exact IEEE-754 power-of-2 modulo using mulsd(1/2^k), zero divsd! */
+                            jemit_load_slot_xmm_ex(&em, 0, sp - 1u, use_reg_slots);
+                            static const uint8_t p2_expchk[19] = {
+                                0x66, 0x48, 0x0F, 0x7E, 0xC0, /* movq rax, xmm0 */
+                                0x48, 0xC1, 0xE8, 0x34,       /* shr rax, 52 */
+                                0x25, 0xFF, 0x07, 0x00, 0x00, /* and eax, 0x7FF */
+                                0x3D, 0x33, 0x04, 0x00, 0x00  /* cmp eax, 0x433 */
+                            };
+                            jemit_bytes(&em, p2_expchk, sizeof(p2_expchk));
+                            jemit_u8(&em, 0x0F); jemit_u8(&em, 0x83); /* jae bailout */
+                            jpush_reloc(&relocs, &reloc_len, &reloc_cap, em.len, 0, 3);
+                            jemit_i32(&em, 0);
+                            /* xmm1 = xmm0 * (1/d) */
+                            jemit_sse2_rr(&em, 0xF2, 0x10, 1, 0);
+                            jemit_sse2_rip(&em, 0xF2, 0x59, 1);
+                            jpush_reloc(&relocs, &reloc_len, &reloc_cap, em.len, (uint32_t)inv_idx, 4);
+                            jemit_i32(&em, 0);
+                            /* rax = trunc(xmm1) ; xmm1 = (double)rax */
+                            static const uint8_t p2_cvt[10] = {
+                                0xF2, 0x48, 0x0F, 0x2C, 0xC1, /* cvttsd2si rax, xmm1 */
+                                0xF2, 0x48, 0x0F, 0x2A, 0xC8  /* cvtsi2sd xmm1, rax */
+                            };
+                            jemit_bytes(&em, p2_cvt, sizeof(p2_cvt));
+                            if (d == 2.0) {
+                                jemit_sse2_rr(&em, 0xF2, 0x58, 1, 1); /* addsd xmm1, xmm1 */
+                            } else {
+                                jemit_sse2_rip(&em, 0xF2, 0x59, 1);
+                                jpush_reloc(&relocs, &reloc_len, &reloc_cap, em.len, (uint32_t)d_idx, 4);
+                                jemit_i32(&em, 0);
+                            }
+                            jemit_sse2_rr(&em, 0xF2, 0x5C, 0, 1); /* subsd xmm0, xmm1 */
+                            jemit_store_slot_xmm_ex(&em, sp - 1u, 0, use_reg_slots);
+                            ip_off[ip + 1u] = em.len;
+                            ip += 1u;
+                            break;
+                        }
+                    }
+                }
                 int cidx = -1;
                 if (d != 0.0) JIT_CPOOL_IDX(d, cidx);
                 if (d == 0.0) {
@@ -978,6 +1214,49 @@ static bool zr_jit_compile_func(PbVM *vm, PbFunc *fn) {
                 jemit_store_slot_xmm_ex(&em, sp - 2, 0, use_reg_slots);
                 break;
             }
+            case OP_MOD: {
+                /* Fast IEEE-754 exact SSE2 fmod: bail out if b==0/NaN or |a|>=2^52 or |a/b|>=2^52 */
+                jemit_load_slot_xmm_ex(&em, 1, sp - 1, use_reg_slots);
+                static const uint8_t m_zchk[8] = {
+                    0x66, 0x0F, 0x57, 0xC0,       /* xorpd xmm0, xmm0 */
+                    0x66, 0x0F, 0x2E, 0xC8        /* ucomisd xmm1, xmm0 */
+                };
+                jemit_bytes(&em, m_zchk, sizeof(m_zchk));
+                jemit_u8(&em, 0x0F); jemit_u8(&em, 0x84); /* je bailout (catches b==0.0 & NaN) */
+                jpush_reloc(&relocs, &reloc_len, &reloc_cap, em.len, 0, 3);
+                jemit_i32(&em, 0);
+
+                jemit_load_slot_xmm_ex(&em, 0, sp - 2, use_reg_slots);
+                static const uint8_t m_expchk[19] = {
+                    0x66, 0x48, 0x0F, 0x7E, 0xC0, /* movq rax, xmm0 */
+                    0x48, 0xC1, 0xE8, 0x34,       /* shr rax, 52 */
+                    0x25, 0xFF, 0x07, 0x00, 0x00, /* and eax, 0x7FF */
+                    0x3D, 0x33, 0x04, 0x00, 0x00  /* cmp eax, 0x433 (2^52) */
+                };
+                jemit_bytes(&em, m_expchk, sizeof(m_expchk));
+                jemit_u8(&em, 0x0F); jemit_u8(&em, 0x83); /* jae bailout */
+                jpush_reloc(&relocs, &reloc_len, &reloc_cap, em.len, 0, 3);
+                jemit_i32(&em, 0);
+
+                static const uint8_t m_div[4] = { 0xF2, 0x0F, 0x5E, 0xC1 }; /* divsd xmm0, xmm1 */
+                jemit_bytes(&em, m_div, sizeof(m_div));
+                jemit_bytes(&em, m_expchk, sizeof(m_expchk));
+                jemit_u8(&em, 0x0F); jemit_u8(&em, 0x83); /* jae bailout */
+                jpush_reloc(&relocs, &reloc_len, &reloc_cap, em.len, 0, 3);
+                jemit_i32(&em, 0);
+
+                static const uint8_t m_trunc_mul[14] = {
+                    0xF2, 0x48, 0x0F, 0x2C, 0xC0, /* cvttsd2si rax, xmm0 */
+                    0xF2, 0x48, 0x0F, 0x2A, 0xC0, /* cvtsi2sd xmm0, rax */
+                    0xF2, 0x0F, 0x59, 0xC8        /* mulsd xmm1, xmm0 */
+                };
+                jemit_bytes(&em, m_trunc_mul, sizeof(m_trunc_mul));
+                jemit_load_slot_xmm_ex(&em, 0, sp - 2, use_reg_slots);
+                static const uint8_t m_sub[4] = { 0xF2, 0x0F, 0x5C, 0xC1 }; /* subsd xmm0, xmm1 */
+                jemit_bytes(&em, m_sub, sizeof(m_sub));
+                jemit_store_slot_xmm_ex(&em, sp - 2, 0, use_reg_slots);
+                break;
+            }
             case OP_NEGATE: {
                 jemit_load_slot_xmm_ex(&em, 0, sp - 1, use_reg_slots);
                 jemit_u8(&em, 0x48);
@@ -1034,6 +1313,53 @@ static bool zr_jit_compile_func(PbVM *vm, PbFunc *fn) {
             }
             case OP_EQ:
             case OP_NOT_EQ: {
+                if (ip + 2u < n && visited[ip + 1u] && visited[ip + 2u] &&
+                    !is_jtarget[ip + 1u] && !is_jtarget[ip + 2u]) {
+                    uint8_t op1 = fn->code[ip + 1u].orig_op ? fn->code[ip + 1u].orig_op : fn->code[ip + 1u].op;
+                    uint8_t op2 = fn->code[ip + 2u].orig_op ? fn->code[ip + 2u].orig_op : fn->code[ip + 2u].op;
+                    if (op1 == OP_JUMP_IF_FALSE && op2 == OP_POP) {
+                        uint8_t ra = 0, rb = 1;
+                        if (use_reg_slots && (sp - 2u) < ZR_JIT_REG_SLOTS) ra = (uint8_t)(2u + sp - 2u);
+                        else jemit_load_slot_xmm_ex(&em, 0, sp - 2u, use_reg_slots);
+                        if (use_reg_slots && (sp - 1u) < ZR_JIT_REG_SLOTS) rb = (uint8_t)(2u + sp - 1u);
+                        else jemit_load_slot_xmm_ex(&em, 1, sp - 1u, use_reg_slots);
+                        jemit_sse2_rr(&em, 0x66, 0x2E, ra, rb); /* ucomisd ra, rb */
+                        if (op == OP_EQ) {
+                            /* True iff !PF && ZF: jp +2 (to false stub); je fallthrough */
+                            jemit_u8(&em, 0x7A); jemit_u8(&em, 0x02); /* jp false_stub */
+                            jemit_u8(&em, 0x74);                     /* je fallthrough */
+                            size_t jt_pos = em.len;
+                            jemit_u8(&em, 0);
+                            static const uint8_t z0[4] = { 0x66, 0x0F, 0x57, 0xC0 };
+                            jemit_bytes(&em, z0, 4);
+                            jemit_store_slot_xmm_ex(&em, sp - 2u, 0, use_reg_slots);
+                            jemit_u8(&em, 0xE9);
+                            jpush_reloc(&relocs, &reloc_len, &reloc_cap, em.len, fn->code[ip + 1u].arg, 0);
+                            jemit_i32(&em, 0);
+                            em.buf[jt_pos] = (uint8_t)(em.len - (jt_pos + 1u));
+                        } else {
+                            /* True iff PF || !ZF: jp fallthrough; jne fallthrough */
+                            jemit_u8(&em, 0x7A);
+                            size_t jp_pos = em.len;
+                            jemit_u8(&em, 0);
+                            jemit_u8(&em, 0x75);
+                            size_t jne_pos = em.len;
+                            jemit_u8(&em, 0);
+                            static const uint8_t z0[4] = { 0x66, 0x0F, 0x57, 0xC0 };
+                            jemit_bytes(&em, z0, 4);
+                            jemit_store_slot_xmm_ex(&em, sp - 2u, 0, use_reg_slots);
+                            jemit_u8(&em, 0xE9);
+                            jpush_reloc(&relocs, &reloc_len, &reloc_cap, em.len, fn->code[ip + 1u].arg, 0);
+                            jemit_i32(&em, 0);
+                            em.buf[jp_pos]  = (uint8_t)(em.len - (jp_pos + 1u));
+                            em.buf[jne_pos] = (uint8_t)(em.len - (jne_pos + 1u));
+                        }
+                        ip_off[ip + 1u] = em.len;
+                        ip_off[ip + 2u] = em.len;
+                        ip += 2u;
+                        break;
+                    }
+                }
                 jemit_load_slot_xmm_ex(&em, 0, sp - 2, use_reg_slots);
                 jemit_load_slot_xmm_ex(&em, 1, sp - 1, use_reg_slots);
                 if (op == OP_EQ) {
@@ -1158,7 +1484,7 @@ static bool zr_jit_compile_func(PbVM *vm, PbFunc *fn) {
     ip_off[n] = em.len;
 #undef JIT_CPOOL_IDX
 
-    /* 4. Bailout handler (division by zero -> fallback to interpreter) */
+    /* 4. Bailout handler (division/modulo by zero or out-of-range -> fallback to interpreter) */
     size_t bailout_off = em.len;
     {
         static const uint8_t bail_seq[16] = {
@@ -1167,6 +1493,39 @@ static bool zr_jit_compile_func(PbVM *vm, PbFunc *fn) {
             0x48, 0x89, 0xEC, 0x5D, 0xC3
         };
         jemit_bytes(&em, bail_seq, sizeof(bail_seq));
+    }
+
+    /* 4b. Tier-2 JIT OSR loop-header entry stubs (loads live frame slots & jumps to loop header) */
+    for (uint32_t oi = 0; oi < osr_cnt; oi++) {
+        osr_offs[oi] = em.len;
+#ifdef _WIN32
+        static const uint8_t osr_in[6] = { 0x49, 0x89, 0xC8, 0x49, 0x89, 0xD2 };
+#else
+        static const uint8_t osr_in[6] = { 0x49, 0x89, 0xF8, 0x49, 0x89, 0xF2 };
+#endif
+        jemit_bytes(&em, osr_in, 6);
+        static const uint8_t osr_prol[4] = { 0x55, 0x48, 0x89, 0xE5 };
+        jemit_bytes(&em, osr_prol, 4);
+        if (frame_bytes > 0) {
+            jemit_u8(&em, 0x48);
+            jemit_u8(&em, 0x81);
+            jemit_u8(&em, 0xEC);
+            jemit_i32(&em, frame_bytes);
+        }
+        uint32_t sc = osr_sps[oi];
+        for (uint32_t s = 0; s < sc; s++) {
+            /* movsd xmm0, [r8 + s*8] */
+            jemit_u8(&em, 0xF2);
+            jemit_u8(&em, 0x41);
+            jemit_u8(&em, 0x0F);
+            jemit_u8(&em, 0x10);
+            jemit_u8(&em, 0x80);
+            jemit_i32(&em, (int32_t)(s * 8u));
+            jemit_store_slot_xmm_ex(&em, s, 0, use_reg_slots);
+        }
+        jemit_u8(&em, 0xE9);
+        jpush_reloc(&relocs, &reloc_len, &reloc_cap, em.len, osr_ips[oi], 0);
+        jemit_i32(&em, 0);
     }
 
     /* 5. 8-byte aligned RIP-relative IEEE-754 double constant pool */
@@ -1214,10 +1573,414 @@ static bool zr_jit_compile_func(PbVM *vm, PbFunc *fn) {
     fn->jit_self_arg = self_arg;
     /* ISO C99 safe object-to-function pointer cast via memcpy */
     memcpy(&fn->jit_fn, &exec_mem, sizeof(fn->jit_fn));
+    if (osr_cnt > 0) {
+        fn->jit_osr_ips = (uint32_t *)zr_xmalloc(osr_cnt * sizeof(uint32_t));
+        fn->jit_osr_sps = (uint32_t *)zr_xmalloc(osr_cnt * sizeof(uint32_t));
+        fn->jit_osr_fns = (ZrJitEntryFn *)zr_xmalloc(osr_cnt * sizeof(ZrJitEntryFn));
+        for (uint32_t oi = 0; oi < osr_cnt; oi++) {
+            fn->jit_osr_ips[oi] = osr_ips[oi];
+            fn->jit_osr_sps[oi] = osr_sps[oi];
+            void *ep = (uint8_t *)exec_mem + osr_offs[oi];
+            memcpy(&fn->jit_osr_fns[oi], &ep, sizeof(ZrJitEntryFn));
+        }
+        fn->jit_osr_count = osr_cnt;
+    }
 
     vm->jit_compiled_functions++;
     vm->jit_total_code_bytes += emitted_bytes;
     return true;
+}
+
+/* Native x86_64 SSE2 OSR Loop JIT (compiles straight-line numeric loops inside ANY function/script) */
+static int zr_osr_jit_run(PbVM *vm, PbFunc *fn, uint32_t head_ip, uint32_t jump_ip,
+                          uint8_t cmp_op, int lhs_var, bool rhs_is_const, double rhs_const, int rhs_var,
+                          int nvars, const uint8_t *mop_kind, const int *mop_idx, const double *mop_imm,
+                          int nmops, double *regs) {
+    if (!fn || nvars <= 0 || nvars > 16 || nmops <= 0 || nmops > 64) return -1;
+
+    ZrOsrJitLoopFn entry = NULL;
+    for (int i = 0; i < ZR_OSR_JIT_CACHE_SZ; i++) {
+        if (zr_osr_jit_cache[i].fn == fn &&
+            zr_osr_jit_cache[i].head_ip == head_ip &&
+            zr_osr_jit_cache[i].jump_ip == jump_ip &&
+            zr_osr_jit_cache[i].entry != NULL) {
+            entry = zr_osr_jit_cache[i].entry;
+            break;
+        }
+    }
+
+    if (!entry) {
+        enum {
+            O_CONST = 0, O_LOAD = 1, O_STORE = 2,
+            O_ADD = 3, O_SUB = 4, O_MUL = 5,
+            O_DIV = 6, O_MOD = 7, O_NEG = 8, O_POP = 9,
+            O_PEEK = 10, O_POKE = 11
+        };
+        uint32_t max_esp = 0, cur_esp = 0;
+        for (int m = 0; m < nmops; m++) {
+            uint8_t k = mop_kind[m];
+            if (k == O_CONST || k == O_LOAD || k == O_PEEK) { cur_esp++; if (cur_esp > max_esp) max_esp = cur_esp; }
+            else if (k == O_STORE || k == O_POKE || k == O_ADD || k == O_SUB || k == O_MUL || k == O_DIV || k == O_MOD || k == O_POP) {
+                if (cur_esp == 0) return -1;
+                cur_esp--;
+            }
+        }
+        uint32_t total_slots = (uint32_t)nvars + max_esp;
+        uint32_t stack_needed = (total_slots <= ZR_JIT_REG_SLOTS) ? 0u : total_slots;
+        uint32_t frame_slots = (stack_needed + 1u) & ~1u;
+        int32_t frame_bytes = (int32_t)(frame_slots * 8u);
+
+        uint64_t cpool[64];
+        uint32_t cpool_len = 0;
+#define OSR_CPOOL_IDX(dval, out_idx) do { \
+    uint64_t _cb = 0; double _cd = (dval); memcpy(&_cb, &_cd, 8); \
+    int _f = -1; \
+    for (uint32_t _i = 0; _i < cpool_len; _i++) { if (cpool[_i] == _cb) { _f = (int)_i; break; } } \
+    if (_f < 0 && cpool_len < 64u) { _f = (int)cpool_len; cpool[cpool_len++] = _cb; } \
+    (out_idx) = _f; \
+} while (0)
+
+        ZrJitEmit em = { NULL, 0, 0 };
+        ZrJitReloc *relocs = NULL;
+        size_t reloc_len = 0, reloc_cap = 0;
+
+        /* Entry: r8 = regs, r10 = exited_ptr */
+#ifdef _WIN32
+        static const uint8_t o_in[6] = { 0x49, 0x89, 0xC8, 0x49, 0x89, 0xD2 };
+#else
+        static const uint8_t o_in[6] = { 0x49, 0x89, 0xF8, 0x49, 0x89, 0xF2 };
+#endif
+        jemit_bytes(&em, o_in, 6);
+        static const uint8_t o_prol[4] = { 0x55, 0x48, 0x89, 0xE5 };
+        jemit_bytes(&em, o_prol, 4);
+        if (frame_bytes > 0) {
+            jemit_u8(&em, 0x48); jemit_u8(&em, 0x81); jemit_u8(&em, 0xEC);
+            jemit_i32(&em, frame_bytes);
+        }
+        /* Load regs[0..nvars-1] into slots */
+        for (int v = 0; v < nvars; v++) {
+            jemit_u8(&em, 0xF2); jemit_u8(&em, 0x41); jemit_u8(&em, 0x0F);
+            jemit_u8(&em, 0x10); jemit_u8(&em, 0x80);
+            jemit_i32(&em, (int32_t)((uint32_t)v * 8u));
+            jemit_store_slot_xmm_ex(&em, (uint32_t)v, 0, true);
+        }
+        /* mov r11d, 65536 (exited poll countdown) */
+        static const uint8_t init_cnt[6] = { 0x41, 0xBB, 0x00, 0x00, 0x01, 0x00 };
+        jemit_bytes(&em, init_cnt, 6);
+
+        /* Loop header: kind 1 = loop_head, kind 2 = loop_exit, kind 3 = bailout, kind 4 = cpool */
+        size_t loop_head_off = em.len;
+        uint8_t lv_reg = 0, rv_reg = 1;
+        if ((uint32_t)lhs_var < ZR_JIT_REG_SLOTS) lv_reg = (uint8_t)(2u + (uint32_t)lhs_var);
+        else jemit_load_slot_xmm_ex(&em, 0, (uint32_t)lhs_var, true);
+        if (rhs_is_const) {
+            int cidx = -1;
+            if (rhs_const != 0.0) OSR_CPOOL_IDX(rhs_const, cidx);
+            if (rhs_const == 0.0) {
+                static const uint8_t z1[4] = { 0x66, 0x0F, 0x57, 0xC9 };
+                jemit_bytes(&em, z1, 4);
+            } else if (cidx >= 0) {
+                jemit_sse2_rip(&em, 0xF2, 0x10, 1);
+                jpush_reloc(&relocs, &reloc_len, &reloc_cap, em.len, (uint32_t)cidx, 4);
+                jemit_i32(&em, 0);
+            } else {
+                jemit_const_xmm(&em, 1, rhs_const);
+            }
+        } else if ((uint32_t)rhs_var < ZR_JIT_REG_SLOTS) {
+            rv_reg = (uint8_t)(2u + (uint32_t)rhs_var);
+        } else {
+            jemit_load_slot_xmm_ex(&em, 1, (uint32_t)rhs_var, true);
+        }
+        if (cmp_op == OP_LT || cmp_op == OP_LE) {
+            jemit_sse2_rr(&em, 0x66, 0x2E, rv_reg, lv_reg);
+        } else {
+            jemit_sse2_rr(&em, 0x66, 0x2E, lv_reg, rv_reg);
+        }
+        /* jbe (0x86) for LT/GT exit, jb (0x82) for LE/GE exit; CF=1 on NaN so NaN exits! */
+        jemit_u8(&em, 0x0F);
+        jemit_u8(&em, (cmp_op == OP_LT || cmp_op == OP_GT) ? 0x86 : 0x82);
+        jpush_reloc(&relocs, &reloc_len, &reloc_cap, em.len, 0, 2);
+        jemit_i32(&em, 0);
+
+        /* Emit loop body micro-ops */
+        uint32_t esp = 0;
+        for (int m = 0; m < nmops; m++) {
+            uint8_t k = mop_kind[m];
+            if (k == O_CONST) {
+                double d = mop_imm[m];
+                /* Fuse O_CONST + O_ADD/O_SUB/O_MUL/O_DIV */
+                if (esp >= 1u && m + 1 < nmops) {
+                    uint8_t nk = mop_kind[m + 1];
+                    if (nk == O_ADD || nk == O_SUB || nk == O_MUL || (nk == O_DIV && d != 0.0 && isfinite(d))) {
+                        uint8_t sop = (nk == O_ADD) ? 0x58 : (nk == O_SUB) ? 0x5C : (nk == O_MUL) ? 0x59 : 0x5E;
+                        double opd = d;
+                        if (nk == O_DIV) {
+                            uint64_t db = 0; memcpy(&db, &d, 8);
+                            if ((db & 0x000FFFFFFFFFFFFFULL) == 0ULL && fabs(d) >= 1e-100 && fabs(d) <= 1e100) {
+                                sop = 0x59; opd = 1.0 / d;
+                            }
+                        }
+                        int cidx = -1;
+                        OSR_CPOOL_IDX(opd, cidx);
+                        if (cidx >= 0) {
+                            uint32_t dst_slot = (uint32_t)nvars + esp - 1u;
+                            if (dst_slot < ZR_JIT_REG_SLOTS) {
+                                jemit_sse2_rip(&em, 0xF2, sop, (uint8_t)(2u + dst_slot));
+                                jpush_reloc(&relocs, &reloc_len, &reloc_cap, em.len, (uint32_t)cidx, 4);
+                                jemit_i32(&em, 0);
+                            } else {
+                                jemit_load_slot_xmm_ex(&em, 0, dst_slot, true);
+                                jemit_sse2_rip(&em, 0xF2, sop, 0);
+                                jpush_reloc(&relocs, &reloc_len, &reloc_cap, em.len, (uint32_t)cidx, 4);
+                                jemit_i32(&em, 0);
+                                jemit_store_slot_xmm_ex(&em, dst_slot, 0, true);
+                            }
+                            m++;
+                            continue;
+                        }
+                    }
+                }
+                int cidx = -1;
+                if (d != 0.0) OSR_CPOOL_IDX(d, cidx);
+                uint32_t dst_slot = (uint32_t)nvars + esp;
+                if (d == 0.0) {
+                    if (dst_slot < ZR_JIT_REG_SLOTS) {
+                        uint8_t dr = (uint8_t)(2u + dst_slot);
+                        jemit_sse2_rr(&em, 0x66, 0x57, dr, dr);
+                    } else {
+                        jemit_const_xmm(&em, 0, 0.0);
+                        jemit_store_slot_xmm_ex(&em, dst_slot, 0, true);
+                    }
+                } else if (cidx >= 0) {
+                    if (dst_slot < ZR_JIT_REG_SLOTS) {
+                        jemit_sse2_rip(&em, 0xF2, 0x10, (uint8_t)(2u + dst_slot));
+                        jpush_reloc(&relocs, &reloc_len, &reloc_cap, em.len, (uint32_t)cidx, 4);
+                        jemit_i32(&em, 0);
+                    } else {
+                        jemit_sse2_rip(&em, 0xF2, 0x10, 0);
+                        jpush_reloc(&relocs, &reloc_len, &reloc_cap, em.len, (uint32_t)cidx, 4);
+                        jemit_i32(&em, 0);
+                        jemit_store_slot_xmm_ex(&em, dst_slot, 0, true);
+                    }
+                } else {
+                    jemit_const_xmm(&em, 0, d);
+                    jemit_store_slot_xmm_ex(&em, dst_slot, 0, true);
+                }
+                esp++;
+            } else if (k == O_LOAD) {
+                uint32_t src_slot = (uint32_t)mop_idx[m];
+                /* Fuse O_LOAD + O_ADD/O_SUB/O_MUL directly into top-of-stack register */
+                if (esp >= 1u && m + 1 < nmops) {
+                    uint8_t nk = mop_kind[m + 1];
+                    if ((nk == O_ADD || nk == O_SUB || nk == O_MUL) &&
+                        src_slot < ZR_JIT_REG_SLOTS && ((uint32_t)nvars + esp - 1u) < ZR_JIT_REG_SLOTS) {
+                        uint8_t sop = (nk == O_ADD) ? 0x58 : (nk == O_SUB) ? 0x5C : 0x59;
+                        jemit_sse2_rr(&em, 0xF2, sop,
+                                      (uint8_t)(2u + (uint32_t)nvars + esp - 1u),
+                                      (uint8_t)(2u + src_slot));
+                        m++;
+                        continue;
+                    }
+                }
+                uint32_t dst_slot = (uint32_t)nvars + esp;
+                if (src_slot < ZR_JIT_REG_SLOTS && dst_slot < ZR_JIT_REG_SLOTS) {
+                    jemit_sse2_rr(&em, 0xF2, 0x10, (uint8_t)(2u + dst_slot), (uint8_t)(2u + src_slot));
+                } else {
+                    jemit_load_slot_xmm_ex(&em, 0, src_slot, true);
+                    jemit_store_slot_xmm_ex(&em, dst_slot, 0, true);
+                }
+                esp++;
+            } else if (k == O_STORE) {
+                esp--;
+                uint32_t src_slot = (uint32_t)nvars + esp;
+                uint32_t dst_slot = (uint32_t)mop_idx[m];
+                if (src_slot < ZR_JIT_REG_SLOTS && dst_slot < ZR_JIT_REG_SLOTS) {
+                    jemit_sse2_rr(&em, 0xF2, 0x10, (uint8_t)(2u + dst_slot), (uint8_t)(2u + src_slot));
+                } else {
+                    jemit_load_slot_xmm_ex(&em, 0, src_slot, true);
+                    jemit_store_slot_xmm_ex(&em, dst_slot, 0, true);
+                }
+            } else if (k == O_ADD || k == O_SUB || k == O_MUL || k == O_DIV) {
+                esp--;
+                uint32_t a_slot = (uint32_t)nvars + esp - 1u;
+                uint32_t b_slot = (uint32_t)nvars + esp;
+                if (k == O_DIV) {
+                    uint8_t rb = 1;
+                    if (b_slot < ZR_JIT_REG_SLOTS) rb = (uint8_t)(2u + b_slot);
+                    else jemit_load_slot_xmm_ex(&em, 1, b_slot, true);
+                    static const uint8_t z0[4] = { 0x66, 0x0F, 0x57, 0xC0 }; /* xorpd xmm0, xmm0 */
+                    jemit_bytes(&em, z0, 4);
+                    jemit_sse2_rr(&em, 0x66, 0x2E, rb, 0); /* ucomisd rb, xmm0 */
+                    jemit_u8(&em, 0x7A); jemit_u8(&em, 0x06); /* jp +6 */
+                    jemit_u8(&em, 0x0F); jemit_u8(&em, 0x84);
+                    jpush_reloc(&relocs, &reloc_len, &reloc_cap, em.len, 0, 3);
+                    jemit_i32(&em, 0);
+                }
+                uint8_t sop = (k == O_ADD) ? 0x58 : (k == O_SUB) ? 0x5C : (k == O_MUL) ? 0x59 : 0x5E;
+                if (a_slot < ZR_JIT_REG_SLOTS && b_slot < ZR_JIT_REG_SLOTS) {
+                    jemit_sse2_rr(&em, 0xF2, sop, (uint8_t)(2u + a_slot), (uint8_t)(2u + b_slot));
+                } else {
+                    jemit_load_slot_xmm_ex(&em, 0, a_slot, true);
+                    jemit_load_slot_xmm_ex(&em, 1, b_slot, true);
+                    jemit_sse2_rr(&em, 0xF2, sop, 0, 1);
+                    jemit_store_slot_xmm_ex(&em, a_slot, 0, true);
+                }
+            } else if (k == O_MOD) {
+                esp--;
+                uint32_t a_slot = (uint32_t)nvars + esp - 1u;
+                uint32_t b_slot = (uint32_t)nvars + esp;
+                jemit_load_slot_xmm_ex(&em, 1, b_slot, true);
+                static const uint8_t mz[8] = { 0x66, 0x0F, 0x57, 0xC0, 0x66, 0x0F, 0x2E, 0xC8 };
+                jemit_bytes(&em, mz, 8);
+                jemit_u8(&em, 0x0F); jemit_u8(&em, 0x84);
+                jpush_reloc(&relocs, &reloc_len, &reloc_cap, em.len, 0, 3);
+                jemit_i32(&em, 0);
+                jemit_load_slot_xmm_ex(&em, 0, a_slot, true);
+                static const uint8_t me[19] = {
+                    0x66, 0x48, 0x0F, 0x7E, 0xC0,
+                    0x48, 0xC1, 0xE8, 0x34,
+                    0x25, 0xFF, 0x07, 0x00, 0x00,
+                    0x3D, 0x33, 0x04, 0x00, 0x00
+                };
+                jemit_bytes(&em, me, 19);
+                jemit_u8(&em, 0x0F); jemit_u8(&em, 0x83);
+                jpush_reloc(&relocs, &reloc_len, &reloc_cap, em.len, 0, 3);
+                jemit_i32(&em, 0);
+                static const uint8_t md[4] = { 0xF2, 0x0F, 0x5E, 0xC1 };
+                jemit_bytes(&em, md, 4);
+                jemit_bytes(&em, me, 19);
+                jemit_u8(&em, 0x0F); jemit_u8(&em, 0x83);
+                jpush_reloc(&relocs, &reloc_len, &reloc_cap, em.len, 0, 3);
+                jemit_i32(&em, 0);
+                static const uint8_t mt[14] = {
+                    0xF2, 0x48, 0x0F, 0x2C, 0xC0,
+                    0xF2, 0x48, 0x0F, 0x2A, 0xC0,
+                    0xF2, 0x0F, 0x59, 0xC8
+                };
+                jemit_bytes(&em, mt, 14);
+                jemit_load_slot_xmm_ex(&em, 0, a_slot, true);
+                jemit_sse2_rr(&em, 0xF2, 0x5C, 0, 1);
+                jemit_store_slot_xmm_ex(&em, a_slot, 0, true);
+            } else if (k == O_NEG) {
+                uint32_t a_slot = (uint32_t)nvars + esp - 1u;
+                jemit_load_slot_xmm_ex(&em, 0, a_slot, true);
+                jemit_u8(&em, 0x48); jemit_u8(&em, 0xB8); jemit_u64(&em, 0x8000000000000000ULL);
+                static const uint8_t nt[9] = { 0x66, 0x48, 0x0F, 0x6E, 0xC8, 0x66, 0x0F, 0x57, 0xC1 };
+                jemit_bytes(&em, nt, 9);
+                jemit_store_slot_xmm_ex(&em, a_slot, 0, true);
+            } else if (k == O_POP) {
+                esp--;
+            } else if (k == O_PEEK) {
+                uint32_t src_slot = (uint32_t)nvars + (uint32_t)mop_idx[m];
+                uint32_t dst_slot = (uint32_t)nvars + esp;
+                if (src_slot < ZR_JIT_REG_SLOTS && dst_slot < ZR_JIT_REG_SLOTS) {
+                    jemit_sse2_rr(&em, 0xF2, 0x10, (uint8_t)(2u + dst_slot), (uint8_t)(2u + src_slot));
+                } else {
+                    jemit_load_slot_xmm_ex(&em, 0, src_slot, true);
+                    jemit_store_slot_xmm_ex(&em, dst_slot, 0, true);
+                }
+                esp++;
+            } else if (k == O_POKE) {
+                esp--;
+                uint32_t src_slot = (uint32_t)nvars + esp;
+                uint32_t dst_slot = (uint32_t)nvars + (uint32_t)mop_idx[m];
+                if (src_slot < ZR_JIT_REG_SLOTS && dst_slot < ZR_JIT_REG_SLOTS) {
+                    jemit_sse2_rr(&em, 0xF2, 0x10, (uint8_t)(2u + dst_slot), (uint8_t)(2u + src_slot));
+                } else {
+                    jemit_load_slot_xmm_ex(&em, 0, src_slot, true);
+                    jemit_store_slot_xmm_ex(&em, dst_slot, 0, true);
+                }
+            }
+        }
+
+        /* Back-edge: dec r11d ; jnz loop_head ; check *exited_ptr */
+        static const uint8_t dec_r11[3] = { 0x41, 0xFF, 0xCB };
+        jemit_bytes(&em, dec_r11, 3);
+        jemit_u8(&em, 0x0F); jemit_u8(&em, 0x85);
+        jpush_reloc(&relocs, &reloc_len, &reloc_cap, em.len, 0, 1);
+        jemit_i32(&em, 0);
+        static const uint8_t chk_exit[4] = { 0x41, 0x80, 0x3A, 0x00 };
+        jemit_bytes(&em, chk_exit, 4);
+        jemit_u8(&em, 0x0F); jemit_u8(&em, 0x85);
+        jpush_reloc(&relocs, &reloc_len, &reloc_cap, em.len, 0, 2);
+        jemit_i32(&em, 0);
+        jemit_bytes(&em, init_cnt, 6);
+        jemit_u8(&em, 0xE9);
+        jpush_reloc(&relocs, &reloc_len, &reloc_cap, em.len, 0, 1);
+        jemit_i32(&em, 0);
+
+        /* Normal loop exit: flush slots 0..nvars-1 to [r8 + v*8] and return 0 */
+        size_t loop_exit_off = em.len;
+        for (int v = 0; v < nvars; v++) {
+            jemit_load_slot_xmm_ex(&em, 0, (uint32_t)v, true);
+            jemit_u8(&em, 0xF2); jemit_u8(&em, 0x41); jemit_u8(&em, 0x0F);
+            jemit_u8(&em, 0x11); jemit_u8(&em, 0x80);
+            jemit_i32(&em, (int32_t)((uint32_t)v * 8u));
+        }
+        static const uint8_t ret0[2] = { 0x31, 0xC0 };
+        jemit_bytes(&em, ret0, 2);
+        if (frame_bytes == 0) {
+            static const uint8_t ep0[2] = { 0x5D, 0xC3 };
+            jemit_bytes(&em, ep0, 2);
+        } else {
+            static const uint8_t ep1[5] = { 0x48, 0x89, 0xEC, 0x5D, 0xC3 };
+            jemit_bytes(&em, ep1, 5);
+        }
+
+        /* Bailout: leave regs[] untouched and return 1 */
+        size_t bailout_off = em.len;
+        static const uint8_t ret1[5] = { 0xB8, 0x01, 0x00, 0x00, 0x00 };
+        jemit_bytes(&em, ret1, 5);
+        if (frame_bytes == 0) {
+            static const uint8_t ep0[2] = { 0x5D, 0xC3 };
+            jemit_bytes(&em, ep0, 2);
+        } else {
+            static const uint8_t ep1[5] = { 0x48, 0x89, 0xEC, 0x5D, 0xC3 };
+            jemit_bytes(&em, ep1, 5);
+        }
+
+        while ((em.len & 7u) != 0) jemit_u8(&em, 0xCC);
+        size_t cpool_off = em.len;
+        for (uint32_t ci = 0; ci < cpool_len; ci++) jemit_u64(&em, cpool[ci]);
+
+        for (size_t r = 0; r < reloc_len; r++) {
+            size_t pos = relocs[r].disp_pos;
+            size_t tgt = (relocs[r].kind == 1) ? loop_head_off :
+                         (relocs[r].kind == 2) ? loop_exit_off :
+                         (relocs[r].kind == 3) ? bailout_off :
+                         (cpool_off + (size_t)relocs[r].target_ip * 8u);
+            jpatch_i32(em.buf, pos, (int32_t)((int64_t)tgt - (int64_t)(pos + 4u)));
+        }
+#undef OSR_CPOOL_IDX
+
+        size_t alloc_sz = 0;
+        void *exec_mem = zr_jit_alloc_wx(em.buf, em.len, &alloc_sz);
+        free(em.buf);
+        free(relocs);
+        if (!exec_mem) return -1;
+
+        uint32_t slot = (zr_osr_jit_cache_rr++) % ZR_OSR_JIT_CACHE_SZ;
+        if (zr_osr_jit_cache[slot].code) {
+#ifdef _WIN32
+            VirtualFree(zr_osr_jit_cache[slot].code, 0, MEM_RELEASE);
+#else
+            if (zr_osr_jit_cache[slot].code_bytes > 0) {
+                munmap(zr_osr_jit_cache[slot].code, zr_osr_jit_cache[slot].code_bytes);
+            }
+#endif
+        }
+        zr_osr_jit_cache[slot].fn = fn;
+        zr_osr_jit_cache[slot].head_ip = head_ip;
+        zr_osr_jit_cache[slot].jump_ip = jump_ip;
+        zr_osr_jit_cache[slot].code = exec_mem;
+        zr_osr_jit_cache[slot].code_bytes = alloc_sz;
+        memcpy(&zr_osr_jit_cache[slot].entry, &exec_mem, sizeof(ZrOsrJitLoopFn));
+        entry = zr_osr_jit_cache[slot].entry;
+    }
+
+    uint8_t exit_flag = vm->exited ? 1u : 0u;
+    int rc = entry(regs, &exit_flag);
+    return (rc == 0) ? 1 : -1;
 }
 
 #elif (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__wasi__)
@@ -1252,6 +2015,18 @@ static bool zr_jit_compile_func(PbVM *vm, PbFunc *fn) {
 }
 
 #endif /* x86_64 / ARM64 W^X JIT */
+
+#if !((defined(__x86_64__) || defined(_M_X64)) && !defined(__wasi__))
+static int zr_osr_jit_run(PbVM *vm, PbFunc *fn, uint32_t head_ip, uint32_t jump_ip,
+                          uint8_t cmp_op, int lhs_var, bool rhs_is_const, double rhs_const, int rhs_var,
+                          int nvars, const uint8_t *mop_kind, const int *mop_idx, const double *mop_imm,
+                          int nmops, double *regs) {
+    (void)vm; (void)fn; (void)head_ip; (void)jump_ip;
+    (void)cmp_op; (void)lhs_var; (void)rhs_is_const; (void)rhs_const; (void)rhs_var;
+    (void)nvars; (void)mop_kind; (void)mop_idx; (void)mop_imm; (void)nmops; (void)regs;
+    return -1;
+}
+#endif
 
 #include "zr_jit_arm64.h"
 

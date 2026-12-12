@@ -156,6 +156,11 @@ typedef struct {
     char     chars[];
 } PbStr;
 
+static inline uint64_t pb_str_hash(const PbStr *s) {
+    if (ZR_LIKELY(s->hash != 0ULL)) return s->hash;
+    return (((PbStr *)s)->hash = zr_fnv1a(s->chars, s->len));
+}
+
 typedef struct {
     PbObj    obj;
     PbValue *items;
@@ -176,6 +181,15 @@ static inline ZrSharedBacking *zr_shared_backing_new(uint8_t kind, size_t byte_l
     bk->kind = kind;
     bk->byte_len = byte_len;
     bk->raw = zr_xcalloc(byte_len ? byte_len : 1, 1);
+    return bk;
+}
+
+static inline ZrSharedBacking *zr_shared_backing_new_uninit(uint8_t kind, size_t byte_len) {
+    ZrSharedBacking *bk = (ZrSharedBacking *)zr_xmalloc(sizeof(ZrSharedBacking));
+    bk->refcount = 1;
+    bk->kind = kind;
+    bk->byte_len = byte_len;
+    bk->raw = zr_xmalloc(byte_len ? byte_len : 1);
     return bk;
 }
 
@@ -238,9 +252,10 @@ typedef struct {
 } PbStructBuf;
 
 typedef struct {
-    PbStr  *key;
-    PbValue val;
-    bool    active;
+    PbStr   *key;
+    PbValue  val;
+    bool     active;
+    uint32_t key_hash32; /* packed into existing tail padding (0 extra bytes!) */
 } PbMapEntry;
 
 typedef struct {
@@ -254,6 +269,7 @@ typedef struct {
     size_t      cap;      /* entries capacity */
     int32_t    *buckets;  /* open-addressing hash table: -1 empty, -2 tombstone, >=0 index */
     size_t      bcap;     /* power-of-2 bucket count */
+    uint64_t    def_epoch; /* bumped on new key insert or delete (validates builtin IC) */
 } PbMap;
 
 typedef struct {
@@ -313,6 +329,11 @@ typedef struct {
     void        *jit_code;
     size_t       jit_code_bytes;
     ZrJitEntryFn jit_fn;
+    /* Tier-2 JIT OSR loop-header entries (for single-call hot loops) */
+    uint32_t      jit_osr_count;
+    uint32_t     *jit_osr_ips;
+    uint32_t     *jit_osr_sps;
+    ZrJitEntryFn *jit_osr_fns;
     /* Hotspot profiler counters */
     uint64_t     prof_calls;
     uint64_t     prof_self_ns;
@@ -671,6 +692,10 @@ static void zr_populate_polyglot_globals(PbVM *vm, PbMap *target_globals, const 
 static void zr_peephole_optimize_func(PbFunc *fn);
 static bool zr_jit_compile_func(PbVM *vm, PbFunc *fn);
 static void zr_jit_free_code(PbFunc *fn);
+static int  zr_osr_jit_run(PbVM *vm, PbFunc *fn, uint32_t head_ip, uint32_t jump_ip,
+                           uint8_t cmp_op, int lhs_var, bool rhs_is_const, double rhs_const, int rhs_var,
+                           int nvars, const uint8_t *mop_kind, const int *mop_idx, const double *mop_imm,
+                           int nmops, double *regs);
 static void zr_ffi_gc_mark_roots(PbVM *vm);
 static void zr_ffi_gc_mark_nursery_roots(PbVM *vm);
 static void zr_ffi_cleanup_vm(PbVM *vm);
@@ -980,12 +1005,34 @@ static void *vm_alloc_obj(PbVM *vm, size_t sz, PbObjType type) {
     return o;
 }
 
+static void *vm_alloc_obj_uninit(PbVM *vm, size_t sz, PbObjType type) {
+    PbObj *o = (PbObj *)zr_xmalloc(sz);
+    o->type = type;
+    o->marked = 0;
+    o->frozen = 0;
+    o->gc_rem = 0;
+    o->tracked_bytes = sz;
+    if (vm->nursery_enabled && vm->gc_inhibit == 0 && type != OBJ_FUNC && type != OBJ_MODULE) {
+        o->gc_gen = 0;
+        o->next = vm->nursery_objects;
+        vm->nursery_objects = o;
+        vm->nursery_bytes += sz;
+    } else {
+        o->gc_gen = 1;
+        o->next = vm->objects;
+        vm->objects = o;
+    }
+    vm->obj_count++;
+    vm->live_bytes += sz;
+    return o;
+}
+
 static PbStr *pb_str_new(PbVM *vm, const char *chars, size_t len) {
-    PbStr *s = (PbStr *)vm_alloc_obj(vm, sizeof(PbStr) + len + 1, OBJ_STR);
+    PbStr *s = (PbStr *)vm_alloc_obj_uninit(vm, sizeof(PbStr) + len + 1, OBJ_STR);
     if (len > 0 && chars) memcpy(s->chars, chars, len);
     s->chars[len] = '\0';
     s->len = len;
-    s->hash = zr_fnv1a(s->chars, len);
+    s->hash = 0ULL; /* lazy FNV-1a computed on first hash lookup */
     vm->string_allocs++;
     return s;
 }
@@ -1036,6 +1083,26 @@ static PbF64Buf *pb_f64buf_new(PbVM *vm, size_t len, bool shared) {
         b->backing = NULL;
         b->data = (double *)zr_xcalloc(b->cap, sizeof(double));
     }
+    vm->live_bytes += blen;
+    if (b->obj.gc_gen == 0) vm->nursery_bytes += blen;
+    b->obj.tracked_bytes += blen;
+    return b;
+}
+
+static PbF64Buf *pb_f64buf_new_uninit(PbVM *vm, size_t len, bool shared) {
+    PbF64Buf *b = (PbF64Buf *)vm_alloc_obj_uninit(vm, sizeof(PbF64Buf), OBJ_F64BUF);
+    b->len = len;
+    b->cap = len ? len : 1;
+    b->shared = shared;
+    size_t blen = b->cap * sizeof(double);
+    if (shared) {
+        b->backing = zr_shared_backing_new_uninit(2, blen);
+        b->data = (double *)b->backing->raw;
+    } else {
+        b->backing = NULL;
+        b->data = (double *)zr_xmalloc(blen);
+    }
+    if (len == 0) b->data[0] = 0.0;
     vm->live_bytes += blen;
     if (b->obj.gc_gen == 0) vm->nursery_bytes += blen;
     b->obj.tracked_bytes += blen;
@@ -1137,7 +1204,9 @@ static void pb_map_rebuild_buckets(PbVM *vm, PbMap *m, size_t new_bcap) {
     size_t mask = new_bcap - 1;
     for (size_t i = 0; i < m->used; i++) {
         if (!m->entries[i].active) continue;
-        size_t slot = (size_t)m->entries[i].key->hash & mask;
+        uint64_t kh = pb_str_hash(m->entries[i].key);
+        m->entries[i].key_hash32 = (uint32_t)kh;
+        size_t slot = (size_t)kh & mask;
         while (m->buckets[slot] >= 0) slot = (slot + 1) & mask;
         m->buckets[slot] = (int32_t)i;
     }
@@ -1145,6 +1214,7 @@ static void pb_map_rebuild_buckets(PbVM *vm, PbMap *m, size_t new_bcap) {
 
 static int32_t pb_map_find_entry_idx(const PbMap *m, const char *key, size_t klen, uint64_t hash) {
     if (!m || m->len == 0 || m->bcap == 0) return -1;
+    uint32_t h32 = (uint32_t)hash;
     size_t mask = m->bcap - 1;
     size_t slot = (size_t)hash & mask;
     for (size_t probes = 0; probes < m->bcap; probes++) {
@@ -1152,8 +1222,30 @@ static int32_t pb_map_find_entry_idx(const PbMap *m, const char *key, size_t kle
         if (idx == -1) return -1;
         if (idx >= 0) {
             const PbMapEntry *e = &m->entries[idx];
-            if (e->active && e->key->hash == hash && e->key->len == klen &&
-                memcmp(e->key->chars, key, klen) == 0) {
+            if (e->active && e->key_hash32 == h32 && e->key->len == klen &&
+                e->key->hash == hash && memcmp(e->key->chars, key, klen) == 0) {
+                return idx;
+            }
+        }
+        slot = (slot + 1) & mask;
+    }
+    return -1;
+}
+
+static int32_t pb_map_find_entry_idx_str(const PbMap *m, const PbStr *key) {
+    if (!m || m->len == 0 || m->bcap == 0) return -1;
+    uint64_t hash = pb_str_hash(key);
+    uint32_t h32 = (uint32_t)hash;
+    size_t mask = m->bcap - 1;
+    size_t slot = (size_t)hash & mask;
+    for (size_t probes = 0; probes < m->bcap; probes++) {
+        int32_t idx = m->buckets[slot];
+        if (idx == -1) return -1;
+        if (idx >= 0) {
+            const PbMapEntry *e = &m->entries[idx];
+            if (e->active && (e->key == key ||
+                (e->key_hash32 == h32 && e->key->len == key->len &&
+                 e->key->hash == hash && memcmp(e->key->chars, key->chars, key->len) == 0))) {
                 return idx;
             }
         }
@@ -1170,7 +1262,10 @@ static bool pb_map_get_raw(const PbMap *m, const char *key, size_t klen, uint64_
 }
 
 static inline bool pb_map_get(const PbMap *m, const PbStr *key, PbValue *out) {
-    return pb_map_get_raw(m, key->chars, key->len, key->hash, out);
+    int32_t idx = pb_map_find_entry_idx_str(m, key);
+    if (idx < 0) return false;
+    if (out) *out = m->entries[idx].val;
+    return true;
 }
 
 static inline bool pb_map_get_cstr(const PbMap *m, const char *cstr, PbValue *out) {
@@ -1183,8 +1278,10 @@ static int32_t pb_map_set_idx(PbVM *vm, PbMap *m, PbStr *key, PbValue val) {
         size_t nb = m->bcap ? m->bcap * 2 : 16;
         pb_map_rebuild_buckets(vm, m, nb);
     }
+    uint64_t kh = pb_str_hash(key);
+    uint32_t kh32 = (uint32_t)kh;
     size_t mask = m->bcap - 1;
-    size_t slot = (size_t)key->hash & mask;
+    size_t slot = (size_t)kh & mask;
     ssize_t first_tomb = -1;
     for (;;) {
         int32_t idx = m->buckets[slot];
@@ -1206,8 +1303,10 @@ static int32_t pb_map_set_idx(PbVM *vm, PbMap *m, PbStr *key, PbValue val) {
             m->entries[eidx].key = key;
             m->entries[eidx].val = val;
             m->entries[eidx].active = true;
+            m->entries[eidx].key_hash32 = kh32;
             m->buckets[target_slot] = (int32_t)eidx;
             m->len++;
+            m->def_epoch++;
             vm_write_barrier_obj(vm, (PbObj *)m, (PbObj *)key);
             vm_write_barrier(vm, (PbObj *)m, val);
             return (int32_t)eidx;
@@ -1215,8 +1314,9 @@ static int32_t pb_map_set_idx(PbVM *vm, PbMap *m, PbStr *key, PbValue val) {
             if (first_tomb < 0) first_tomb = (ssize_t)slot;
         } else {
             PbMapEntry *e = &m->entries[idx];
-            if (e->active && e->key->hash == key->hash && e->key->len == key->len &&
-                memcmp(e->key->chars, key->chars, key->len) == 0) {
+            if (e->active && (e->key == key ||
+                (e->key_hash32 == kh32 && e->key->len == key->len &&
+                 e->key->hash == kh && memcmp(e->key->chars, key->chars, key->len) == 0))) {
                 e->val = val;
                 vm_write_barrier(vm, (PbObj *)m, val);
                 return idx;
@@ -1241,20 +1341,24 @@ static inline void pb_map_set_cstr(PbVM *vm, PbMap *m, const char *k, PbValue va
 
 static bool pb_map_delete(PbMap *m, const PbStr *key, PbValue *removed_out) {
     if (!m || m->len == 0 || m->bcap == 0) return false;
+    uint64_t kh = pb_str_hash(key);
+    uint32_t kh32 = (uint32_t)kh;
     size_t mask = m->bcap - 1;
-    size_t slot = (size_t)key->hash & mask;
+    size_t slot = (size_t)kh & mask;
     for (size_t probes = 0; probes < m->bcap; probes++) {
         int32_t idx = m->buckets[slot];
         if (idx == -1) return false;
         if (idx >= 0) {
             PbMapEntry *e = &m->entries[idx];
-            if (e->active && e->key->hash == key->hash && e->key->len == key->len &&
-                memcmp(e->key->chars, key->chars, key->len) == 0) {
+            if (e->active && (e->key == key ||
+                (e->key_hash32 == kh32 && e->key->len == key->len &&
+                 e->key->hash == kh && memcmp(e->key->chars, key->chars, key->len) == 0))) {
                 if (removed_out) *removed_out = e->val;
                 e->active = false;
                 e->val = val_nil();
                 m->buckets[slot] = -2;
                 m->len--;
+                m->def_epoch++;
                 return true;
             }
         }
@@ -1357,21 +1461,41 @@ static PbModule *pb_module_new(PbVM *vm, const char *name, const char *path) {
 
 /* ---- Value Formatting & Equality ---- */
 
+static inline size_t zr_i64_to_buf(int64_t v, char out[32]) {
+    char rev[24];
+    size_t n = 0;
+    bool neg = (v < 0);
+    uint64_t uv = neg ? (uint64_t)(-(v + 1)) + 1ULL : (uint64_t)v;
+    do {
+        rev[n++] = (char)('0' + (uv % 10ULL));
+        uv /= 10ULL;
+    } while (uv > 0ULL);
+    size_t pos = 0;
+    if (neg) out[pos++] = '-';
+    while (n > 0) out[pos++] = rev[--n];
+    out[pos] = '\0';
+    return pos;
+}
+
 static void zr_format_number(ZrBuf *b, double n) {
     if (isnan(n)) {
-        zr_buf_append_cstr(b, "NaN");
+        zr_buf_append(b, "NaN", 3);
         return;
     }
     if (isinf(n)) {
-        zr_buf_append_cstr(b, signbit(n) ? "-inf" : "inf");
+        if (signbit(n)) zr_buf_append(b, "-inf", 4);
+        else zr_buf_append(b, "inf", 3);
         return;
     }
     if (n == 0.0) {
-        zr_buf_append_cstr(b, signbit(n) ? "-0" : "0");
+        if (signbit(n)) zr_buf_append(b, "-0", 2);
+        else zr_buf_append(b, "0", 1);
         return;
     }
     if (floor(n) == n && fabs(n) <= 9007199254740992.0) {
-        zr_buf_printf(b, "%" PRId64, (int64_t)n);
+        char ib[32];
+        size_t il = zr_i64_to_buf((int64_t)n, ib);
+        zr_buf_append(b, ib, il);
         return;
     }
     char tmp[64];
@@ -1496,6 +1620,23 @@ static char *vm_value_to_cstr(PbVM *vm, PbValue v, size_t *out_len) {
 
 static PbStr *vm_value_to_pbstr(PbVM *vm, PbValue v) {
     if (is_obj_type(v, OBJ_STR)) return AS_STR(v);
+    if (v.tag == VAL_NUM) {
+        double n = v.as.num;
+        if (n == 0.0) return signbit(n) ? pb_str_new(vm, "-0", 2) : pb_str_new(vm, "0", 1);
+        if (floor(n) == n && fabs(n) <= 9007199254740992.0) {
+            char ib[32];
+            size_t il = zr_i64_to_buf((int64_t)n, ib);
+            return pb_str_new(vm, ib, il);
+        }
+        if (isnan(n)) return pb_str_new(vm, "NaN", 3);
+        if (isinf(n)) return signbit(n) ? pb_str_new(vm, "-inf", 4) : pb_str_new(vm, "inf", 3);
+        char tmp[64];
+        int l = snprintf(tmp, sizeof(tmp), "%.15g", n);
+        if (strtod(tmp, NULL) != n) l = snprintf(tmp, sizeof(tmp), "%.17g", n);
+        return pb_str_new(vm, tmp, (l > 0) ? (size_t)l : strlen(tmp));
+    }
+    if (v.tag == VAL_BOOL) return v.as.b ? pb_str_new(vm, "true", 4) : pb_str_new(vm, "false", 5);
+    if (v.tag == VAL_NIL)  return pb_str_new(vm, "nil", 3);
     size_t len = 0;
     char *s = vm_value_to_cstr(vm, v, &len);
     PbStr *res = pb_str_new(vm, s, len);
@@ -1545,7 +1686,9 @@ static bool val_equal(PbValue a, PbValue b) {
             if (a.as.obj->type != b.as.obj->type) return false;
             if (a.as.obj->type == OBJ_STR) {
                 PbStr *sa = AS_STR(a), *sb = AS_STR(b);
-                return sa->hash == sb->hash && sa->len == sb->len && memcmp(sa->chars, sb->chars, sa->len) == 0;
+                if (sa->len != sb->len) return false;
+                if (sa->hash != 0ULL && sb->hash != 0ULL && sa->hash != sb->hash) return false;
+                return memcmp(sa->chars, sb->chars, sa->len) == 0;
             }
             if (a.as.obj->type == OBJ_BYTES) {
                 PbBytes *ba = AS_BYTES(a), *bb = AS_BYTES(b);
@@ -2542,7 +2685,7 @@ static int zr_osr_bind_var(PbVM *vm, CallFrame *frame, PbFunc *fn, PbMap *gmap,
     for (int i = 0; i < *nvars; i++) {
         if (vkinds[i] == k && vargs[i] == arg) return i;
     }
-    if (*nvars >= 8) return -1;
+    if (*nvars >= 16) return -1;
     PbValue *vp = NULL;
     if (!is_global) {
         size_t s = frame->base + 1u + (size_t)arg;
@@ -2551,7 +2694,7 @@ static int zr_osr_bind_var(PbVM *vm, CallFrame *frame, PbFunc *fn, PbMap *gmap,
     } else {
         if (arg >= fn->const_len || !is_obj_type(fn->consts[arg], OBJ_STR)) return -1;
         PbStr *nm = AS_STR(fn->consts[arg]);
-        int32_t eidx = pb_map_find_entry_idx(gmap, nm->chars, nm->len, nm->hash);
+        int32_t eidx = pb_map_find_entry_idx_str(gmap, nm);
         if (eidx < 0) return -1;
         vp = &gmap->entries[eidx].val;
     }
@@ -2589,9 +2732,9 @@ static bool zr_try_osr_numeric_loop(PbVM *vm, CallFrame *frame, PbFunc *fn,
     }
 
     PbMap *gmap = vm_frame_globals(vm, frame);
-    PbValue *vptrs[8];
-    uint8_t vkinds[8];
-    uint32_t vargs[8];
+    PbValue *vptrs[16];
+    uint8_t vkinds[16];
+    uint32_t vargs[16];
     int nvars = 0;
 
     int lhs_var = zr_osr_bind_var(vm, frame, fn, gmap, h0 == OP_GET_GLOBAL,
@@ -2612,29 +2755,47 @@ static bool zr_try_osr_numeric_loop(PbVM *vm, CallFrame *frame, PbFunc *fn,
     }
 
     /* Decode body [head_ip + 5 .. jump_ip - 1] into register micro-ops */
-    enum { MOP_CONST = 0, MOP_LOAD = 1, MOP_STORE = 2, MOP_ADD = 3, MOP_SUB = 4, MOP_MUL = 5, MOP_POP = 6 };
-    uint8_t mop_kind[32];
-    int mop_idx[32];
-    double mop_imm[32];
+    enum {
+        MOP_CONST = 0, MOP_LOAD = 1, MOP_STORE = 2,
+        MOP_ADD = 3, MOP_SUB = 4, MOP_MUL = 5,
+        MOP_DIV = 6, MOP_MOD = 7, MOP_NEG = 8, MOP_POP = 9,
+        MOP_PEEK = 10, MOP_POKE = 11
+    };
+    uint8_t mop_kind[64];
+    int mop_idx[64];
+    double mop_imm[64];
     int nmops = 0;
     int sp_delta = 0;
-    uint8_t written_mask = 0;
+    uint16_t written_mask = 0;
+    bool has_div_mod = false;
 
     for (uint32_t ip = head_ip + 5u; ip < jump_ip; ip++) {
-        if (nmops >= 32) return false;
+        if (nmops >= 64) return false;
         uint8_t op = zr_orig_op_at(fn, ip);
         uint32_t arg = fn->code[ip].arg;
-        /* Reject any internal jump target that lands inside the loop */
         if (op == OP_CONSTANT) {
             if (arg >= fn->const_len || fn->consts[arg].tag != VAL_NUM || fn->consts[arg].taint != 0) return false;
-            if (sp_delta >= 8) return false;
+            if (sp_delta >= 16) return false;
             mop_kind[nmops] = MOP_CONST;
             mop_imm[nmops] = fn->consts[arg].as.num;
             mop_idx[nmops] = 0;
             nmops++;
             sp_delta++;
         } else if (op == OP_GET_LOCAL || op == OP_GET_GLOBAL) {
-            if (sp_delta >= 8) return false;
+            if (sp_delta >= 16) return false;
+            if (op == OP_GET_LOCAL) {
+                size_t s = frame->base + 1u + (size_t)arg;
+                if (s >= vm->sp) {
+                    size_t rel = s - vm->sp;
+                    if (rel >= (size_t)sp_delta) return false;
+                    mop_kind[nmops] = MOP_PEEK;
+                    mop_idx[nmops] = (int)rel;
+                    mop_imm[nmops] = 0.0;
+                    nmops++;
+                    sp_delta++;
+                    continue;
+                }
+            }
             int vi = zr_osr_bind_var(vm, frame, fn, gmap, op == OP_GET_GLOBAL, arg, vptrs, vkinds, vargs, &nvars);
             if (vi < 0) return false;
             mop_kind[nmops] = MOP_LOAD;
@@ -2644,26 +2805,44 @@ static bool zr_try_osr_numeric_loop(PbVM *vm, CallFrame *frame, PbFunc *fn,
             sp_delta++;
         } else if (op == OP_SET_LOCAL || op == OP_SET_GLOBAL) {
             if (sp_delta < 1) return false;
+            if (op == OP_SET_LOCAL) {
+                size_t s = frame->base + 1u + (size_t)arg;
+                if (s >= vm->sp) {
+                    size_t rel = s - vm->sp;
+                    if (rel >= (size_t)(sp_delta - 1)) return false;
+                    mop_kind[nmops] = MOP_POKE;
+                    mop_idx[nmops] = (int)rel;
+                    mop_imm[nmops] = 0.0;
+                    nmops++;
+                    sp_delta--;
+                    continue;
+                }
+            }
             int vi = zr_osr_bind_var(vm, frame, fn, gmap, op == OP_SET_GLOBAL, arg, vptrs, vkinds, vargs, &nvars);
             if (vi < 0) return false;
             mop_kind[nmops] = MOP_STORE;
             mop_idx[nmops] = vi;
             mop_imm[nmops] = 0.0;
             nmops++;
-            written_mask |= (uint8_t)(1u << vi);
-            if (op == OP_SET_LOCAL) {
-                sp_delta--;
-            } else {
-                /* Check whether OP_SET_GLOBAL pops in this VM: yes, zr_vm_core.h:2599 vm_pop(vm)! */
-                sp_delta--;
-            }
-        } else if (op == OP_ADD || op == OP_SUB || op == OP_MUL) {
+            written_mask |= (uint16_t)(1u << vi);
+            sp_delta--;
+        } else if (op == OP_ADD || op == OP_SUB || op == OP_MUL || op == OP_DIV || op == OP_MOD) {
             if (sp_delta < 2) return false;
-            mop_kind[nmops] = (op == OP_ADD) ? MOP_ADD : (op == OP_SUB) ? MOP_SUB : MOP_MUL;
+            mop_kind[nmops] = (op == OP_ADD) ? MOP_ADD :
+                              (op == OP_SUB) ? MOP_SUB :
+                              (op == OP_MUL) ? MOP_MUL :
+                              (op == OP_DIV) ? MOP_DIV : MOP_MOD;
+            if (op == OP_DIV || op == OP_MOD) has_div_mod = true;
             mop_idx[nmops] = 0;
             mop_imm[nmops] = 0.0;
             nmops++;
             sp_delta--;
+        } else if (op == OP_NEGATE) {
+            if (sp_delta < 1) return false;
+            mop_kind[nmops] = MOP_NEG;
+            mop_idx[nmops] = 0;
+            mop_imm[nmops] = 0.0;
+            nmops++;
         } else if (op == OP_POP) {
             if (sp_delta < 1) return false;
             mop_kind[nmops] = MOP_POP;
@@ -2677,10 +2856,10 @@ static bool zr_try_osr_numeric_loop(PbVM *vm, CallFrame *frame, PbFunc *fn,
     }
     if (sp_delta != 0) return false;
 
-    double regs[8];
+    double regs[16];
     for (int i = 0; i < nvars; i++) regs[i] = vptrs[i]->as.num;
 
-    bool bound_invariant = rhs_is_const || ((written_mask & (uint8_t)(1u << rhs_var)) == 0);
+    bool bound_invariant = rhs_is_const || ((written_mask & (uint16_t)(1u << rhs_var)) == 0);
     double bound_val = rhs_is_const ? rhs_const : regs[rhs_var];
 
     /* Specialized SSE2 scalar register path 1: 4 micro-ops `v_lhs = v_lhs +/- const` */
@@ -2745,13 +2924,19 @@ static bool zr_try_osr_numeric_loop(PbVM *vm, CallFrame *frame, PbFunc *fn,
         }
     } else {
     generic_osr_eval:;
-        double estk[8];
+        if (zr_osr_jit_run(vm, fn, head_ip, jump_ip, h2, lhs_var, rhs_is_const, rhs_const, rhs_var,
+                           nvars, mop_kind, mop_idx, mop_imm, nmops, regs) == 1) {
+            goto osr_done;
+        }
+        double estk[16];
+        double iter_regs[16];
         while (!vm->exited) {
             double lv = regs[lhs_var];
             double rv = rhs_is_const ? rhs_const : regs[rhs_var];
             if (!zr_osr_cmp(h2, lv, rv)) break;
             uint32_t blk = 0;
             do {
+                if (has_div_mod) memcpy(iter_regs, regs, (size_t)nvars * sizeof(double));
                 int esp = 0;
                 for (int m = 0; m < nmops; m++) {
                     switch (mop_kind[m]) {
@@ -2761,7 +2946,34 @@ static bool zr_try_osr_numeric_loop(PbVM *vm, CallFrame *frame, PbFunc *fn,
                         case MOP_ADD:   esp--; estk[esp - 1] += estk[esp]; break;
                         case MOP_SUB:   esp--; estk[esp - 1] -= estk[esp]; break;
                         case MOP_MUL:   esp--; estk[esp - 1] *= estk[esp]; break;
+                        case MOP_DIV: {
+                            double d = estk[--esp];
+                            if (ZR_UNLIKELY(d == 0.0)) {
+                                for (int i = 0; i < nvars; i++) vptrs[i]->as.num = iter_regs[i];
+                                return false;
+                            }
+                            estk[esp - 1] /= d;
+                            break;
+                        }
+                        case MOP_MOD: {
+                            double b = estk[--esp];
+                            double a = estk[esp - 1];
+                            if (ZR_UNLIKELY(b == 0.0)) {
+                                for (int i = 0; i < nvars; i++) vptrs[i]->as.num = iter_regs[i];
+                                return false;
+                            }
+                            double q = a / b;
+                            if (ZR_LIKELY(fabs(a) < 4503599627370496.0 && fabs(q) < 4503599627370496.0)) {
+                                estk[esp - 1] = a - (double)(int64_t)q * b;
+                            } else {
+                                estk[esp - 1] = fmod(a, b);
+                            }
+                            break;
+                        }
+                        case MOP_NEG:   estk[esp - 1] = -estk[esp - 1]; break;
                         case MOP_POP:   esp--; break;
+                        case MOP_PEEK:  estk[esp++] = estk[mop_idx[m]]; break;
+                        case MOP_POKE:  estk[mop_idx[m]] = estk[--esp]; break;
                     }
                 }
                 lv = regs[lhs_var];
@@ -2770,11 +2982,68 @@ static bool zr_try_osr_numeric_loop(PbVM *vm, CallFrame *frame, PbFunc *fn,
         }
     }
 
+    osr_done:;
     for (int i = 0; i < nvars; i++) vptrs[i]->as.num = regs[i];
     if (!vm->exited) {
         vm_push(vm, val_bool(false));
         frame->ip = jump_ip + 1u;
     }
+    return true;
+}
+
+/* Tier-2 Native JIT OSR entry for hot single-call numeric loops (e.g. Collatz) */
+static bool zr_try_jit_osr_enter(PbVM *vm, CallFrame *frame, PbFunc *fn, uint32_t head_ip) {
+    if (!fn || !fn->jit_fn || fn->jit_osr_count == 0 || frame->defer_len != 0) return false;
+    size_t cur_idx = vm->frame_count - 1;
+    for (size_t h = 0; h < vm->handler_count; h++) {
+        if (vm->handlers[h].frame_idx == cur_idx) return false;
+    }
+    int oi = -1;
+    for (uint32_t i = 0; i < fn->jit_osr_count; i++) {
+        if (fn->jit_osr_ips[i] == head_ip) { oi = (int)i; break; }
+    }
+    if (oi < 0) return false;
+
+    PbClosure *cl = frame->closure;
+    if (fn->jit_self_kind == 1) {
+        PbMap *gmap = cl->module ? cl->module->globals : vm->globals;
+        PbValue gv;
+        if (fn->jit_self_arg >= fn->const_len || !is_obj_type(fn->consts[fn->jit_self_arg], OBJ_STR) ||
+            !pb_map_get(gmap, AS_STR(fn->consts[fn->jit_self_arg]), &gv) ||
+            !is_obj_type(gv, OBJ_CLOSURE) || AS_CLOSURE(gv)->fn != fn) {
+            return false;
+        }
+    } else if (fn->jit_self_kind == 2) {
+        if (cl->upvalue_count < 1 || !cl->upvalues[0]) return false;
+        PbUpvalue *uv0 = cl->upvalues[0];
+        PbValue uvv = uv0->is_open ? vm->stack[uv0->stack_idx] : uv0->closed;
+        if (!is_obj_type(uvv, OBJ_CLOSURE) || AS_CLOSURE(uvv)->fn != fn) return false;
+    }
+
+    size_t sp_cnt = vm->sp - (frame->base + 1u);
+    if (sp_cnt != (size_t)fn->jit_osr_sps[oi] || sp_cnt > 64u) return false;
+
+    double jslots[64];
+    for (size_t k = 0; k < sp_cnt; k++) {
+        PbValue sv = vm->stack[frame->base + 1u + k];
+        if (sv.taint != 0) return false;
+        if (sv.tag == VAL_NUM) jslots[k] = sv.as.num;
+        else if (sv.tag == VAL_BOOL) jslots[k] = sv.as.b ? 1.0 : 0.0;
+        else return false;
+    }
+
+    int bailout = 0;
+    double jres = fn->jit_osr_fns[oi](jslots, &bailout);
+    if (bailout != 0) return false;
+
+    vm->jit_invocations++;
+    PbValue ret = fn->jit_ret_bool ? val_bool(jres != 0.0) : val_num(jres);
+    vm_prof_exit_frame(vm, frame, cur_idx);
+    vm_close_upvalues_from(vm, frame->base + 1u);
+    size_t base = frame->base;
+    vm->frame_count--;
+    vm->sp = base;
+    vm_push(vm, ret);
     return true;
 }
 
@@ -3109,7 +3378,7 @@ next_iter:;
             if (ZR_UNLIKELY(vm->cov_enabled)) goto fallback_get_global;
             PbStr *name = AS_STR(fn->consts[ins->arg]);
             PbMap *gmap = vm_frame_globals(vm, frame);
-            if (gmap->bcap > 0 && ins->ic_bcap == gmap->bcap && (size_t)ins->ic_slot < gmap->used) {
+            if (gmap->bcap > 0 && ins->ic_bcap == gmap->bcap && ins->ic_slot >= 0 && (size_t)ins->ic_slot < gmap->used) {
                 PbMapEntry *e = &gmap->entries[ins->ic_slot];
                 if (e->active && e->key == name && e->val.tag == VAL_NUM) {
                     double d = fn->consts[ins->arg2].as.num;
@@ -3118,7 +3387,7 @@ next_iter:;
                     ZR_DISPATCH();
                 }
             }
-            int32_t idx = pb_map_find_entry_idx(gmap, name->chars, name->len, name->hash);
+            int32_t idx = pb_map_find_entry_idx_str(gmap, name);
             if (idx >= 0 && gmap->entries[idx].val.tag == VAL_NUM) {
                 ins->ic_bcap = gmap->bcap;
                 ins->ic_slot = idx;
@@ -3134,11 +3403,11 @@ next_iter:;
             PbStr *name = AS_STR(fn->consts[ins->arg]);
             PbMap *gmap = vm_frame_globals(vm, frame);
             PbMapEntry *hit = NULL;
-            if (gmap->bcap > 0 && ins->ic_bcap == gmap->bcap && (size_t)ins->ic_slot < gmap->used) {
+            if (gmap->bcap > 0 && ins->ic_bcap == gmap->bcap && ins->ic_slot >= 0 && (size_t)ins->ic_slot < gmap->used) {
                 PbMapEntry *e = &gmap->entries[ins->ic_slot];
                 if (e->active && e->key == name && e->val.tag == VAL_NUM) hit = e;
             } else {
-                int32_t idx = pb_map_find_entry_idx(gmap, name->chars, name->len, name->hash);
+                int32_t idx = pb_map_find_entry_idx_str(gmap, name);
                 if (idx >= 0 && gmap->entries[idx].val.tag == VAL_NUM) {
                     ins->ic_bcap = gmap->bcap;
                     ins->ic_slot = idx;
@@ -3192,16 +3461,22 @@ next_iter:;
                 RUNTIME_ERR("invalid global name constant");
             PbStr *name = AS_STR(fn->consts[ins->arg]);
             PbMap *gmap = vm_frame_globals(vm, frame);
-            if (gmap->bcap > 0 && ins->ic_bcap == gmap->bcap && (size_t)ins->ic_slot < gmap->used) {
+            if (ins->ic_slot <= -2) {
+                size_t etag = (size_t)(gmap->def_epoch ^ ((uint64_t)(uintptr_t)gmap >> 3));
+                if (ins->ic_bcap == etag) {
+                    vm_push(vm, val_builtin((uint32_t)(-(ins->ic_slot + 2))));
+                    ZR_DISPATCH();
+                }
+            } else if (gmap->bcap > 0 && ins->ic_bcap == gmap->bcap && ins->ic_slot >= 0 && (size_t)ins->ic_slot < gmap->used) {
                 PbMapEntry *e = &gmap->entries[ins->ic_slot];
                 if (e->active && (e->key == name ||
-                    (e->key->hash == name->hash && e->key->len == name->len &&
+                    (e->key->len == name->len && pb_str_hash(e->key) == pb_str_hash(name) &&
                      memcmp(e->key->chars, name->chars, name->len) == 0))) {
                     vm_push(vm, e->val);
                     ZR_DISPATCH();
                 }
             }
-            int32_t eidx = pb_map_find_entry_idx(gmap, name->chars, name->len, name->hash);
+            int32_t eidx = pb_map_find_entry_idx_str(gmap, name);
             if (eidx >= 0) {
                 ins->ic_bcap = gmap->bcap;
                 ins->ic_slot = eidx;
@@ -3209,6 +3484,10 @@ next_iter:;
             } else {
                 PbValue val;
                 if (pb_map_get(vm->builtins, name, &val)) {
+                    if (val.tag == VAL_BUILTIN && ins->op == OP_GET_GLOBAL) {
+                        ins->ic_slot = -(int32_t)val.as.builtin_id - 2;
+                        ins->ic_bcap = (size_t)(gmap->def_epoch ^ ((uint64_t)(uintptr_t)gmap >> 3));
+                    }
                     vm_push(vm, val);
                 } else {
                     const char *hint = zr_find_closest_ident(vm, gmap, name->chars, name->len);
@@ -3227,17 +3506,17 @@ next_iter:;
             PbStr *name = AS_STR(fn->consts[ins->arg]);
             PbValue val = vm_pop(vm);
             PbMap *gmap = vm_frame_globals(vm, frame);
-            if (gmap->bcap > 0 && ins->ic_bcap == gmap->bcap && (size_t)ins->ic_slot < gmap->used) {
+            if (gmap->bcap > 0 && ins->ic_bcap == gmap->bcap && ins->ic_slot >= 0 && (size_t)ins->ic_slot < gmap->used) {
                 PbMapEntry *e = &gmap->entries[ins->ic_slot];
                 if (e->active && (e->key == name ||
-                    (e->key->hash == name->hash && e->key->len == name->len &&
+                    (e->key->len == name->len && pb_str_hash(e->key) == pb_str_hash(name) &&
                      memcmp(e->key->chars, name->chars, name->len) == 0))) {
                     e->val = val;
                     vm_write_barrier(vm, (PbObj *)gmap, val);
                     ZR_DISPATCH();
                 }
             }
-            int32_t eidx = pb_map_find_entry_idx(gmap, name->chars, name->len, name->hash);
+            int32_t eidx = pb_map_find_entry_idx_str(gmap, name);
             if (eidx < 0) {
                 const char *hint = zr_find_closest_ident(vm, gmap, name->chars, name->len);
                 if (hint) {
@@ -3364,12 +3643,12 @@ next_iter:;
                 vm_push_root(vm, a);
                 vm_push_root(vm, b);
                 size_t nlen = sa->len + sb->len;
-                PbStr *res = (PbStr *)vm_alloc_obj(vm, sizeof(PbStr) + nlen + 1, OBJ_STR);
+                PbStr *res = (PbStr *)vm_alloc_obj_uninit(vm, sizeof(PbStr) + nlen + 1, OBJ_STR);
                 if (sa->len > 0) memcpy(res->chars, sa->chars, sa->len);
                 if (sb->len > 0) memcpy(res->chars + sa->len, sb->chars, sb->len);
                 res->chars[nlen] = '\0';
                 res->len = nlen;
-                res->hash = zr_fnv1a(res->chars, nlen);
+                res->hash = 0ULL;
                 vm->string_allocs++;
                 vm_pop_roots(vm, 2);
                 vm_push(vm, val_with_taint(val_obj(res), merged_taint));
@@ -3583,6 +3862,20 @@ next_iter:;
                     if (zr_try_osr_numeric_loop(vm, frame, fn, tgt, jump_ip)) {
                         ins->ic_slot = 0;
                         ZR_DISPATCH();
+                    }
+                    if (!fn->jit_attempted && !fn->is_vararg && !fn->is_async && fn->arity <= 8) {
+                        zr_maybe_tier2_jit(vm, fn);
+                    }
+                    if (fn->jit_fn != NULL && fn->jit_osr_count > 0) {
+                        if (zr_try_jit_osr_enter(vm, frame, fn, tgt)) {
+                            ins->ic_slot = 0;
+                            if (vm->frame_count <= stop_frame_depth) {
+                                if (out_ret) *out_ret = (vm->sp > 0) ? vm->stack[vm->sp - 1] : val_nil();
+                                return true;
+                            }
+                            ZR_RELOAD_FRAME();
+                            ZR_DISPATCH();
+                        }
                     }
                     ins->ic_slot = -1; /* mark non-OSR loop so we never re-scan */
                 }
@@ -3855,16 +4148,16 @@ next_iter:;
             }
             if (is_obj_type(obj_v, OBJ_MAP)) {
                 PbMap *m = AS_MAP(obj_v);
-                if (m->bcap > 0 && ins->ic_bcap == m->bcap && (size_t)ins->ic_slot < m->used) {
+                if (m->bcap > 0 && ins->ic_bcap == m->bcap && ins->ic_slot >= 0 && (size_t)ins->ic_slot < m->used) {
                     PbMapEntry *e = &m->entries[ins->ic_slot];
                     if (e->active && (e->key == attr ||
-                        (e->key->hash == attr->hash && e->key->len == attr->len &&
+                        (e->key->len == attr->len && pb_str_hash(e->key) == pb_str_hash(attr) &&
                          memcmp(e->key->chars, attr->chars, attr->len) == 0))) {
                         vm_push(vm, e->val);
                         ZR_DISPATCH();
                     }
                 }
-                int32_t eidx = pb_map_find_entry_idx(m, attr->chars, attr->len, attr->hash);
+                int32_t eidx = pb_map_find_entry_idx_str(m, attr);
                 if (eidx >= 0) {
                     ins->ic_bcap = m->bcap;
                     ins->ic_slot = eidx;
@@ -3882,16 +4175,16 @@ next_iter:;
             } else if (is_obj_type(obj_v, OBJ_MODULE)) {
                 PbModule *mod = AS_MODULE(obj_v);
                 PbMap *emap = mod->exports;
-                if (emap->bcap > 0 && ins->ic_bcap == emap->bcap && (size_t)ins->ic_slot < emap->used) {
+                if (emap->bcap > 0 && ins->ic_bcap == emap->bcap && ins->ic_slot >= 0 && (size_t)ins->ic_slot < emap->used) {
                     PbMapEntry *e = &emap->entries[ins->ic_slot];
                     if (e->active && (e->key == attr ||
-                        (e->key->hash == attr->hash && e->key->len == attr->len &&
+                        (e->key->len == attr->len && pb_str_hash(e->key) == pb_str_hash(attr) &&
                          memcmp(e->key->chars, attr->chars, attr->len) == 0))) {
                         vm_push(vm, e->val);
                         ZR_DISPATCH();
                     }
                 }
-                int32_t eidx = pb_map_find_entry_idx(emap, attr->chars, attr->len, attr->hash);
+                int32_t eidx = pb_map_find_entry_idx_str(emap, attr);
                 if (eidx >= 0) {
                     ins->ic_bcap = emap->bcap;
                     ins->ic_slot = eidx;
@@ -3920,10 +4213,10 @@ next_iter:;
                 RUNTIME_ERR("cannot mutate frozen map");
             }
             PbMap *m = AS_MAP(obj_v);
-            if (m->bcap > 0 && ins->ic_bcap == m->bcap && (size_t)ins->ic_slot < m->used) {
+            if (m->bcap > 0 && ins->ic_bcap == m->bcap && ins->ic_slot >= 0 && (size_t)ins->ic_slot < m->used) {
                 PbMapEntry *e = &m->entries[ins->ic_slot];
                 if (e->active && (e->key == attr ||
-                    (e->key->hash == attr->hash && e->key->len == attr->len &&
+                    (e->key->len == attr->len && pb_str_hash(e->key) == pb_str_hash(attr) &&
                      memcmp(e->key->chars, attr->chars, attr->len) == 0))) {
                     e->val = val;
                     vm_write_barrier(vm, (PbObj *)m, val);
@@ -4219,7 +4512,7 @@ static void vm_init(PbVM *vm) {
 
     vm->globals = pb_map_new(vm);
     vm->exports = pb_map_new(vm);
-    vm->builtins = pb_map_new(vm);
+    vm->builtins = pb_map_new_raw(vm, 640);
     vm->modules = pb_map_new(vm);
     vm->signal_handlers = pb_map_new(vm);
 
@@ -4338,7 +4631,7 @@ static inline void vm_format_value(PbValue v, ZrBuf *b) {
     }
 }
 
-static inline int pb_map_entry_cmp(const void *a, const void *b) {
+static int pb_map_entry_cmp(const void *a, const void *b) {
     const PbMapEntry *ea = *(const PbMapEntry *const *)a;
     const PbMapEntry *eb = *(const PbMapEntry *const *)b;
     return zr_cmp_pbstr_ptr(&ea->key, &eb->key);

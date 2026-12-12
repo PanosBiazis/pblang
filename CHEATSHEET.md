@@ -1,6 +1,6 @@
 # PBLang Cheat Sheet (for Humans & LLMs)
 
-> **Version:** `PBLang 5.24.0` · **File extension:** `.sapp` · **Zero external runtime dependencies**  
+> **Version:** `PBLang 5.25.0` · **File extension:** `.sapp` · **Zero external runtime dependencies**  
 > Designed as a single-page, high-signal reference so both **human developers** and **LLMs / AI coding agents** can write idiomatic, decoupled, compile-clean `.sapp` code on the first try.
 
 ---
@@ -162,35 +162,35 @@ Choose the **lightest tier** that solves your task so modules stay fast, auditab
 
 | Runtime / Layer | Source Location | Static / Linked Dependencies | Optional Lazy `dlopen` | Rust / Shell-Out |
 | :--- | :--- | :--- | :--- | :--- |
-| **Stage-3 Host Runtime (`pblang`)** | `runtime_stage3/` (Pure C99 host VM + JIT + CLI) | **ONLY `libc.so.6` + `libm.so.6`** (`ldd` verified) | OpenSSL, SQLite3, X11, FreeType, zlib, OpenCL (only loaded on demand when invoked) | **`0` Rust** (`0` `_ZN` symbols in active `pblang`), **`0` `system()` / `popen()`** |
-| **Stage-4 Native ELF64 (`sovereign_pure_runtime` + `codegen_x64`)** | `stdlib/devtools/sovereign_pure_runtime.sapp` · `stdlib/native/codegen_x64.sapp` | **`0` C, `0` Rust, `0` libc, `0` `.so`** (static x86-64 ELF64 using direct Linux syscalls + **hardware IEEE-754 `f64`/SSE2**!) | None (100% freestanding static ELF64) | **`0` Rust**, **`0` C**, **`0` external deps** |
+| **Stage-3 Host Runtime (`pblang`)** | `runtime_stage3/` (Pure C99 host VM + x64 JIT/OSR + AVX2/FMA/SHA-NI + CLI) | **ONLY `libc.so.6` + `libm.so.6`** (`ldd` verified) | OpenSSL, SQLite3, X11, FreeType, zlib, OpenCL (lazy `zr_ocl_get()` avoids ~90 MB cold RSS on CPU `hpc_gemm`) | **`0` Rust** (`0` `_ZN` symbols in active `pblang`), **`0` `system()` / `popen()`** |
+| **Stage-4 Native ELF64 (`sovereign_pure_runtime` + `codegen_x64`)** | `stdlib/devtools/sovereign_pure_runtime.sapp` · `stdlib/native/codegen_x64.sapp` | **`0` C, `0` Rust, `0` libc, `0` `.so`** (static x86-64 ELF64 using direct Linux syscalls + **Direct XMM `f64` Expression Lowering** & **Exact Signed Power-of-2 `/` & `%` Strength Reduction**) | None (100% freestanding static ELF64) | **`0` Rust**, **`0` C**, **`0` external deps** |
 | **Standard Library & `59+` CLI Tools** | `stdlib/`, `tools/` | **100% Pure `PBLang` (`.sapp`)** | None | **`0` Python, `0` Node.js, `0` Rust** |
 | **Legacy Rust Workspace** | `crates/` + `Cargo.toml` | Archived reference bootstrap workspace only (not used by active `pblang` binary or releases) | — | Reference only |
 
 ---
 
-## 6. Hardware-Near-Peak Optimization, Stage-4 Native `f64`/SSE2 & Multi-Core Recipes
+## 6. Hardware-Near-Peak Optimization, Stage-4 Direct XMM `f64` & Multi-Core Recipes
 
-### Zero-Copy SIMD `f64buf` (`hpc_gemm` & `f64buf_matvec`)
+### Zero-Copy SIMD `f64buf` (`hpc_gemm`, `f64buf_matvec`, `bitnet_matvec` & Runtime `SHA-NI`)
 
 ```pblang
 // Contiguous C-backed f64 buffers avoid boxed VM array overhead:
-//   - `hpc_gemm` achieves ~41.10 GFLOPS on 512x512 dense FP64 matmul
-//   - AVX2+FMA `f64buf_matvec` achieves ~12.64 GFLOPS on dense matrix-vector products
+//   - `hpc_gemm` achieves ~41.10 GFLOPS on 512x512 dense FP64 matmul (lazy OpenCL: 0 MB cold GPU RSS on CPU path)
+//   - Branchless AVX2+FMA `f64buf_*` & `bitnet_matvec` (mul=0), x64 JIT OP_MOD/OSR, and zero-alloc streaming SHA-NI `sha256`
 let a = f64buf_from_array([1.0, 2.0, 3.0, 4.0]);
 let b = f64buf_from_array([5.0, 6.0, 7.0, 8.0]);
 let c = hpc_gemm(a, b, 2, 2, 2);                   // 2x2 * 2x2 dense GEMM
 let y = f64buf_matvec(a, f64buf_from_array([1.0, 1.0]), 2, 2);
 ```
 
-### Stage-4 Native IEEE-754 `f64`/SSE2 Intrinsics (`stdlib:native/codegen_x64.sapp`)
+### Stage-4 Direct XMM `f64` Expression Lowering & Signed Power-of-2 Strength Reduction (`stdlib:native/codegen_x64.sapp`)
 
-When compiling standalone static zero-libc x86-64 ELF64 binaries via `codegen_x64.compile_fns(...)`, Stage-4 lowers 13 native IEEE-754 `f64` intrinsics directly to hardware SSE2 instructions (`cvtsi2sd`, `cvttsd2si`, `addsd`, `subsd`, `mulsd`, `divsd`, `sqrtsd`, `ucomisd`, sign-bit xor/and) — bit-packed in 64-bit registers with zero heap boxing:
+When compiling standalone static zero-libc x86-64 ELF64 binaries via `codegen_x64.compile_fns(...)`, Stage-4 fuses nested IEEE-754 `f64` expression trees directly inside SSE2 XMM registers (`xmm0..xmm7`) with full caller-saved spill safety around user calls, and lowers signed integer division/modulo by compile-time powers of 2 (`2, 4, 8, 16, ...`) into exact branchless shift/mask sequences without `idiv`:
 
 | Intrinsic | Hardware SSE2 Operation | Description |
 | :--- | :--- | :--- |
-| `f64_from_i64(n)` / `f64_to_i64(x)` | `cvtsi2sd` / `cvttsd2si` | Convert signed `i64` ↔ IEEE-754 `f64` bit pattern |
-| `f64_add(a, b)` / `f64_sub(a, b)` / `f64_mul(a, b)` / `f64_div(a, b)` | `addsd` / `subsd` / `mulsd` / `divsd` | Hardware double-precision arithmetic |
+| `f64_from_i64(n)` / `f64_to_i64(x)` | `cvtsi2sd` / `cvttsd2si` | Convert signed `i64` ↔ IEEE-754 `f64` (direct XMM register path) |
+| `f64_add(a, b)` / `f64_sub(a, b)` / `f64_mul(a, b)` / `f64_div(a, b)` | `addsd` / `subsd` / `mulsd` / `divsd` | Hardware double-precision arithmetic fused directly in XMM registers |
 | `f64_sqrt(a)` / `f64_fma(a, b, c)` | `sqrtsd` / `mulsd` + `addsd` | Hardware square root and fused multiply-add (`a * b + c`) |
 | `f64_neg(a)` / `f64_abs(a)` | Sign-bit `xor` / `and` | Branchless IEEE-754 negation and absolute value |
 | `f64_lt(a, b)` / `f64_le(a, b)` / `f64_eq(a, b)` | `ucomisd` (NaN-safe) | Ordered IEEE-754 comparisons returning `1` or `0` (`NaN` always returns `0`) |

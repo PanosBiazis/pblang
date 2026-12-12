@@ -235,6 +235,48 @@ static bool bi_f64buf_set(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     return true;
 }
 
+#if ZR_BUF_X86_64_AVX2
+static __attribute__((target("avx2,fma"))) double zr_f64_sum_avx2(const double *p, size_t n) {
+    __m256d acc0 = _mm256_setzero_pd();
+    __m256d acc1 = _mm256_setzero_pd();
+    size_t i = 0;
+    for (; i + 8u <= n; i += 8u) {
+        acc0 = _mm256_add_pd(acc0, _mm256_loadu_pd(p + i));
+        acc1 = _mm256_add_pd(acc1, _mm256_loadu_pd(p + i + 4u));
+    }
+    acc0 = _mm256_add_pd(acc0, acc1);
+    for (; i + 4u <= n; i += 4u) {
+        acc0 = _mm256_add_pd(acc0, _mm256_loadu_pd(p + i));
+    }
+    __m128d lo = _mm256_castpd256_pd128(acc0);
+    __m128d hi = _mm256_extractf128_pd(acc0, 1);
+    __m128d s2 = _mm_add_pd(lo, hi);
+    double total = _mm_cvtsd_f64(_mm_add_sd(s2, _mm_unpackhi_pd(s2, s2)));
+    for (; i < n; i++) total += p[i];
+    return total;
+}
+
+static __attribute__((target("avx2,fma"))) double zr_f64_dot_avx2(const double *pa, const double *pb, size_t n) {
+    __m256d acc0 = _mm256_setzero_pd();
+    __m256d acc1 = _mm256_setzero_pd();
+    size_t i = 0;
+    for (; i + 8u <= n; i += 8u) {
+        acc0 = _mm256_fmadd_pd(_mm256_loadu_pd(pa + i), _mm256_loadu_pd(pb + i), acc0);
+        acc1 = _mm256_fmadd_pd(_mm256_loadu_pd(pa + i + 4u), _mm256_loadu_pd(pb + i + 4u), acc1);
+    }
+    acc0 = _mm256_add_pd(acc0, acc1);
+    for (; i + 4u <= n; i += 4u) {
+        acc0 = _mm256_fmadd_pd(_mm256_loadu_pd(pa + i), _mm256_loadu_pd(pb + i), acc0);
+    }
+    __m128d lo = _mm256_castpd256_pd128(acc0);
+    __m128d hi = _mm256_extractf128_pd(acc0, 1);
+    __m128d s2 = _mm_add_pd(lo, hi);
+    double total = _mm_cvtsd_f64(_mm_add_sd(s2, _mm_unpackhi_pd(s2, s2)));
+    for (; i < n; i++) total += pa[i] * pb[i];
+    return total;
+}
+#endif
+
 static bool bi_f64buf_sum(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     if (argc != 1 || !IS_F64BUF(argv[0])) {
         return vm_error(vm, "f64buf_sum(buf) expects 1 f64buf");
@@ -242,6 +284,12 @@ static bool bi_f64buf_sum(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     PbF64Buf *b = AS_F64BUF(argv[0]);
     const double *p = b->data;
     size_t n = b->len;
+#if ZR_BUF_X86_64_AVX2
+    if (n >= 8u && zr_cpu_simd_level(NULL) >= ZR_SIMD_AVX2) {
+        *out = val_num(zr_f64_sum_avx2(p, n));
+        return true;
+    }
+#endif
     size_t i = 0;
     double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
     for (; i + 4 <= n; i += 4) {
@@ -268,6 +316,12 @@ static bool bi_f64buf_dot(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     const double *pa = a->data;
     const double *pb = b->data;
     size_t n = a->len;
+#if ZR_BUF_X86_64_AVX2
+    if (n >= 8u && zr_cpu_simd_level(NULL) >= ZR_SIMD_AVX2) {
+        *out = val_num(zr_f64_dot_avx2(pa, pb, n));
+        return true;
+    }
+#endif
     size_t i = 0;
     double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
     for (; i + 4 <= n; i += 4) {
@@ -467,6 +521,58 @@ static bool bi_f64buf_to_array(PbVM *vm, int argc, PbValue *argv, PbValue *out) 
     return true;
 }
 
+#if ZR_BUF_X86_64_AVX2
+static __attribute__((target("avx2,fma"))) void zr_f64_binop_avx2(const double *pa, const double *pb, double *po, size_t n, int op_kind) {
+    size_t i = 0;
+    if (op_kind == 0) {
+        for (; i + 8u <= n; i += 8u) {
+            _mm256_storeu_pd(po + i,      _mm256_add_pd(_mm256_loadu_pd(pa + i),      _mm256_loadu_pd(pb + i)));
+            _mm256_storeu_pd(po + i + 4u, _mm256_add_pd(_mm256_loadu_pd(pa + i + 4u), _mm256_loadu_pd(pb + i + 4u)));
+        }
+        for (; i + 4u <= n; i += 4u) _mm256_storeu_pd(po + i, _mm256_add_pd(_mm256_loadu_pd(pa + i), _mm256_loadu_pd(pb + i)));
+        for (; i < n; i++) po[i] = pa[i] + pb[i];
+    } else if (op_kind == 1) {
+        for (; i + 8u <= n; i += 8u) {
+            _mm256_storeu_pd(po + i,      _mm256_sub_pd(_mm256_loadu_pd(pa + i),      _mm256_loadu_pd(pb + i)));
+            _mm256_storeu_pd(po + i + 4u, _mm256_sub_pd(_mm256_loadu_pd(pa + i + 4u), _mm256_loadu_pd(pb + i + 4u)));
+        }
+        for (; i + 4u <= n; i += 4u) _mm256_storeu_pd(po + i, _mm256_sub_pd(_mm256_loadu_pd(pa + i), _mm256_loadu_pd(pb + i)));
+        for (; i < n; i++) po[i] = pa[i] - pb[i];
+    } else {
+        for (; i + 8u <= n; i += 8u) {
+            _mm256_storeu_pd(po + i,      _mm256_mul_pd(_mm256_loadu_pd(pa + i),      _mm256_loadu_pd(pb + i)));
+            _mm256_storeu_pd(po + i + 4u, _mm256_mul_pd(_mm256_loadu_pd(pa + i + 4u), _mm256_loadu_pd(pb + i + 4u)));
+        }
+        for (; i + 4u <= n; i += 4u) _mm256_storeu_pd(po + i, _mm256_mul_pd(_mm256_loadu_pd(pa + i), _mm256_loadu_pd(pb + i)));
+        for (; i < n; i++) po[i] = pa[i] * pb[i];
+    }
+}
+
+static __attribute__((target("avx2,fma"))) void zr_f64_scale_avx2(const double *pa, double s, double *po, size_t n) {
+    __m256d vs = _mm256_set1_pd(s);
+    size_t i = 0;
+    for (; i + 8u <= n; i += 8u) {
+        _mm256_storeu_pd(po + i,      _mm256_mul_pd(_mm256_loadu_pd(pa + i),      vs));
+        _mm256_storeu_pd(po + i + 4u, _mm256_mul_pd(_mm256_loadu_pd(pa + i + 4u), vs));
+    }
+    for (; i + 4u <= n; i += 4u) _mm256_storeu_pd(po + i, _mm256_mul_pd(_mm256_loadu_pd(pa + i), vs));
+    for (; i < n; i++) po[i] = pa[i] * s;
+}
+
+static __attribute__((target("avx2,fma"))) void zr_f64_axpy_avx2(const double *pa, const double *pb, double alpha, double *po, size_t n) {
+    __m256d va = _mm256_set1_pd(alpha);
+    size_t i = 0;
+    for (; i + 8u <= n; i += 8u) {
+        _mm256_storeu_pd(po + i,      _mm256_fmadd_pd(va, _mm256_loadu_pd(pb + i),      _mm256_loadu_pd(pa + i)));
+        _mm256_storeu_pd(po + i + 4u, _mm256_fmadd_pd(va, _mm256_loadu_pd(pb + i + 4u), _mm256_loadu_pd(pa + i + 4u)));
+    }
+    for (; i + 4u <= n; i += 4u) {
+        _mm256_storeu_pd(po + i, _mm256_fmadd_pd(va, _mm256_loadu_pd(pb + i), _mm256_loadu_pd(pa + i)));
+    }
+    for (; i < n; i++) po[i] = pa[i] + alpha * pb[i];
+}
+#endif
+
 static bool zr_f64buf_binop(PbVM *vm, int argc, PbValue *argv, int op_kind, const char *fn_name, PbValue *out) {
     if (argc != 2 || !IS_F64BUF(argv[0]) || !IS_F64BUF(argv[1])) {
         return vm_error(vm, "%s(a, b) expects 2 f64bufs", fn_name);
@@ -478,12 +584,21 @@ static bool zr_f64buf_binop(PbVM *vm, int argc, PbValue *argv, int op_kind, cons
     }
     vm_push_root(vm, argv[0]);
     vm_push_root(vm, argv[1]);
-    PbF64Buf *res = pb_f64buf_new(vm, a->len, true);
+    PbF64Buf *res = pb_f64buf_new_uninit(vm, a->len, true);
     a = AS_F64BUF(argv[0]);
     b = AS_F64BUF(argv[1]);
     const double *pa = a->data, *pb = b->data;
     double *po = res->data;
-    size_t n = a->len, i = 0;
+    size_t n = a->len;
+#if ZR_BUF_X86_64_AVX2
+    if (n >= 8u && zr_cpu_simd_level(NULL) >= ZR_SIMD_AVX2) {
+        zr_f64_binop_avx2(pa, pb, po, n, op_kind);
+        vm_pop_roots(vm, 2);
+        *out = val_obj(res);
+        return true;
+    }
+#endif
+    size_t i = 0;
     if (op_kind == 0) {
         for (; i + 4 <= n; i += 4) {
             po[i]     = pa[i]     + pb[i];
@@ -525,11 +640,20 @@ static bool bi_f64buf_scale(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     double s = argv[1].as.num;
     vm_push_root(vm, argv[0]);
     PbF64Buf *a = AS_F64BUF(argv[0]);
-    PbF64Buf *res = pb_f64buf_new(vm, a->len, true);
+    PbF64Buf *res = pb_f64buf_new_uninit(vm, a->len, true);
     a = AS_F64BUF(argv[0]);
     const double *pa = a->data;
     double *po = res->data;
-    size_t n = a->len, i = 0;
+    size_t n = a->len;
+#if ZR_BUF_X86_64_AVX2
+    if (n >= 8u && zr_cpu_simd_level(NULL) >= ZR_SIMD_AVX2) {
+        zr_f64_scale_avx2(pa, s, po, n);
+        vm_pop_roots(vm, 1);
+        *out = val_obj(res);
+        return true;
+    }
+#endif
+    size_t i = 0;
     for (; i + 4 <= n; i += 4) {
         po[i]     = pa[i]     * s;
         po[i + 1] = pa[i + 1] * s;
@@ -554,12 +678,21 @@ static bool bi_f64buf_axpy(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     double alpha = argv[2].as.num;
     vm_push_root(vm, argv[0]);
     vm_push_root(vm, argv[1]);
-    PbF64Buf *res = pb_f64buf_new(vm, a->len, true);
+    PbF64Buf *res = pb_f64buf_new_uninit(vm, a->len, true);
     a = AS_F64BUF(argv[0]);
     b = AS_F64BUF(argv[1]);
     const double *pa = a->data, *pb = b->data;
     double *po = res->data;
-    size_t n = a->len, i = 0;
+    size_t n = a->len;
+#if ZR_BUF_X86_64_AVX2
+    if (n >= 8u && zr_cpu_simd_level(NULL) >= ZR_SIMD_AVX2) {
+        zr_f64_axpy_avx2(pa, pb, alpha, po, n);
+        vm_pop_roots(vm, 2);
+        *out = val_obj(res);
+        return true;
+    }
+#endif
+    size_t i = 0;
     for (; i + 4 <= n; i += 4) {
         po[i]     = pa[i]     + alpha * pb[i];
         po[i + 1] = pa[i + 1] + alpha * pb[i + 1];
@@ -785,36 +918,12 @@ static void zr_matvec_rows_scalar(const double *pm, const double *px, double *po
     }
 }
 
-static bool zr_matvec_use_avx2_fma(void) {
-    static int cached = -1;
-    if (cached >= 0) return cached != 0;
+static inline bool zr_matvec_use_avx2_fma(void) {
 #if ZR_BUF_X86_64_AVX2
-    unsigned int a = 0, b = 0, c = 0, d = 0;
-    __asm__ __volatile__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0), "c"(0));
-    if (a < 7u) {
-        cached = 0;
-        return false;
-    }
-    __asm__ __volatile__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
-    bool has_fma     = (c & (1u << 12)) != 0;
-    bool has_osxsave = (c & (1u << 27)) != 0;
-    bool has_avx     = (c & (1u << 28)) != 0;
-    if (!has_fma || !has_osxsave || !has_avx) {
-        cached = 0;
-        return false;
-    }
-    unsigned int xcr0_lo = 0, xcr0_hi = 0;
-    __asm__ __volatile__(".byte 0x0f, 0x01, 0xd0" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
-    if ((xcr0_lo & 0x6u) != 0x6u) {
-        cached = 0;
-        return false;
-    }
-    __asm__ __volatile__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(7), "c"(0));
-    cached = ((b & (1u << 5)) != 0) ? 1 : 0;
+    return zr_cpu_simd_level(NULL) >= ZR_SIMD_AVX2;
 #else
-    cached = 0;
+    return false;
 #endif
-    return cached != 0;
 }
 
 typedef struct {
@@ -859,7 +968,7 @@ static bool bi_f64buf_matvec(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     }
     vm_push_root(vm, argv[0]);
     vm_push_root(vm, argv[3]);
-    PbF64Buf *res = pb_f64buf_new(vm, rows, true);
+    PbF64Buf *res = pb_f64buf_new_uninit(vm, rows, true);
     mat = AS_F64BUF(argv[0]);
     x = AS_F64BUF(argv[3]);
     const double *pm = mat->data;
@@ -1012,6 +1121,183 @@ static bool bi_bitnet_pack_ternary(PbVM *vm, int argc, PbValue *argv, PbValue *o
     return true;
 }
 
+static double  zr_bitnet_lut[256][4];
+static uint8_t zr_bitnet_pop_pos[256];
+static uint8_t zr_bitnet_pop_neg[256];
+static bool    zr_bitnet_lut_ready = false;
+
+static void zr_bitnet_init_lut(void) {
+    if (ZR_LIKELY(zr_bitnet_lut_ready)) return;
+    for (int b = 0; b < 256; b++) {
+        uint8_t pos = 0, neg = 0;
+        for (int k = 0; k < 4; k++) {
+            uint8_t t = (uint8_t)((b >> (k * 2)) & 3);
+            if (t == 1u) { zr_bitnet_lut[b][k] = 1.0; pos++; }
+            else if (t == 2u) { zr_bitnet_lut[b][k] = -1.0; neg++; }
+            else { zr_bitnet_lut[b][k] = 0.0; }
+        }
+        zr_bitnet_pop_pos[b] = pos;
+        zr_bitnet_pop_neg[b] = neg;
+    }
+    zr_bitnet_lut_ready = true;
+}
+
+static void zr_bitnet_rows_scalar(const uint8_t *pbytes, const double *x_ptr, double *y_buf,
+                                  size_t r0, size_t r1, size_t cols, double gamma,
+                                  uint64_t *out_adds, uint64_t *out_subs) {
+    uint64_t adds = 0, subs = 0;
+    for (size_t r = r0; r < r1; r++) {
+        double acc = 0.0;
+        size_t base = r * cols;
+        size_t c = 0;
+        while (c < cols && ((base + c) & 3u) != 0u) {
+            size_t idx = base + c;
+            uint8_t code = (pbytes[idx >> 2] >> ((idx & 3u) * 2u)) & 3u;
+            if (code == 1u) { acc += x_ptr[c]; adds++; }
+            else if (code == 2u) { acc -= x_ptr[c]; subs++; }
+            c++;
+        }
+        while (c + 4u <= cols) {
+            uint8_t byte = pbytes[(base + c) >> 2];
+            const double *w = zr_bitnet_lut[byte];
+            acc += w[0] * x_ptr[c] + w[1] * x_ptr[c + 1] + w[2] * x_ptr[c + 2] + w[3] * x_ptr[c + 3];
+            adds += zr_bitnet_pop_pos[byte];
+            subs += zr_bitnet_pop_neg[byte];
+            c += 4u;
+        }
+        for (; c < cols; c++) {
+            size_t idx = base + c;
+            uint8_t code = (pbytes[idx >> 2] >> ((idx & 3u) * 2u)) & 3u;
+            if (code == 1u) { acc += x_ptr[c]; adds++; }
+            else if (code == 2u) { acc -= x_ptr[c]; subs++; }
+        }
+        y_buf[r] = acc * gamma;
+    }
+    *out_adds = adds;
+    *out_subs = subs;
+}
+
+#if ZR_BUF_X86_64_AVX2
+static inline __attribute__((target("avx2,fma"))) double zr_bitnet_hsum256(__m256d v) {
+    __m128d lo = _mm256_castpd256_pd128(v);
+    __m128d hi = _mm256_extractf128_pd(v, 1);
+    __m128d s2 = _mm_add_pd(lo, hi);
+    return _mm_cvtsd_f64(_mm_add_sd(s2, _mm_unpackhi_pd(s2, s2)));
+}
+
+static __attribute__((target("avx2,fma"))) void zr_bitnet_rows_avx2_fma(
+    const uint8_t *pbytes, const double *x_ptr, double *y_buf,
+    size_t r0, size_t r1, size_t cols, double gamma,
+    uint64_t *out_adds, uint64_t *out_subs) {
+    uint64_t adds = 0, subs = 0;
+    size_t r = r0;
+    if ((cols & 3u) == 0u) {
+        size_t cbytes = cols >> 2;
+        for (; r + 4u <= r1; r += 4u) {
+            const uint8_t *p0 = pbytes + (r + 0u) * cbytes;
+            const uint8_t *p1 = pbytes + (r + 1u) * cbytes;
+            const uint8_t *p2 = pbytes + (r + 2u) * cbytes;
+            const uint8_t *p3 = pbytes + (r + 3u) * cbytes;
+            __m256d a0 = _mm256_setzero_pd();
+            __m256d a1 = _mm256_setzero_pd();
+            __m256d a2 = _mm256_setzero_pd();
+            __m256d a3 = _mm256_setzero_pd();
+            for (size_t cb = 0; cb < cbytes; cb++) {
+                __m256d vx = _mm256_loadu_pd(x_ptr + (cb << 2));
+                uint8_t b0 = p0[cb], b1 = p1[cb], b2 = p2[cb], b3 = p3[cb];
+                a0 = _mm256_fmadd_pd(_mm256_loadu_pd(zr_bitnet_lut[b0]), vx, a0);
+                a1 = _mm256_fmadd_pd(_mm256_loadu_pd(zr_bitnet_lut[b1]), vx, a1);
+                a2 = _mm256_fmadd_pd(_mm256_loadu_pd(zr_bitnet_lut[b2]), vx, a2);
+                a3 = _mm256_fmadd_pd(_mm256_loadu_pd(zr_bitnet_lut[b3]), vx, a3);
+                adds += (uint64_t)(zr_bitnet_pop_pos[b0] + zr_bitnet_pop_pos[b1] +
+                                   zr_bitnet_pop_pos[b2] + zr_bitnet_pop_pos[b3]);
+                subs += (uint64_t)(zr_bitnet_pop_neg[b0] + zr_bitnet_pop_neg[b1] +
+                                   zr_bitnet_pop_neg[b2] + zr_bitnet_pop_neg[b3]);
+            }
+            y_buf[r + 0u] = zr_bitnet_hsum256(a0) * gamma;
+            y_buf[r + 1u] = zr_bitnet_hsum256(a1) * gamma;
+            y_buf[r + 2u] = zr_bitnet_hsum256(a2) * gamma;
+            y_buf[r + 3u] = zr_bitnet_hsum256(a3) * gamma;
+        }
+        for (; r < r1; r++) {
+            const uint8_t *pr = pbytes + r * cbytes;
+            __m256d acc = _mm256_setzero_pd();
+            for (size_t cb = 0; cb < cbytes; cb++) {
+                uint8_t b = pr[cb];
+                acc = _mm256_fmadd_pd(_mm256_loadu_pd(zr_bitnet_lut[b]), _mm256_loadu_pd(x_ptr + (cb << 2)), acc);
+                adds += zr_bitnet_pop_pos[b];
+                subs += zr_bitnet_pop_neg[b];
+            }
+            y_buf[r] = zr_bitnet_hsum256(acc) * gamma;
+        }
+    } else {
+        for (; r < r1; r++) {
+            double tail_acc = 0.0;
+            size_t base = r * cols;
+            size_t c = 0;
+            while (c < cols && ((base + c) & 3u) != 0u) {
+                size_t idx = base + c;
+                uint8_t code = (pbytes[idx >> 2] >> ((idx & 3u) * 2u)) & 3u;
+                if (code == 1u) { tail_acc += x_ptr[c]; adds++; }
+                else if (code == 2u) { tail_acc -= x_ptr[c]; subs++; }
+                c++;
+            }
+            __m256d acc = _mm256_setzero_pd();
+            while (c + 4u <= cols) {
+                uint8_t b = pbytes[(base + c) >> 2];
+                acc = _mm256_fmadd_pd(_mm256_loadu_pd(zr_bitnet_lut[b]), _mm256_loadu_pd(x_ptr + c), acc);
+                adds += zr_bitnet_pop_pos[b];
+                subs += zr_bitnet_pop_neg[b];
+                c += 4u;
+            }
+            double total = tail_acc + zr_bitnet_hsum256(acc);
+            for (; c < cols; c++) {
+                size_t idx = base + c;
+                uint8_t code = (pbytes[idx >> 2] >> ((idx & 3u) * 2u)) & 3u;
+                if (code == 1u) { total += x_ptr[c]; adds++; }
+                else if (code == 2u) { total -= x_ptr[c]; subs++; }
+            }
+            y_buf[r] = total * gamma;
+        }
+    }
+    *out_adds = adds;
+    *out_subs = subs;
+}
+#endif
+
+typedef struct {
+    const uint8_t *pbytes;
+    const double  *x_ptr;
+    double        *y_buf;
+    size_t         rows;
+    size_t         cols;
+    double         gamma;
+    bool           use_avx2;
+    uint64_t       t_adds[64];
+    uint64_t       t_subs[64];
+} ZrBitNetCtx;
+
+static void zr_bitnet_matvec_worker(int tid, int nthreads, void *raw) {
+    ZrBitNetCtx *bc = (ZrBitNetCtx *)raw;
+    size_t r0 = ((size_t)tid * bc->rows) / (size_t)nthreads;
+    size_t r1 = ((size_t)(tid + 1) * bc->rows) / (size_t)nthreads;
+    uint64_t adds = 0, subs = 0;
+    if (r0 < r1) {
+#if ZR_BUF_X86_64_AVX2
+        if (bc->use_avx2) {
+            zr_bitnet_rows_avx2_fma(bc->pbytes, bc->x_ptr, bc->y_buf, r0, r1, bc->cols, bc->gamma, &adds, &subs);
+        } else
+#endif
+        {
+            zr_bitnet_rows_scalar(bc->pbytes, bc->x_ptr, bc->y_buf, r0, r1, bc->cols, bc->gamma, &adds, &subs);
+        }
+    }
+    if (tid >= 0 && tid < 64) {
+        bc->t_adds[tid] = adds;
+        bc->t_subs[tid] = subs;
+    }
+}
+
 static bool bi_bitnet_matvec(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     if (argc != 2 || !IS_MAP(argv[0]) || (!IS_ARRAY(argv[1]) && !IS_F64BUF(argv[1]))) {
         return vm_error(vm, "bitnet_matvec(packed_map, x) expects (map, array|f64buf)");
@@ -1067,54 +1353,44 @@ static bool bi_bitnet_matvec(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     double *heap_y = NULL;
     double *y_buf = (rows <= 512u) ? stack_y : (heap_y = (double *)zr_xmalloc((rows ? rows : 1u) * sizeof(double)));
 
+    zr_bitnet_init_lut();
     const uint8_t *pbytes = packed_obj->data;
+    bool use_avx2 = zr_matvec_use_avx2_fma();
     uint64_t add_ops = 0;
     uint64_t sub_ops = 0;
 
-    /* Pure zero-multiply ternary inner loop: ONLY additions and subtractions */
-    for (size_t r = 0; r < rows; r++) {
-        double acc = 0.0;
-        size_t base = r * cols;
-        size_t c = 0;
-        while (c < cols && ((base + c) & 3u) != 0u) {
-            size_t idx = base + c;
-            uint8_t code = (pbytes[idx >> 2] >> ((idx & 3u) * 2u)) & 3u;
-            if (code == 1u) { acc += x_ptr[c]; add_ops++; }
-            else if (code == 2u) { acc -= x_ptr[c]; sub_ops++; }
-            c++;
+    if (rows >= 32u && rows * cols >= 65536u) {
+        ZrBitNetCtx bctx;
+        bctx.pbytes = pbytes;
+        bctx.x_ptr = x_ptr;
+        bctx.y_buf = y_buf;
+        bctx.rows = rows;
+        bctx.cols = cols;
+        bctx.gamma = gamma;
+        bctx.use_avx2 = use_avx2;
+        int nthreads = zr_hpc_parallel_exec(0, zr_bitnet_matvec_worker, &bctx);
+        if (nthreads > 64) nthreads = 64;
+        for (int t = 0; t < nthreads; t++) {
+            add_ops += bctx.t_adds[t];
+            sub_ops += bctx.t_subs[t];
         }
-        while (c + 4u <= cols) {
-            uint8_t byte = pbytes[(base + c) >> 2];
-            if (byte != 0u) {
-                uint8_t t0 = byte & 3u;
-                uint8_t t1 = (byte >> 2) & 3u;
-                uint8_t t2 = (byte >> 4) & 3u;
-                uint8_t t3 = (byte >> 6) & 3u;
-                if (t0 == 1u) { acc += x_ptr[c];     add_ops++; }
-                else if (t0 == 2u) { acc -= x_ptr[c];     sub_ops++; }
-                if (t1 == 1u) { acc += x_ptr[c + 1]; add_ops++; }
-                else if (t1 == 2u) { acc -= x_ptr[c + 1]; sub_ops++; }
-                if (t2 == 1u) { acc += x_ptr[c + 2]; add_ops++; }
-                else if (t2 == 2u) { acc -= x_ptr[c + 2]; sub_ops++; }
-                if (t3 == 1u) { acc += x_ptr[c + 3]; add_ops++; }
-                else if (t3 == 2u) { acc -= x_ptr[c + 3]; sub_ops++; }
-            }
-            c += 4u;
+    } else {
+#if ZR_BUF_X86_64_AVX2
+        if (use_avx2) {
+            zr_bitnet_rows_avx2_fma(pbytes, x_ptr, y_buf, 0, rows, cols, gamma, &add_ops, &sub_ops);
+        } else
+#endif
+        {
+            zr_bitnet_rows_scalar(pbytes, x_ptr, y_buf, 0, rows, cols, gamma, &add_ops, &sub_ops);
         }
-        for (; c < cols; c++) {
-            size_t idx = base + c;
-            uint8_t code = (pbytes[idx >> 2] >> ((idx & 3u) * 2u)) & 3u;
-            if (code == 1u) { acc += x_ptr[c]; add_ops++; }
-            else if (code == 2u) { acc -= x_ptr[c]; sub_ops++; }
-        }
-        y_buf[r] = acc * gamma;
     }
 
     free(heap_x);
 
     PbArray *out_arr = pb_array_new(vm, rows);
     vm_push_root(vm, val_obj(out_arr));
-    for (size_t r = 0; r < rows; r++) pb_array_push(vm, out_arr, val_num(y_buf[r]));
+    for (size_t r = 0; r < rows; r++) out_arr->items[r] = val_num(y_buf[r]);
+    out_arr->len = rows;
     free(heap_y);
 
     PbMap *res = pb_map_new_raw(vm, 6);
