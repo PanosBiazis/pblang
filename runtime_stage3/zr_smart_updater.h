@@ -25,7 +25,7 @@
 #include <sys/stat.h>
 #endif
 
-#define ZR_SU_SEMVER "5.21.0"
+#define ZR_SU_SEMVER "5.22.0"
 static bool zr_su_json_extract_str(const char *json, const char *key, char *out, size_t cap);
 #define ZR_SU_MAX_ENTRIES 10000
 #define ZR_SU_MAX_BYTES   (256ULL * 1024ULL * 1024ULL)
