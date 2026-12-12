@@ -1,0 +1,1549 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/security/sovereign_realtime_shield_av.sapp — PBLang v5.19.0 Real-Time OS Shield AV
+// & Hardware-True Multi-Sensor Energy / Power Probe (100% Pure PBLang, 0 External Imports)
+//
+// Capabilities:
+//   1. 5-Layer Disk File & Recursive Directory Scanner (EICAR split test marker, YARA-lite
+//      dropper/reverse-shell/credential-theft/destructive rules, Shannon entropy 0..8 bits,
+//      magic-byte vs extension polyglot mismatch, Unicode BiDi Trojan-Source U+202E/U+2066)
+//      with SHA-256 result caching and clean >2 MB binary skip.
+//   2. Real-Time Linux /proc Process & /proc/net/tcp Socket Behavioral Auditor
+//      (deleted running binaries, /tmp or /dev/shm launches, reverse-shell cmdlines,
+//      active TCP LISTEN port decoding; honest userspace scope, kernel_lsm_hook: false).
+//   3. Quarantine Vault (isolate -> list -> fail-closed SHA-256 verified restore)
+//      & Incremental Directory Watcher (delta-only rescanning).
+//   4. Hardware-True Multi-Sensor Energy & Power Probe (RAPL_HW -> RAPL_MMIO_HW ->
+//      HW_BATTERY_POWER >= 0.5 W anti-trickle guard -> honest ESTIMATED fallback,
+//      with monotonic & <= 500 W anti-tamper guards).
+
+let REALTIME_SHIELD_VERSION = "5.19.0";
+let SHIELD_MAX_FILE_BYTES = 2097152;
+let HW_RAPL_MAX_WATTS = 500.0;
+let HW_BATTERY_MIN_UW = 500000.0;
+
+let _shield_scan_cache = map{};
+let _shield_q_seq = 0;
+
+// ============================================================================
+// Internal Zero-Dependency Helpers
+// ============================================================================
+
+fn _sh_eicar_marker() {
+    // Split harmless standard EICAR test string so static host scanners never false-positive.
+    let p1 = "X5O!P%@AP[4\\PZX54(P^)7CC)7}";
+    let p2 = "$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
+    return p1 + p2;
+}
+
+fn _sh_is_digits_only(s) {
+    if not is_string(s) or len(s) == 0 {
+        return false;
+    }
+    let bs = str_to_bytes(s);
+    let i = 0;
+    while i < len(bs) {
+        let c = bs[i];
+        if c < 48 or c > 57 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn _sh_parse_nonneg_int(raw) {
+    if not is_string(raw) {
+        return -1;
+    }
+    let s = str_trim(raw);
+    if len(s) == 0 {
+        return -1;
+    }
+    let bs = str_to_bytes(s);
+    let acc = 0.0;
+    let i = 0;
+    while i < len(bs) {
+        let c = bs[i];
+        if c < 48 or c > 57 {
+            return -1;
+        }
+        acc = acc * 10.0 + (c - 48);
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn _sh_hex_nibble(c) {
+    if c >= 48 and c <= 57 {
+        return c - 48;
+    }
+    if c >= 65 and c <= 70 {
+        return c - 55;
+    }
+    if c >= 97 and c <= 102 {
+        return c - 87;
+    }
+    return -1;
+}
+
+fn _sh_parse_hex_u32(hex_s) {
+    if not is_string(hex_s) or len(hex_s) == 0 {
+        return -1;
+    }
+    let bs = str_to_bytes(hex_s);
+    let acc = 0;
+    let i = 0;
+    while i < len(bs) {
+        let nib = _sh_hex_nibble(bs[i]);
+        if nib < 0 {
+            return -1;
+        }
+        acc = acc * 16 + nib;
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn _sh_decode_proc_ipv4(hex8) {
+    if not is_string(hex8) or len(hex8) != 8 {
+        return hex8;
+    }
+    let b3 = _sh_parse_hex_u32(str_slice(hex8, 0, 2));
+    let b2 = _sh_parse_hex_u32(str_slice(hex8, 2, 4));
+    let b1 = _sh_parse_hex_u32(str_slice(hex8, 4, 6));
+    let b0 = _sh_parse_hex_u32(str_slice(hex8, 6, 8));
+    if b0 < 0 or b1 < 0 or b2 < 0 or b3 < 0 {
+        return hex8;
+    }
+    return str(b0) + "." + str(b1) + "." + str(b2) + "." + str(b3);
+}
+
+fn _sh_file_ext_lower(name) {
+    if not is_string(name) {
+        return "";
+    }
+    let low = str_lower(path_basename(name));
+    let dot = str_last_index_of(low, ".");
+    if dot < 0 or dot == len(low) - 1 {
+        return "";
+    }
+    return str_slice(low, dot, len(low));
+}
+
+fn _sh_shannon_entropy(content_str) {
+    if not is_string(content_str) or len(content_str) == 0 {
+        return 0.0;
+    }
+    let bs = str_to_bytes(content_str);
+    let n = len(bs);
+    if n == 0 {
+        return 0.0;
+    }
+    let counts = [];
+    let i = 0;
+    while i < 256 {
+        push(counts, 0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < n {
+        let b = bs[i];
+        if b >= 0 and b < 256 {
+            counts[b] = counts[b] + 1;
+        }
+        i = i + 1;
+    }
+    let ent = 0.0;
+    let nf = n * 1.0;
+    i = 0;
+    while i < 256 {
+        let c = counts[i];
+        if c > 0 {
+            let p = (c * 1.0) / nf;
+            ent = ent - (p * num_log2(p));
+        }
+        i = i + 1;
+    }
+    if ent < 0.0 {
+        ent = 0.0;
+    }
+    if ent > 8.0 {
+        ent = 8.0;
+    }
+    return ent;
+}
+
+fn _sh_detect_magic_kind(bs) {
+    let n = len(bs);
+    if n >= 2 and bs[0] == 77 and bs[1] == 90 {
+        return "PE_MZ_EXECUTABLE";
+    }
+    if n >= 4 and bs[0] == 127 and bs[1] == 69 and bs[2] == 76 and bs[3] == 70 {
+        return "ELF_EXECUTABLE";
+    }
+    if n >= 4 {
+        let b0 = bs[0];
+        let b1 = bs[1];
+        let b2 = bs[2];
+        let b3 = bs[3];
+        if (b0 == 254 and b1 == 237 and b2 == 250 and (b3 == 206 or b3 == 207))
+            or ((b0 == 206 or b0 == 207) and b1 == 250 and b2 == 237 and b3 == 254) {
+            return "MACHO_EXECUTABLE";
+        }
+    }
+    if n >= 2 and bs[0] == 35 and bs[1] == 33 {
+        return "SHEBANG_SCRIPT";
+    }
+    return "NONE";
+}
+
+fn _sh_is_doc_or_media_ext(ext) {
+    return ext == ".jpg" or ext == ".jpeg" or ext == ".png" or ext == ".gif"
+        or ext == ".webp" or ext == ".bmp" or ext == ".pdf" or ext == ".txt"
+        or ext == ".csv" or ext == ".json" or ext == ".md" or ext == ".xml"
+        or ext == ".doc" or ext == ".docx" or ext == ".xls" or ext == ".xlsx";
+}
+
+fn _sh_count_bidi_trojan(bs) {
+    // Detect UTF-8 sequences for Unicode BiDi Trojan-Source (CVE-2021-42574):
+    // U+202A..U+202E -> 0xE2 0x80 0xAA..0xAE (226, 128, 170..174)
+    // U+2066..U+2069 -> 0xE2 0x81 0xA6..0xA9 (226, 129, 166..169)
+    let n = len(bs);
+    let hits = 0;
+    let i = 0;
+    while i + 2 < n {
+        if bs[i] == 226 {
+            let b1 = bs[i + 1];
+            let b2 = bs[i + 2];
+            if b1 == 128 and b2 >= 170 and b2 <= 174 {
+                hits = hits + 1;
+                i = i + 3;
+            } elif b1 == 129 and b2 >= 166 and b2 <= 169 {
+                hits = hits + 1;
+                i = i + 3;
+            } else {
+                i = i + 1;
+            }
+        } else {
+            i = i + 1;
+        }
+    }
+    return hits;
+}
+
+fn _sh_clean_cmdline_bytes(raw_str) {
+    if not is_string(raw_str) or len(raw_str) == 0 {
+        return "";
+    }
+    let bs = str_to_bytes(raw_str);
+    let out_b = [];
+    let i = 0;
+    while i < len(bs) {
+        let b = bs[i];
+        if b == 0 {
+            push(out_b, 32);
+        } elif b >= 32 and b <= 126 {
+            push(out_b, b);
+        } else {
+            push(out_b, 32);
+        }
+        i = i + 1;
+    }
+    return str_trim(bytes_to_str(out_b));
+}
+
+fn _sh_split_ws(line) {
+    let out = [];
+    let cur = "";
+    let bs = str_to_bytes(line);
+    let i = 0;
+    while i < len(bs) {
+        let c = bs[i];
+        if c == 32 or c == 9 or c == 13 or c == 10 {
+            if len(cur) > 0 {
+                push(out, cur);
+                cur = "";
+            }
+        } else {
+            cur = cur + str_from_char_code(c);
+        }
+        i = i + 1;
+    }
+    if len(cur) > 0 {
+        push(out, cur);
+    }
+    return out;
+}
+
+// ============================================================================
+// 1. 5-Layer Disk File & Recursive Directory Scanner
+// ============================================================================
+
+fn shield_cache_clear() {
+    _shield_scan_cache = map{};
+    return map{ ok: true, cleared: true };
+}
+
+fn shield_cache_stats() {
+    let ks = map_keys(_shield_scan_cache);
+    return map{ ok: true, entries: len(ks) };
+}
+
+fn shield_scan_content(name, content_str) {
+    if not is_string(name) or not is_string(content_str) {
+        return map{
+            ok: false,
+            error: "shield_scan_content expects (string name, string content_str)",
+            verdict: "ERROR",
+            risk_score: 0,
+            findings: []
+        };
+    }
+
+    let bs = str_to_bytes(content_str);
+    let digest = sha256(content_str);
+    let ent = _sh_shannon_entropy(content_str);
+    let findings = [];
+    let risk = 0;
+    let has_critical = false;
+
+    // Layer 1: Split harmless EICAR test signature
+    let eicar = _sh_eicar_marker();
+    if str_contains(content_str, eicar) {
+        has_critical = true;
+        risk = risk + 100;
+        push(findings, map{
+            layer: "SIGNATURE_EICAR",
+            rule: "EICAR_TEST_SIGNATURE",
+            severity: "CRITICAL",
+            weight: 100,
+            detail: "Matched standard harmless EICAR antivirus test marker"
+        });
+    }
+
+    // Layer 2: YARA-lite suspicious dropper / reverse-shell / credential-theft / destructive rules
+    let low = str_lower(content_str);
+    if str_contains(low, "bash -i >& /dev/tcp") or str_contains(low, "/dev/tcp/")
+        or str_contains(low, "nc -e ") or str_contains(low, "ncat -e ")
+        or str_contains(low, "mkfifo /tmp/") {
+        risk = risk + 80;
+        has_critical = true;
+        push(findings, map{
+            layer: "YARA_LITE",
+            rule: "REVERSE_SHELL_PATTERN",
+            severity: "CRITICAL",
+            weight: 80,
+            detail: "Matched interactive reverse-shell command pattern"
+        });
+    }
+
+    if (str_contains(low, "curl ") or str_contains(low, "wget "))
+        and (str_contains(low, "| sh") or str_contains(low, "|sh")
+            or str_contains(low, "| bash") or str_contains(low, "|bash")) {
+        risk = risk + 60;
+        push(findings, map{
+            layer: "YARA_LITE",
+            rule: "REMOTE_DROPPER_PIPE_EXEC",
+            severity: "HIGH",
+            weight: 60,
+            detail: "Matched remote download piped directly to shell interpreter"
+        });
+    }
+
+    if str_contains(low, "powershell -enc") or str_contains(low, "invoke-expression")
+        or str_contains(low, "certutil -urlcache") {
+        risk = risk + 55;
+        push(findings, map{
+            layer: "YARA_LITE",
+            rule: "ENCODED_DROPPER_STAGER",
+            severity: "HIGH",
+            weight: 55,
+            detail: "Matched obfuscated dropper stager indicator"
+        });
+    }
+
+    if str_contains(low, "/etc/shadow") or str_contains(low, "mimikatz")
+        or str_contains(low, "sekurlsa::") {
+        risk = risk + 50;
+        push(findings, map{
+            layer: "YARA_LITE",
+            rule: "CREDENTIAL_THEFT_INDICATOR",
+            severity: "HIGH",
+            weight: 50,
+            detail: "Matched credential store / dumping reference"
+        });
+    }
+
+    if str_contains(low, "rm -rf / ") or str_contains(low, "rm -rf /*")
+        or str_contains(low, ":(){ :|:& };:") or str_contains(low, "dd if=/dev/zero of=/dev/sd") {
+        risk = risk + 75;
+        has_critical = true;
+        push(findings, map{
+            layer: "YARA_LITE",
+            rule: "DESTRUCTIVE_WIPE_OR_FORKBOMB",
+            severity: "CRITICAL",
+            weight: 75,
+            detail: "Matched destructive filesystem wipe or fork-bomb pattern"
+        });
+    }
+
+    // Layer 3: Shannon Entropy (0..8 bits/byte)
+    if len(bs) >= 64 and ent >= 7.5 {
+        risk = risk + 30;
+        push(findings, map{
+            layer: "ENTROPY",
+            rule: "HIGH_ENTROPY_PACKED_OR_ENCRYPTED",
+            severity: "MEDIUM",
+            weight: 30,
+            detail: "Shannon entropy " + str(num_round(ent * 100.0) / 100.0) + " bits/byte >= 7.50 threshold"
+        });
+    }
+
+    // Layer 4: Magic-byte vs extension polyglot mismatch
+    let ext = _sh_file_ext_lower(name);
+    let magic = _sh_detect_magic_kind(bs);
+    if _sh_is_doc_or_media_ext(ext) and magic != "NONE" {
+        let is_exec_magic = magic == "PE_MZ_EXECUTABLE" or magic == "ELF_EXECUTABLE" or magic == "MACHO_EXECUTABLE";
+        let is_media_shebang = magic == "SHEBANG_SCRIPT"
+            and (ext == ".jpg" or ext == ".jpeg" or ext == ".png" or ext == ".gif" or ext == ".pdf");
+        if is_exec_magic or is_media_shebang {
+            risk = risk + 65;
+            push(findings, map{
+                layer: "POLYGLOT_MAGIC",
+                rule: "EXECUTABLE_MAGIC_MISMATCH",
+                severity: "HIGH",
+                weight: 65,
+                detail: "Extension '" + ext + "' disguised header '" + magic + "'"
+            });
+        }
+    }
+
+    // Layer 5: Unicode BiDi Trojan-Source (CVE-2021-42574)
+    let bidi_hits = _sh_count_bidi_trojan(bs);
+    if bidi_hits > 0 {
+        risk = risk + 70;
+        push(findings, map{
+            layer: "TROJAN_SOURCE_BIDI",
+            rule: "UNICODE_BIDI_OVERRIDE",
+            severity: "HIGH",
+            weight: 70,
+            detail: "Detected " + str(bidi_hits) + " Unicode BiDi override/isolate control codepoint(s)"
+        });
+    }
+
+    if risk > 100 {
+        risk = 100;
+    }
+
+    let verdict = "CLEAN";
+    if has_critical or risk >= 75 {
+        verdict = "MALICIOUS_DETECTED";
+    } elif risk >= 25 {
+        verdict = "SUSPICIOUS";
+    }
+
+    return map{
+        ok: true,
+        name: name,
+        verdict: verdict,
+        risk_score: risk,
+        entropy_bits: ent,
+        sha256: digest,
+        bytes: len(bs),
+        findings: findings,
+        scanner_scope: "REALTIME_USERSPACE_PROC_FS_SHIELD"
+    };
+}
+
+fn shield_scan_file(file_path) {
+    if not is_string(file_path) or len(file_path) == 0 {
+        return map{ ok: false, error: "file_path must be a non-empty string", verdict: "ERROR", findings: [] };
+    }
+    let st = map{};
+    let stat_ok = false;
+    try {
+        st = fs_stat(file_path);
+        stat_ok = true;
+    } catch e {
+        stat_ok = false;
+    }
+    if not stat_ok or not map_get(st, "exists", false) {
+        return map{ ok: false, error: "file does not exist", path: file_path, verdict: "ERROR", findings: [] };
+    }
+    if map_get(st, "is_dir", false) {
+        return map{ ok: false, error: "path is a directory", path: file_path, verdict: "ERROR", findings: [] };
+    }
+
+    let sz = map_get(st, "size", 0);
+    if sz > SHIELD_MAX_FILE_BYTES {
+        return map{
+            ok: true,
+            skipped: true,
+            reason: "exceeds_2mb_limit",
+            path: file_path,
+            name: path_basename(file_path),
+            bytes: sz,
+            verdict: "SKIPPED",
+            risk_score: 0,
+            entropy_bits: 0.0,
+            sha256: "",
+            findings: [],
+            cache_hit: false,
+            scanner_scope: "REALTIME_USERSPACE_PROC_FS_SHIELD"
+        };
+    }
+
+    let content = "";
+    let read_ok = false;
+    let read_err = "";
+    try {
+        content = fs_read(file_path);
+        read_ok = true;
+    } catch e {
+        read_err = str(e);
+        read_ok = false;
+    }
+    if not read_ok {
+        return map{ ok: false, error: "unreadable file: " + read_err, path: file_path, verdict: "ERROR", findings: [] };
+    }
+
+    let ext = _sh_file_ext_lower(file_path);
+    let digest = sha256(content);
+    let ckey = digest + "|" + ext;
+    if map_has(_shield_scan_cache, ckey) {
+        let cached = _shield_scan_cache[ckey];
+        return map{
+            ok: true,
+            skipped: false,
+            path: file_path,
+            name: path_basename(file_path),
+            verdict: cached["verdict"],
+            risk_score: cached["risk_score"],
+            entropy_bits: cached["entropy_bits"],
+            sha256: cached["sha256"],
+            bytes: cached["bytes"],
+            findings: cached["findings"],
+            cache_hit: true,
+            scanner_scope: cached["scanner_scope"]
+        };
+    }
+
+    let res = shield_scan_content(path_basename(file_path), content);
+    if res["ok"] {
+        _shield_scan_cache[ckey] = res;
+    }
+    res["path"] = file_path;
+    res["skipped"] = false;
+    res["cache_hit"] = false;
+    return res;
+}
+
+fn _sh_collect_files_recursive(root_dir, max_files) {
+    let files = [];
+    let queue = [root_dir];
+    let q_idx = 0;
+    while q_idx < len(queue) and len(files) < max_files {
+        let cur_dir = queue[q_idx];
+        q_idx = q_idx + 1;
+        let entries = [];
+        let ok_ls = false;
+        try {
+            entries = fs_listdir(cur_dir);
+            ok_ls = true;
+        } catch e {
+            ok_ls = false;
+        }
+        if ok_ls {
+            let sorted = array_sort(entries);
+            let i = 0;
+            while i < len(sorted) and len(files) < max_files {
+                let ent_name = sorted[i];
+                if ent_name != "." and ent_name != ".." {
+                    let full = path_join(cur_dir, ent_name);
+                    let st = map{};
+                    let st_ok = false;
+                    try {
+                        st = fs_stat(full);
+                        st_ok = true;
+                    } catch e {
+                        st_ok = false;
+                    }
+                    if st_ok and map_get(st, "exists", false) {
+                        if map_get(st, "is_dir", false) {
+                            push(queue, full);
+                        } elif map_get(st, "is_file", false) {
+                            push(files, full);
+                        }
+                    }
+                }
+                i = i + 1;
+            }
+        }
+    }
+    return files;
+}
+
+fn shield_scan_dir(dir_path, max_files = 256) {
+    let t0 = clock() * 1000.0;
+    if not is_string(dir_path) or len(dir_path) == 0 {
+        return map{ ok: false, error: "dir_path must be a non-empty string" };
+    }
+    let is_d = false;
+    try {
+        is_d = fs_is_dir(dir_path);
+    } catch e {
+        is_d = false;
+    }
+    if not is_d {
+        return map{ ok: false, error: "directory does not exist: " + dir_path };
+    }
+    let limit = max_files;
+    if not is_number(limit) or limit <= 0 {
+        limit = 256;
+    }
+
+    let files = _sh_collect_files_recursive(dir_path, limit);
+    let scanned = 0;
+    let skipped = 0;
+    let clean = 0;
+    let suspicious = 0;
+    let malicious = 0;
+    let cache_hits = 0;
+    let findings_list = [];
+    let results = [];
+
+    let i = 0;
+    while i < len(files) {
+        let r = shield_scan_file(files[i]);
+        push(results, r);
+        if r["ok"] {
+            if map_get(r, "skipped", false) {
+                skipped = skipped + 1;
+            } else {
+                scanned = scanned + 1;
+                if map_get(r, "cache_hit", false) {
+                    cache_hits = cache_hits + 1;
+                }
+                let v = r["verdict"];
+                if v == "CLEAN" {
+                    clean = clean + 1;
+                } elif v == "SUSPICIOUS" {
+                    suspicious = suspicious + 1;
+                    push(findings_list, map{
+                        path: r["path"],
+                        verdict: v,
+                        risk_score: r["risk_score"],
+                        sha256: r["sha256"],
+                        findings: r["findings"]
+                    });
+                } elif v == "MALICIOUS_DETECTED" {
+                    malicious = malicious + 1;
+                    push(findings_list, map{
+                        path: r["path"],
+                        verdict: v,
+                        risk_score: r["risk_score"],
+                        sha256: r["sha256"],
+                        findings: r["findings"]
+                    });
+                }
+            }
+        }
+        i = i + 1;
+    }
+
+    let elapsed_ms = (clock() * 1000.0) - t0;
+    if elapsed_ms < 0.0 {
+        elapsed_ms = 0.0;
+    }
+    return map{
+        ok: true,
+        dir: dir_path,
+        scanned: scanned,
+        skipped: skipped,
+        clean: clean,
+        suspicious: suspicious,
+        malicious: malicious,
+        cache_hits: cache_hits,
+        findings_list: findings_list,
+        results: results,
+        elapsed_ms: elapsed_ms,
+        scanner_scope: "REALTIME_USERSPACE_PROC_FS_SHIELD"
+    };
+}
+
+// ============================================================================
+// 2. Real-Time Linux /proc Process & Socket Behavioral Auditor
+// ============================================================================
+
+fn shield_analyze_proc_entry(pid_str, cmdline_str, status_str, maps_hint = "") {
+    let flags = [];
+    let proc_name = "";
+    let proc_uid = "";
+
+    if is_string(status_str) and len(status_str) > 0 {
+        let slines = str_lines(status_str);
+        let si = 0;
+        while si < len(slines) {
+            let ln = slines[si];
+            if str_starts_with(ln, "Name:") {
+                proc_name = str_trim(str_slice(ln, 5, len(ln)));
+            } elif str_starts_with(ln, "Uid:") {
+                proc_uid = str_trim(str_slice(ln, 4, len(ln)));
+            }
+            si = si + 1;
+        }
+    }
+
+    let cmd_clean = _sh_clean_cmdline_bytes(cmdline_str);
+    let cmd_low = str_lower(cmd_clean);
+    let toks = _sh_split_ws(cmd_clean);
+    let exe_tok = "";
+    if len(toks) > 0 {
+        exe_tok = toks[0];
+    }
+
+    // Rule 1: Deleted running binary
+    let deleted_hit = false;
+    if str_contains(cmd_clean, "(deleted)") {
+        deleted_hit = true;
+    } elif is_string(maps_hint) and len(maps_hint) > 0 {
+        let mlines = str_lines(maps_hint);
+        let mi = 0;
+        while mi < len(mlines) and not deleted_hit {
+            let ml = mlines[mi];
+            if str_contains(ml, " r-xp ") and str_contains(ml, "(deleted)")
+                and not str_contains(ml, "/memfd:") {
+                deleted_hit = true;
+            }
+            mi = mi + 1;
+        }
+    }
+    if deleted_hit {
+        push(flags, map{
+            rule: "DELETED_BINARY_RUNNING",
+            severity: "HIGH",
+            detail: "Executable image marked (deleted) while still running"
+        });
+    }
+
+    // Rule 2: Executable launched from /tmp/ or /dev/shm/
+    if str_starts_with(exe_tok, "/tmp/") or str_starts_with(exe_tok, "/dev/shm/")
+        or str_contains(cmd_clean, " /tmp/") and (str_starts_with(exe_tok, "sh") or str_starts_with(exe_tok, "/bin/sh") or str_starts_with(exe_tok, "bash") or str_starts_with(exe_tok, "/bin/bash")) {
+        if str_starts_with(exe_tok, "/tmp/") or str_starts_with(exe_tok, "/dev/shm/") {
+            push(flags, map{
+                rule: "EXEC_FROM_TEMP_OR_SHM",
+                severity: "HIGH",
+                detail: "Process launched directly from volatile temp/shm path: " + exe_tok
+            });
+        }
+    }
+
+    // Rule 3: Suspicious reverse-shell / pipe-dropper command line
+    if str_contains(cmd_low, "bash -i >& /dev/tcp")
+        or str_contains(cmd_low, "/dev/tcp/")
+        or str_contains(cmd_low, "nc -e ")
+        or str_contains(cmd_low, "ncat -e ")
+        or ((str_contains(cmd_low, "curl ") or str_contains(cmd_low, "wget "))
+            and (str_contains(cmd_low, "|sh") or str_contains(cmd_low, "| sh")
+                or str_contains(cmd_low, "|bash") or str_contains(cmd_low, "| bash"))) {
+        push(flags, map{
+            rule: "SUSPICIOUS_REVSHELL_CMDLINE",
+            severity: "CRITICAL",
+            detail: "Suspicious reverse-shell or remote-dropper command line"
+        });
+    }
+
+    return map{
+        pid: pid_str,
+        name: proc_name,
+        uid: proc_uid,
+        cmdline: cmd_clean,
+        flagged: len(flags) > 0,
+        flags: flags
+    };
+}
+
+fn _sh_parse_proc_net_tcp_listeners(tcp_text) {
+    let listeners = [];
+    if not is_string(tcp_text) or len(tcp_text) == 0 {
+        return listeners;
+    }
+    let lines = str_lines(tcp_text);
+    let i = 1;
+    while i < len(lines) {
+        let cols = _sh_split_ws(lines[i]);
+        if len(cols) >= 4 {
+            let local_ep = cols[1];
+            let st_hex = str_upper(cols[3]);
+            if st_hex == "0A" {
+                let colon = str_index_of(local_ep, ":");
+                if colon > 0 and colon + 1 < len(local_ep) {
+                    let ip_hex = str_slice(local_ep, 0, colon);
+                    let port_hex = str_slice(local_ep, colon + 1, len(local_ep));
+                    let port_num = _sh_parse_hex_u32(port_hex);
+                    let ip_str = _sh_decode_proc_ipv4(ip_hex);
+                    push(listeners, map{
+                        ip: ip_str,
+                        port: port_num,
+                        state: "LISTEN",
+                        state_hex: st_hex,
+                        raw_local: local_ep
+                    });
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return listeners;
+}
+
+fn shield_audit_live_procs(max_pids = 128) {
+    let t0 = clock() * 1000.0;
+    let limit = max_pids;
+    if not is_number(limit) or limit <= 0 {
+        limit = 128;
+    }
+
+    let proc_entries = [];
+    let proc_ok = false;
+    try {
+        proc_entries = fs_listdir("/proc");
+        proc_ok = true;
+    } catch e {
+        proc_ok = false;
+    }
+
+    let inspected_pids = 0;
+    let accessible_pids = 0;
+    let flagged_procs = [];
+
+    if proc_ok {
+        let i = 0;
+        while i < len(proc_entries) and inspected_pids < limit {
+            let ent = proc_entries[i];
+            if _sh_is_digits_only(ent) {
+                inspected_pids = inspected_pids + 1;
+                let base = "/proc/" + ent;
+                let cmd_raw = "";
+                let st_raw = "";
+                let maps_raw = "";
+                let got_any = false;
+
+                try {
+                    cmd_raw = fs_read(base + "/cmdline");
+                    got_any = true;
+                } catch e {
+                    cmd_raw = "";
+                }
+                try {
+                    st_raw = fs_read(base + "/status");
+                    got_any = true;
+                } catch e {
+                    st_raw = "";
+                }
+                if len(cmd_raw) > 0 {
+                    try {
+                        let m_all = fs_read(base + "/maps");
+                        if len(m_all) > 4096 {
+                            maps_raw = str_slice(m_all, 0, 4096);
+                        } else {
+                            maps_raw = m_all;
+                        }
+                    } catch e {
+                        maps_raw = "";
+                    }
+                }
+
+                if got_any {
+                    accessible_pids = accessible_pids + 1;
+                    let analyzed = shield_analyze_proc_entry(ent, cmd_raw, st_raw, maps_raw);
+                    if analyzed["flagged"] {
+                        push(flagged_procs, analyzed);
+                    }
+                }
+            }
+            i = i + 1;
+        }
+    }
+
+    let tcp_raw = "";
+    let tcp_ok = false;
+    try {
+        tcp_raw = fs_read("/proc/net/tcp");
+        tcp_ok = true;
+    } catch e {
+        tcp_ok = false;
+    }
+    let listeners = _sh_parse_proc_net_tcp_listeners(tcp_raw);
+
+    let elapsed_ms = (clock() * 1000.0) - t0;
+    if elapsed_ms < 0.0 {
+        elapsed_ms = 0.0;
+    }
+
+    return map{
+        ok: proc_ok,
+        inspected_pids: inspected_pids,
+        accessible_pids: accessible_pids,
+        flagged_procs: flagged_procs,
+        flagged_count: len(flagged_procs),
+        tcp_proc_readable: tcp_ok,
+        listening_tcp_ports: listeners,
+        listening_count: len(listeners),
+        elapsed_ms: elapsed_ms,
+        scanner_scope: "REALTIME_USERSPACE_PROC_FS_SHIELD",
+        kernel_lsm_hook: false
+    };
+}
+
+// ============================================================================
+// 3. Quarantine Vault & Incremental Directory Watcher
+// ============================================================================
+
+fn _sh_valid_qid(qid) {
+    if not is_string(qid) or len(qid) == 0 or len(qid) > 96 {
+        return false;
+    }
+    if str_contains(qid, "..") or str_contains(qid, "/") or str_contains(qid, "\\") {
+        return false;
+    }
+    let bs = str_to_bytes(qid);
+    let i = 0;
+    while i < len(bs) {
+        let c = bs[i];
+        let ok_c = (c >= 48 and c <= 57) or (c >= 65 and c <= 90)
+            or (c >= 97 and c <= 122) or c == 95 or c == 45;
+        if not ok_c {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn shield_quarantine_isolate(src_path, vault_dir) {
+    if not is_string(src_path) or len(src_path) == 0
+        or not is_string(vault_dir) or len(vault_dir) == 0 {
+        return map{ ok: false, error: "src_path and vault_dir must be non-empty strings" };
+    }
+    let is_f = false;
+    try {
+        is_f = fs_is_file(src_path);
+    } catch e {
+        is_f = false;
+    }
+    if not is_f {
+        return map{ ok: false, error: "source file not found: " + src_path };
+    }
+
+    let content = "";
+    let read_ok = false;
+    try {
+        content = fs_read(src_path);
+        read_ok = true;
+    } catch e {
+        read_ok = false;
+    }
+    if not read_ok {
+        return map{ ok: false, error: "failed to read source file: " + src_path };
+    }
+
+    let digest = sha256(content);
+    _shield_q_seq = _shield_q_seq + 1;
+    let qid = "q_" + str_slice(digest, 0, 16) + "_" + str(_shield_q_seq);
+
+    let mk_ok = false;
+    try {
+        fs_mkdirs(vault_dir);
+        mk_ok = true;
+    } catch e {
+        mk_ok = false;
+    }
+    if not mk_ok {
+        return map{ ok: false, error: "failed to create vault directory: " + vault_dir };
+    }
+
+    let blob_path = path_join(vault_dir, qid + ".qblob");
+    let meta_path = path_join(vault_dir, qid + ".meta.json");
+    let meta = map{
+        id: qid,
+        orig_path: src_path,
+        basename: path_basename(src_path),
+        sha256: digest,
+        bytes: len(str_to_bytes(content)),
+        quarantined_at_ms: now_ms(),
+        version: REALTIME_SHIELD_VERSION
+    };
+
+    let write_ok = false;
+    try {
+        fs_write(blob_path, content);
+        fs_write(meta_path, json_stringify(meta));
+        write_ok = true;
+    } catch e {
+        write_ok = false;
+    }
+    if not write_ok {
+        return map{ ok: false, error: "failed to write quarantine vault artifacts" };
+    }
+
+    // Verify blob integrity before removing original file
+    let verify_sha = "";
+    try {
+        verify_sha = sha256(fs_read(blob_path));
+    } catch e {
+        verify_sha = "";
+    }
+    if not constant_time_eq(verify_sha, digest) {
+        return map{ ok: false, error: "post-write quarantine blob sha256 verification failed" };
+    }
+
+    let rm_ok = false;
+    try {
+        fs_remove(src_path);
+        rm_ok = true;
+    } catch e {
+        rm_ok = false;
+    }
+    if not rm_ok {
+        return map{ ok: false, error: "quarantined blob written, but failed to remove original file" };
+    }
+
+    return map{
+        ok: true,
+        id: qid,
+        orig_path: src_path,
+        sha256: digest,
+        bytes: meta["bytes"],
+        blob_path: blob_path,
+        meta_path: meta_path
+    };
+}
+
+fn shield_quarantine_list(vault_dir) {
+    if not is_string(vault_dir) or len(vault_dir) == 0 {
+        return map{ ok: false, error: "vault_dir must be a non-empty string", entries: [] };
+    }
+    let is_d = false;
+    try {
+        is_d = fs_is_dir(vault_dir);
+    } catch e {
+        is_d = false;
+    }
+    if not is_d {
+        return map{ ok: true, vault_dir: vault_dir, count: 0, entries: [] };
+    }
+
+    let names = [];
+    try {
+        names = array_sort(fs_listdir(vault_dir));
+    } catch e {
+        names = [];
+    }
+
+    let entries = [];
+    let i = 0;
+    while i < len(names) {
+        let nm = names[i];
+        if str_ends_with(nm, ".meta.json") {
+            let mpath = path_join(vault_dir, nm);
+            let parsed = map{};
+            let ok_p = false;
+            try {
+                parsed = json_parse(fs_read(mpath));
+                ok_p = is_map(parsed);
+            } catch e {
+                ok_p = false;
+            }
+            if ok_p and map_has(parsed, "id") {
+                let bpath = path_join(vault_dir, str(parsed["id"]) + ".qblob");
+                let has_blob = false;
+                try {
+                    has_blob = fs_is_file(bpath);
+                } catch e {
+                    has_blob = false;
+                }
+                parsed["blob_present"] = has_blob;
+                push(entries, parsed);
+            }
+        }
+        i = i + 1;
+    }
+
+    return map{
+        ok: true,
+        vault_dir: vault_dir,
+        count: len(entries),
+        entries: entries
+    };
+}
+
+fn shield_quarantine_restore(vault_dir, qid) {
+    if not is_string(vault_dir) or len(vault_dir) == 0 or not _sh_valid_qid(qid) {
+        return map{ ok: false, error: "invalid vault_dir or quarantine id" };
+    }
+    let blob_path = path_join(vault_dir, qid + ".qblob");
+    let meta_path = path_join(vault_dir, qid + ".meta.json");
+
+    let meta = map{};
+    let blob_content = "";
+    let ok_load = false;
+    try {
+        meta = json_parse(fs_read(meta_path));
+        blob_content = fs_read(blob_path);
+        ok_load = is_map(meta) and map_has(meta, "orig_path") and map_has(meta, "sha256");
+    } catch e {
+        ok_load = false;
+    }
+    if not ok_load {
+        return map{ ok: false, error: "quarantine entry missing or malformed: " + qid };
+    }
+
+    // Fail-closed SHA-256 verification before restoring
+    let expected_sha = str(meta["sha256"]);
+    let actual_sha = sha256(blob_content);
+    if not constant_time_eq(actual_sha, expected_sha) {
+        return map{
+            ok: false,
+            error: "fail-closed quarantine restore rejected: sha256 mismatch (tampered blob)",
+            id: qid,
+            expected_sha256: expected_sha,
+            actual_sha256: actual_sha
+        };
+    }
+
+    let orig_path = str(meta["orig_path"]);
+    let parent_dir = path_dirname(orig_path);
+    let restore_ok = false;
+    try {
+        if len(parent_dir) > 0 {
+            fs_mkdirs(parent_dir);
+        }
+        fs_write(orig_path, blob_content);
+        restore_ok = true;
+    } catch e {
+        restore_ok = false;
+    }
+    if not restore_ok {
+        return map{ ok: false, error: "failed to restore file to " + orig_path };
+    }
+
+    let post_sha = "";
+    try {
+        post_sha = sha256(fs_read(orig_path));
+    } catch e {
+        post_sha = "";
+    }
+    if not constant_time_eq(post_sha, expected_sha) {
+        return map{ ok: false, error: "post-restore verification failed" };
+    }
+
+    try { fs_remove(blob_path); } catch e {}
+    try { fs_remove(meta_path); } catch e {}
+
+    return map{
+        ok: true,
+        id: qid,
+        restored_path: orig_path,
+        sha256: actual_sha,
+        verified: true
+    };
+}
+
+fn shield_watch_tick(dirs_arr, prev_index_map) {
+    let t0 = clock() * 1000.0;
+    if not is_array(dirs_arr) {
+        return map{ ok: false, error: "dirs_arr must be an array of directory paths" };
+    }
+    let prev = map{};
+    if is_map(prev_index_map) {
+        prev = prev_index_map;
+    }
+
+    let next_index = map{};
+    let alerts = [];
+    let scanned_delta = 0;
+    let unchanged_count = 0;
+
+    let di = 0;
+    while di < len(dirs_arr) {
+        let d = dirs_arr[di];
+        if is_string(d) and len(d) > 0 {
+            let is_d = false;
+            try { is_d = fs_is_dir(d); } catch e { is_d = false; }
+            if is_d {
+                let files = _sh_collect_files_recursive(d, 2048);
+                let fi = 0;
+                while fi < len(files) {
+                    let fpath = files[fi];
+                    let st = map{};
+                    let st_ok = false;
+                    try {
+                        st = fs_stat(fpath);
+                        st_ok = map_get(st, "exists", false) and map_get(st, "is_file", false);
+                    } catch e {
+                        st_ok = false;
+                    }
+                    if st_ok {
+                        let fsize = map_get(st, "size", 0);
+                        let fmtime = map_get(st, "mtime_ms", 0);
+                        let changed = true;
+                        if map_has(prev, fpath) {
+                            let pe = prev[fpath];
+                            if is_map(pe) and map_get(pe, "size", -1) == fsize
+                                and map_get(pe, "mtime_ms", -1) == fmtime {
+                                changed = false;
+                                next_index[fpath] = pe;
+                                unchanged_count = unchanged_count + 1;
+                            }
+                        }
+                        if changed {
+                            let scan_res = shield_scan_file(fpath);
+                            scanned_delta = scanned_delta + 1;
+                            let entry_sha = map_get(scan_res, "sha256", "");
+                            let entry_verdict = map_get(scan_res, "verdict", "CLEAN");
+                            next_index[fpath] = map{
+                                size: fsize,
+                                mtime_ms: fmtime,
+                                sha256: entry_sha,
+                                verdict: entry_verdict
+                            };
+                            if entry_verdict == "SUSPICIOUS" or entry_verdict == "MALICIOUS_DETECTED" {
+                                push(alerts, map{
+                                    path: fpath,
+                                    verdict: entry_verdict,
+                                    risk_score: map_get(scan_res, "risk_score", 0),
+                                    sha256: entry_sha,
+                                    findings: map_get(scan_res, "findings", [])
+                                });
+                            }
+                        }
+                    }
+                    fi = fi + 1;
+                }
+            }
+        }
+        di = di + 1;
+    }
+
+    let deleted_count = 0;
+    let prev_ks = map_keys(prev);
+    let pk = 0;
+    while pk < len(prev_ks) {
+        if not map_has(next_index, prev_ks[pk]) {
+            deleted_count = deleted_count + 1;
+        }
+        pk = pk + 1;
+    }
+
+    let elapsed_ms = (clock() * 1000.0) - t0;
+    if elapsed_ms < 0.0 {
+        elapsed_ms = 0.0;
+    }
+    return map{
+        ok: true,
+        scanned_delta: scanned_delta,
+        unchanged_count: unchanged_count,
+        deleted_count: deleted_count,
+        alerts: alerts,
+        next_index: next_index,
+        elapsed_ms: elapsed_ms
+    };
+}
+
+// ============================================================================
+// 4. Hardware-True Multi-Sensor Energy & Power Probe
+// ============================================================================
+
+fn _sh_read_sysfs_u64(path) {
+    let raw = "";
+    let ok_r = false;
+    try {
+        raw = fs_read(path);
+        ok_r = true;
+    } catch e {
+        ok_r = false;
+    }
+    if not ok_r {
+        return map{ ok: false, value: -1.0, path: path };
+    }
+    let val = _sh_parse_nonneg_int(raw);
+    if val < 0.0 {
+        return map{ ok: false, value: -1.0, path: path };
+    }
+    return map{ ok: true, value: val, path: path };
+}
+
+fn _sh_collect_battery_and_hwmon_paths(opts) {
+    let paths = [];
+    if is_map(opts) and map_has(opts, "battery_paths") and is_array(opts["battery_paths"]) {
+        let bp = opts["battery_paths"];
+        let i = 0;
+        while i < len(bp) {
+            push(paths, bp[i]);
+            i = i + 1;
+        }
+    } else {
+        push(paths, "/sys/class/power_supply/BAT0/power_now");
+        push(paths, "/sys/class/power_supply/BAT1/power_now");
+    }
+
+    let hwmon_dir = "/sys/class/hwmon";
+    if is_map(opts) and map_has(opts, "hwmon_dir") and is_string(opts["hwmon_dir"]) {
+        hwmon_dir = opts["hwmon_dir"];
+    }
+    if len(hwmon_dir) > 0 {
+        let entries = [];
+        let ok_h = false;
+        try {
+            entries = array_sort(fs_listdir(hwmon_dir));
+            ok_h = true;
+        } catch e {
+            ok_h = false;
+        }
+        if ok_h {
+            let hi = 0;
+            while hi < len(entries) {
+                let nm = entries[hi];
+                if str_starts_with(nm, "hwmon") {
+                    push(paths, path_join(path_join(hwmon_dir, nm), "power1_input"));
+                }
+                hi = hi + 1;
+            }
+        }
+    }
+    return paths;
+}
+
+fn _sh_as_map(v) {
+    if is_map(v) {
+        return v;
+    }
+    return map{};
+}
+
+fn hw_power_probe_all(opts = nil) {
+    let cfg = _sh_as_map(opts);
+    let rapl_path = map_get(cfg, "rapl_path", "/sys/class/powercap/intel-rapl:0/energy_uj");
+    let rapl_mmio_path = map_get(cfg, "rapl_mmio_path", "/sys/class/powercap/intel-rapl-mmio:0/energy_uj");
+
+    let checked = [];
+    let rejected_trickle = [];
+
+    // Priority 1: Intel RAPL package energy counter
+    if is_string(rapl_path) and len(rapl_path) > 0 {
+        let r1 = _sh_read_sysfs_u64(rapl_path);
+        push(checked, map{ sensor: "RAPL_HW", path: rapl_path, readable: r1["ok"] });
+        if r1["ok"] {
+            return map{
+                ok: true,
+                source: "RAPL_HW",
+                hardware_verified: true,
+                active_path: rapl_path,
+                reading_raw: r1["value"],
+                unit: "uJ",
+                watts_instant: nil,
+                sensors_checked: checked,
+                rejected_trickle: rejected_trickle
+            };
+        }
+    }
+
+    // Priority 2: Intel RAPL MMIO energy counter
+    if is_string(rapl_mmio_path) and len(rapl_mmio_path) > 0 {
+        let r2 = _sh_read_sysfs_u64(rapl_mmio_path);
+        push(checked, map{ sensor: "RAPL_MMIO_HW", path: rapl_mmio_path, readable: r2["ok"] });
+        if r2["ok"] {
+            return map{
+                ok: true,
+                source: "RAPL_MMIO_HW",
+                hardware_verified: true,
+                active_path: rapl_mmio_path,
+                reading_raw: r2["value"],
+                unit: "uJ",
+                watts_instant: nil,
+                sensors_checked: checked,
+                rejected_trickle: rejected_trickle
+            };
+        }
+    }
+
+    // Priority 3: Battery power_now / hwmon power1_input (ONLY when >= 500000 uW = 0.5 W)
+    let p_paths = _sh_collect_battery_and_hwmon_paths(cfg);
+    let pi = 0;
+    while pi < len(p_paths) {
+        let pp = p_paths[pi];
+        let rp = _sh_read_sysfs_u64(pp);
+        push(checked, map{ sensor: "HW_BATTERY_POWER", path: pp, readable: rp["ok"], value_uw: rp["value"] });
+        if rp["ok"] {
+            let uw = rp["value"];
+            let watts = uw / 1000000.0;
+            if uw >= HW_BATTERY_MIN_UW and watts <= HW_RAPL_MAX_WATTS {
+                return map{
+                    ok: true,
+                    source: "HW_BATTERY_POWER",
+                    hardware_verified: true,
+                    active_path: pp,
+                    reading_raw: uw,
+                    unit: "uW",
+                    watts_instant: watts,
+                    sensors_checked: checked,
+                    rejected_trickle: rejected_trickle
+                };
+            } else {
+                push(rejected_trickle, map{
+                    path: pp,
+                    value_uw: uw,
+                    reason: if uw < HW_BATTERY_MIN_UW { "below_0.5W_ac_trickle_guard" } else { "exceeds_500W_anti_tamper_guard" }
+                });
+            }
+        }
+        pi = pi + 1;
+    }
+
+    // Priority 4: Honest ESTIMATED fallback
+    return map{
+        ok: true,
+        source: "ESTIMATED",
+        hardware_verified: false,
+        active_path: "",
+        reading_raw: 0.0,
+        unit: "W_est",
+        watts_instant: nil,
+        sensors_checked: checked,
+        rejected_trickle: rejected_trickle
+    };
+}
+
+fn hw_energy_measure_multi(work_fn, opts = nil) {
+    let cfg = _sh_as_map(opts);
+    let probe = hw_power_probe_all(cfg);
+    let src = probe["source"];
+    let active_path = probe["active_path"];
+    let est_tdp = map_get(cfg, "est_tdp_watts", 15.0);
+    if not is_number(est_tdp) or est_tdp <= 0.0 {
+        est_tdp = 15.0;
+    }
+
+    let before_val = probe["reading_raw"];
+    let t0 = clock() * 1000.0;
+    let work_res = nil;
+    if is_fn(work_fn) {
+        work_res = work_fn();
+    }
+    let t1 = clock() * 1000.0;
+    let elapsed_ms = t1 - t0;
+    if map_has(cfg, "elapsed_ms_override") and is_number(cfg["elapsed_ms_override"]) and cfg["elapsed_ms_override"] > 0.0 {
+        elapsed_ms = cfg["elapsed_ms_override"];
+    }
+    if elapsed_ms < 0.001 {
+        elapsed_ms = 0.001;
+    }
+    let dt_s = elapsed_ms / 1000.0;
+
+    let tamper_rejected = false;
+    let tamper_reason = "";
+
+    // RAPL_HW or RAPL_MMIO_HW measurement with monotonic + <= 500 W anti-tamper guard
+    if src == "RAPL_HW" or src == "RAPL_MMIO_HW" {
+        let after_read = _sh_read_sysfs_u64(active_path);
+        let after_val = after_read["value"];
+        if map_has(cfg, "rapl_after_uj_override") and is_number(cfg["rapl_after_uj_override"]) {
+            after_val = cfg["rapl_after_uj_override"];
+            after_read = map{ ok: true, value: after_val, path: active_path };
+        }
+        if after_read["ok"] {
+            if after_val < before_val {
+                tamper_rejected = true;
+                tamper_reason = "non_monotonic_rapl_counter";
+            } else {
+                let delta_uj = after_val - before_val;
+                let energy_j = delta_uj / 1000000.0;
+                let avg_w = energy_j / dt_s;
+                if avg_w > HW_RAPL_MAX_WATTS {
+                    tamper_rejected = true;
+                    tamper_reason = "rapl_power_exceeds_500W_anti_tamper_limit";
+                } else {
+                    return map{
+                        ok: true,
+                        source: src,
+                        hardware_verified: true,
+                        active_path: active_path,
+                        tamper_rejected: false,
+                        tamper_reason: "",
+                        delta_uj: delta_uj,
+                        energy_joules: energy_j,
+                        energy_mj: energy_j * 1000.0,
+                        avg_watts: avg_w,
+                        elapsed_ms: elapsed_ms,
+                        work_result: work_res
+                    };
+                }
+            }
+        }
+    }
+
+    // HW_BATTERY_POWER measurement (requires >= 500000 uW active discharge and <= 500 W)
+    if src == "HW_BATTERY_POWER" and not tamper_rejected {
+        let after_p = _sh_read_sysfs_u64(active_path);
+        let p_after = before_val;
+        if after_p["ok"] {
+            p_after = after_p["value"];
+        }
+        let avg_uw = (before_val + p_after) * 0.5;
+        let avg_w = avg_uw / 1000000.0;
+        if avg_uw >= HW_BATTERY_MIN_UW and avg_w <= HW_RAPL_MAX_WATTS {
+            let energy_j = avg_w * dt_s;
+            return map{
+                ok: true,
+                source: "HW_BATTERY_POWER",
+                hardware_verified: true,
+                active_path: active_path,
+                tamper_rejected: false,
+                tamper_reason: "",
+                delta_uj: energy_j * 1000000.0,
+                energy_joules: energy_j,
+                energy_mj: energy_j * 1000.0,
+                avg_watts: avg_w,
+                elapsed_ms: elapsed_ms,
+                work_result: work_res
+            };
+        }
+    }
+
+    // Honest ESTIMATED fallback
+    let est_j = est_tdp * dt_s;
+    return map{
+        ok: true,
+        source: "ESTIMATED",
+        hardware_verified: false,
+        active_path: "",
+        tamper_rejected: tamper_rejected,
+        tamper_reason: tamper_reason,
+        delta_uj: est_j * 1000000.0,
+        energy_joules: est_j,
+        energy_mj: est_j * 1000.0,
+        avg_watts: est_tdp,
+        elapsed_ms: elapsed_ms,
+        work_result: work_res
+    };
+}
+
+export REALTIME_SHIELD_VERSION;
+export SHIELD_MAX_FILE_BYTES;
+export HW_RAPL_MAX_WATTS;
+export HW_BATTERY_MIN_UW;
+export shield_cache_clear;
+export shield_cache_stats;
+export shield_scan_content;
+export shield_scan_file;
+export shield_scan_dir;
+export shield_analyze_proc_entry;
+export shield_audit_live_procs;
+export shield_quarantine_isolate;
+export shield_quarantine_list;
+export shield_quarantine_restore;
+export shield_watch_tick;
+export hw_power_probe_all;
+export hw_energy_measure_multi;

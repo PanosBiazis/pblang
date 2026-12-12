@@ -1,3 +1,15 @@
+## [5.19.0] - 2026-12-12
+
+### Added (100% Pure `PBLang` `.sapp` — Zero New C Feature Logic)
+- **Real-Time OS Shield AV & Multi-Sensor Hardware Power/RAPL Probe (`stdlib/security/sovereign_realtime_shield_av.sapp`, `0` imports, strict lint `0/0`, `36/36 PASS`)**:
+  - 5-Layer Disk & Recursive Directory Scanner (`shield_scan_content`, `shield_scan_file`, `shield_scan_dir`: harmless split EICAR, YARA-lite rules, Shannon entropy, magic-byte polyglot mismatch, Unicode BiDi Trojan-Source, SHA-256 cache, clean `>2 MB` skip).
+  - Live Linux `/proc` Process & `/proc/net/tcp` Behavioral Auditor (`shield_audit_live_procs`: flags `(deleted)` binaries, `/tmp`/`/dev/shm` launches, reverse-shell cmdlines, active TCP `LISTEN` ports; honest `REALTIME_USERSPACE_PROC_FS_SHIELD` scope).
+  - SHA-256 Verified Quarantine Vault (`shield_quarantine_{isolate,list,restore}`) & Incremental Directory Watcher (`shield_watch_tick`).
+  - Hardware-True Multi-Sensor Energy Probe (`hw_power_probe_all`, `hw_energy_measure_multi`): priority `RAPL_HW` -> `RAPL_MMIO_HW` -> `HW_BATTERY_POWER` (`>= 0.5 W` active discharge, rejecting `32 mW` AC trickle) -> honest `ESTIMATED`, with `<= 500 W` anti-tamper guard.
+- **Colab-Exported `PBW2-BITNET-CKPT` Loader & Zero-Multiplier (`mul=0`) Inference Engine (`stdlib/ai/sovereign_bitnet_checkpoint_loader.sapp`, `0` imports, strict lint `0/0`)**:
+  - 2-bit lossless ternary hex pack/unpack (`16.0x` vs FP32), Fail-Closed per-layer & manifest SHA-256 verification (`constant_time_eq`, `5/5` tamper vectors rejected), and zero-multiplier (`mul_ops == 0`) multi-layer MLP forward pass (`max_abs_drift = 2.22e-16` vs float reference).
+- **Stage-4 Zero-C `v5.19.0-stage4-pure` (`167,669 B` static ELF64, `9/9 PASS`)**, `tools/pbdoctor.sapp` (`5.19.0`), and full `36`-asset Universal Release (`23/23` emulated verify PASS).
+
 ## [5.18.0] - 2026-12-11
 
 ### Added (100% Pure `PBLang` `.sapp` — Zero New C Feature Logic)

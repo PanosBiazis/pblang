@@ -1,12 +1,13 @@
-# Security & Privacy Policy (`PBLang 5.18.0`)
+# Security & Privacy Policy (`PBLang 5.19.0`)
 
 ## Supported Versions
 
 | Version | Channel | Supported | Security Updates |
 | :--- | :--- | :--- | :--- |
-| **`5.15.x`** | **`stable`** | ✅ **Yes** | Active support — **Offline IPv4/CIDR/IMDS Classifier & Fail-Closed HTTP Request-Smuggling (`CL.CL`/`CL.TE`/CRLF/obs-fold) Guard (`stdlib/net/sovereign_net_cidr_dns_kit.sapp`)**, **Zero-Import Graph/A\*/MST/DP Algorithms Kit (`stdlib/algorithms/sovereign_graph_algo_kit.sapp`)**, **16-Shard Instant Cold-Start BM25 (`stdlib/search/sovereign_bm25_rag_index.sapp`)**, plus all `5.14` Scoped TTL/Audited Lab Overrides, 64-Lang Synthetic DataGen, Visual Design, HW-Peak Speed & PQC protections |
-| `5.14.x` | `maintenance` | ✅ Yes | Previous `5.14` Scoped Audited Lab Overrides & 64-Lang Synthetic DataGen series; upgrade to `5.18.0` recommended |
-| `5.13.x` | `maintenance` | ✅ Yes | Previous `5.13` Human-First Easy/Flow, Visual Design System & HW-Peak Speed series; upgrade to `5.18.0` recommended |
+| **`5.19.x`** | **`stable`** | ✅ **Yes** | Active support — **Real-Time OS Shield AV (`/proc` + Disk + Quarantine Vault + Incremental Watch) & Anti-Tamper Multi-Sensor RAPL/Battery Power Probe (`stdlib/security/sovereign_realtime_shield_av.sapp`)**, **Fail-Closed SHA-256 `PBW2-BITNET-CKPT` Loader (`stdlib/ai/sovereign_bitnet_checkpoint_loader.sapp`)**, **RFC-4231 HMAC / RFC-5869 HKDF / RFC-6962 Merkle (`stdlib/runtime/sovereign_parallel_stream_engine.sapp`)**, **PBW v2 Compression/Smart Gate**, **HTTP Request-Smuggling Guard**, Scoped Audited Lab Overrides & Hybrid PQC TLS 1.3 |
+| `5.15.x – 5.18.x` | `maintenance` | ✅ Yes | Previous `5.15–5.18` series; upgrade to `5.19.0` recommended |
+| `5.14.x` | `maintenance` | ✅ Yes | Previous `5.14` Scoped Audited Lab Overrides & 64-Lang Synthetic DataGen series; upgrade to `5.19.0` recommended |
+| `5.13.x` | `maintenance` | ✅ Yes | Previous `5.13` Human-First Easy/Flow, Visual Design System & HW-Peak Speed series; upgrade to `5.19.0` recommended |
 | `5.12.x` | `maintenance` | ✅ Yes | Previous `5.12` BM25/RAG, Formats Codec & Omni-Polyglot v4 series; upgrade to `5.18.0` recommended |
 | `5.11.x` | `maintenance` | ✅ Yes | Previous `5.11` Omni-Polyglot v3 & 7 Stdlib Pillars series; upgrade to `5.18.0` recommended |
 | `5.10.x` | `maintenance` | ✅ Yes | Previous `5.10` Omni-Polyglot v2, UI Kit & Linear Algebra/DSP series; upgrade to `5.18.0` recommended |
