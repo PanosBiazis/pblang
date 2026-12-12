@@ -1,4 +1,4 @@
-# Decoupled Reuse & Dependency Guide (`PBLang 5.23.0`)
+# Decoupled Reuse & Dependency Guide (`PBLang 5.24.0`)
 
 > **Goal:** Maximize code reuse across `stdlib/` and `tools/` **without** creating tangled dependency webs, cyclic imports, fragile relative paths, or heavy transitive load overhead.
 
@@ -6,27 +6,28 @@
 
 ## 1. The 3-Tier Reuse Hierarchy
 
-PBLang `5.23.0` organizes reusable functionality into three explicit tiers. Always pick the **lowest tier** that satisfies your need:
+PBLang `5.24.0` organizes reusable functionality into three explicit tiers. Always pick the **lowest tier** that satisfies your need:
 
 | Tier | What Lives Here | Transitive Imports | Typical Examples |
 | :--- | :--- | :---: | :--- |
 | **Tier 1 — VM Native Builtins** | Hot-path primitives implemented directly in the Stage-3 runtime (and Stage-4 native x86-64/SSE2 emitter) | `0` | `sha256`, `hmac_sha256`, `constant_time_eq`, `json_parse`, `json_stringify`, `num_clamp`, `array_contains`, `map_get`, `map_keys`, `str_replace_all`, `f64buf_*`, `hpc_gemm`, `bitnet_matvec`, `spawn`/`join_all` |
-| **Tier 2 — 0-Import Leaf Micro-Kernels** | Small, pure-PBLang shared building blocks with **strictly zero `import(...)` statements** | `0` | `stdlib:core/sovereign_engine_contracts.sapp` (3-tier registry, `fault_contain`, `dual_mode_exec` pure/accel/differential verifier, `contract_verify_engine`, `values_equivalent`), `stdlib:core/binary_codec.sapp` (`u16`/`u32`/`u64` LE/BE, hex, `append_bytes`), `stdlib:core/text_primitives.sapp` (`is_digit`/`is_hex_digit`/`is_alnum`, `pad2`/`pad_left`/`pad_right`, `escape_html`/`escape_json`, `levenshtein_distance`), `stdlib:core/cli_common.sapp` (`cli_user_args`, `cli_fail`, `cli_is_regular_file`, `cli_term_width`, `cli_color_enabled`, `cli_strip_ansi`, `cli_box_render`), `stdlib:civil_date.sapp` |
+| **Tier 2 — 0-Import Leaf Micro-Kernels** | Small, pure-PBLang shared building blocks with **strictly zero `import(...)` statements** | `0` | `stdlib:core/sovereign_engine_contracts.sapp` (3-tier registry, `fault_contain`, `dual_mode_exec` pure/accel/differential verifier, `contract_verify_engine`, `values_equivalent`), `stdlib:testing/sovereign_isolated_test_runner.sapp` (smart least-privilege capability classifier, `// @test-caps:` pragmas, headless `DISPLAY`/`XAUTHORITY`/`WAYLAND_DISPLAY` unset isolation, auto-cleaned per-test `TMPDIR`, `--changed`/`--workers N`, post-run workspace hygiene audit), `stdlib:core/binary_codec.sapp` (`u16`/`u32`/`u64` LE/BE, hex, `append_bytes`), `stdlib:core/text_primitives.sapp` (`is_digit`/`is_hex_digit`/`is_alnum`, `pad2`/`pad_left`/`pad_right`, `escape_html`/`escape_json`, `levenshtein_distance`), `stdlib:core/cli_common.sapp` (`cli_user_args`, `cli_fail`, `cli_is_regular_file`, `cli_term_width`, `cli_color_enabled`, `cli_strip_ansi`, `cli_box_render`), `stdlib:civil_date.sapp` |
 | **Tier 3 — Domain Single-Source-of-Truth & Thin Compatibility Shims** | Rich, cohesive domain engines (preferring `0` or leaf-only imports) plus thin delegating shims where legacy names exist | `0`–`1` | `stdlib:easy.sapp`, `stdlib:prelude.sapp`, `stdlib:core/sovereign_datetime_tz_codec_kit.sapp`, `stdlib:core/sovereign_multicore_resource_governor.sapp`, `stdlib:runtime/sovereign_parallel_stream_engine.sapp`, `stdlib:data/sovereign_dataframe_sql_engine.sapp`, `stdlib:security/sovereign_realtime_shield_av.sapp`, `stdlib:security/sovereign_human_guardrails.sapp`, `stdlib:ai/sovereign_bitnet_checkpoint_loader.sapp` |
 
 ### Golden Rules of Decoupled Reuse
 
-1. **Never pull a full-stack engine for a single primitive.** Need LE/BE integer packing or hex decoding? Import `stdlib:core/binary_codec.sapp` instead of pulling an entire archive or crypto suite. Need CLI arg parsing or terminal box alignment? Import `stdlib:core/cli_common.sapp`. Need blast-radius fault containment or dual-mode differential verification? Import `stdlib:core/sovereign_engine_contracts.sapp`.
+1. **Never pull a full-stack engine for a single primitive.** Need LE/BE integer packing or hex decoding? Import `stdlib:core/binary_codec.sapp` instead of pulling an entire archive or crypto suite. Need CLI arg parsing or terminal box alignment? Import `stdlib:core/cli_common.sapp`. Need blast-radius fault containment or dual-mode differential verification? Import `stdlib:core/sovereign_engine_contracts.sapp`. Need universal smart, isolated, least-privilege test execution for any `.sapp` project? Import `stdlib:testing/sovereign_isolated_test_runner.sapp` or run `tools/pbtest_isolated.sapp` / `pbflow test`.
 2. **Always use canonical static `import("stdlib:...")` paths.** Never write `import("stdlib/...")`, `import("../...")`, or dynamic `import("stdlib:" + name)`. Canonical `stdlib:` paths work uniformly in `--sandbox`, installed binaries, and static dependency graphs.
 3. **Keep the import graph strictly acyclic (DAG).** Leaf micro-kernels must have **0** `import()` calls (`in-degree >= 0, out-degree == 0`), so any module at any layer can import them without ever risking a cycle.
 4. **Preserve zero-stdlib portability for freestanding/initrd/WASI modules.** Flagship modules like `easy.sapp`, `prelude.sapp`, and `sovereign_*` intentionally maintain zero external `import()` calls so they run standalone even with `PBLANG_STDLIB_DIR` unset.
 
 ---
 
-## 2. `PBLang 5.23.0` Deduplication & Single-Source-of-Truth Map
+## 2. `PBLang 5.24.0` Deduplication & Single-Source-of-Truth Map
 
-| Duplicated Pattern Before `5.22`–`5.23` | Canonical Single Source of Truth (`5.23.0`) | Reuse Pattern |
+| Duplicated Pattern Before `5.22`–`5.24` | Canonical Single Source of Truth (`5.24.0`) | Reuse Pattern |
 | :--- | :--- | :--- |
+| Ad-hoc per-project test scripts running with ambient `--allow-all`, leaking `DISPLAY` or `/tmp` residue, or mutating the workspace | `stdlib:testing/sovereign_isolated_test_runner.sapp` + `tools/pbtest_isolated.sapp` + `pbflow test` | 0-import leaf engine (least-privilege auto-sandbox classification, `// @test-caps:` overrides, headless `DISPLAY` unset, auto-cleaned per-test `TMPDIR`, `--changed`, `--workers N`, post-run hygiene verification) |
 | Ad-hoc try/catch wrappers, unverified pure-vs-accel divergence & undocumented engine tiers | `stdlib:core/sovereign_engine_contracts.sapp` | 0-import leaf micro-kernel (`tier_catalog`, `tier_lookup`, `fault_contain`, `dual_mode_exec`, `contract_verify_engine`, `values_equivalent`) |
 | Repeated LE/BE `u16`/`u32`/`u64` packers, hex encode/decode & byte appends across codecs/tools | `stdlib:core/binary_codec.sapp` | 0-import leaf micro-kernel (`read_u{16,32,64}_{le,be}`, `put_u{16,32,64}_{le,be}`, `bytes_to_hex`, `hex_to_bytes`, `append_bytes`) |
 | Repeated ASCII digit/hex/alnum checks, `pad2`, HTML/JSON escaping & Levenshtein DP | `stdlib:core/text_primitives.sapp` | 0-import leaf micro-kernel (`is_digit`, `is_hex_digit`, `is_alnum`, `pad2`, `pad_left`, `pad_right`, `escape_html`, `escape_json`, `levenshtein_distance`) |
@@ -42,11 +43,11 @@ PBLang `5.23.0` organizes reusable functionality into three explicit tiers. Alwa
 
 PBLang maintains strict honesty about every runtime, native binary, and archived workspace in the repository:
 
-| Artifact / Layer | Language | Mandatory Linked Libraries | Optional Lazy `dlopen` | Subprocess / Shell-Out | Status in `5.23.0` |
+| Artifact / Layer | Language | Mandatory Linked Libraries | Optional Lazy `dlopen` | Subprocess / Shell-Out | Status in `5.24.0` |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Stage-3 Host Runtime (`pblang`)** | Pure C99 (`runtime_stage3/`) | **`libc.so.6` + `libm.so.6` ONLY** | OpenSSL, SQLite3, X11, FreeType, zlib, OpenCL (loaded lazily only if feature used) | **`0` `system()` / `popen()`** | Active production host VM/JIT/CLI (`0` Rust / `0` `_ZN` symbols) |
-| **Stage-4 Native Runtime & x86-64 SSE2 `f64` Emitter (`sovereign_pure_runtime` + `codegen_x64`)** | 100% Pure `PBLang` (`stdlib/devtools/sovereign_pure_runtime.sapp`, `stdlib/native/codegen_x64.sapp`) | **`0` C, `0` Rust, `0` libc, `0` `.so`** (direct Linux x86-64 syscalls + native hardware IEEE-754 `f64`/SSE2 instructions: `cvtsi2sd`, `cvttsd2si`, `addsd`/`subsd`/`mulsd`/`divsd`/`sqrtsd`, `ucomisd`, `f64_neg`/`f64_abs`/`f64_fma`) | None | None | Active static ELF64 (`bench-f64`, `doctor --json` `"native_f64_sse2":true`) |
-| **Stdlib & CLI Tooling (`stdlib/`, `tools/`)** | 100% Pure `PBLang` (`.sapp`) | None | None | None (except explicit tool invocations via `proc_spawn_wait`) | Active (`58+` pure `.sapp` tools) |
+| **Stage-4 Native Runtime & x86-64 SSE2 `f64` Emitter (`sovereign_pure_runtime` + `codegen_x64`)** | 100% Pure `PBLang` (`stdlib/devtools/sovereign_pure_runtime.sapp`, `stdlib/native/codegen_x64.sapp`) | **`0` C, `0` Rust, `0` libc, `0` `.so`** (direct Linux x86-64 syscalls + native hardware IEEE-754 `f64`/SSE2 instructions: `cvtsi2sd`, `cvttsd2si`, `addsd`/`subsd`/`mulsd`/`divsd`/`sqrtsd`, `ucomisd`, `f64_neg`/`f64_abs`/`f64_fma`) | None | None | Active static ELF64 (`5.24.0-stage4-pure`, `bench-f64`, `doctor --json` `"native_f64_sse2":true`) |
+| **Stdlib & CLI Tooling (`stdlib/`, `tools/`)** | 100% Pure `PBLang` (`.sapp`) | None | None | None (except explicit tool invocations via `proc_spawn_wait`) | Active (`59+` pure `.sapp` tools) |
 | **Legacy Rust Workspace (`crates/`, `Cargo.toml`)** | Rust (archived reference) | Standard Cargo crates when manually built | — | — | Archived reference only; **not** required or linked by `pblang` |
 
 ---

@@ -1,0 +1,1531 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/testing/sovereign_isolated_test_runner.sapp — PBLang v5.24.0
+// Zero-dependency Universal Smart & Isolated Test Runner Engine.
+// Works seamlessly across ANY PBLang project (with or without `.git` or local `stdlib/`).
+//
+// Core Guarantees:
+//   - Zero external `stdlib:` imports (standalone leaf micro-kernel)
+//   - Least-privilege per-test VM capability classification (`sandbox_pure` -> `allow_all`)
+//   - Strict display & temp-dir isolation (`env -u DISPLAY -u XAUTHORITY -u WAYLAND_DISPLAY`,
+//     per-test `TMPDIR`/`TEMP`/`TMP` under `/tmp/pbtest_iso_*`, cleaned immediately after run)
+//   - Live-safety default: skips `tests/live/` and `// @live-only` unless explicitly included
+//   - Parallel OS-thread execution (`spawn` + `join_all`) with deterministic result order
+//   - Pre/post repo hygiene snapshot verification (`git status --porcelain` or filesystem listing)
+//   - Optional changed-only test selection (`--changed`) with safe full-suite fallback
+//
+// Supported Test Pragmas (leading `//` comment lines):
+//   // @live-only                  — skip by default unless `include_live: true`
+//   // @test-caps: sandbox         — force pure sandbox (`--sandbox`)
+//   // @test-caps: stdlib          — allow stdlib under sandbox
+//   // @test-caps: fs              — allow stdlib + filesystem under sandbox
+//   // @test-caps: fs,exec         — allow stdlib + filesystem + exec under sandbox
+//   // @test-caps: allow-all       — allow full host capabilities
+//
+// Usage:
+//   let ISO = import("stdlib:testing/sovereign_isolated_test_runner.sapp");
+//   let disc = ISO.iso_discover_tests(".", map{ include_live: false });
+//   let rep = ISO.iso_run_suite(disc["tests"], map{ root_dir: ".", workers: 2, timeout_sec: 60 });
+//   println(ISO.iso_format_summary(rep));
+//   // Or invoke directly as a zero-boilerplate CLI on any project:
+//   // pblang eval 'import("stdlib:testing/sovereign_isolated_test_runner.sapp").iso_cli_main()' --allow-all -- --workers 2
+
+let ISO_RUNNER_VERSION = "5.24.0";
+
+// ============================================================================
+// Internal Path, String & Sorting Helpers (Zero-Dependency)
+// ============================================================================
+
+// Reads an environment variable safely without throwing under restricted caps.
+// Complexity: O(1).
+fn _iso_env(name) {
+    let val = "";
+    try {
+        let raw = env_get(name);
+        if raw != nil { val = str(raw); }
+    } catch e {
+        val = "";
+    }
+    return val;
+}
+
+// Normalizes path separators to `/` and strips redundant trailing slashes.
+// Complexity: O(len(p)).
+fn _iso_norm_path(p) {
+    let s = str_trim(str(p));
+    if s == "" { return "."; }
+    s = str_replace_all(s, "\\", "/");
+    while len(s) > 1 and str_ends_with(s, "/") {
+        s = str_slice(s, 0, len(s) - 1);
+    }
+    if str_starts_with(s, "./") and len(s) > 2 {
+        s = str_slice(s, 2, len(s));
+    }
+    return s;
+}
+
+// Joins base and child path segments without duplicate slashes.
+// Complexity: O(len(base) + len(child)).
+fn _iso_join(base, child) {
+    let b = _iso_norm_path(base);
+    let c = str_replace_all(str_trim(str(child)), "\\", "/");
+    if c == "" or c == "." { return b; }
+    if str_starts_with(c, "/") { return _iso_norm_path(c); }
+    if b == "." or b == "" { return _iso_norm_path(c); }
+    if b == "/" { return "/" + c; }
+    return b + "/" + c;
+}
+
+// Returns the basename (final path component) of `p`.
+// Complexity: O(len(p)).
+fn _iso_basename(p) {
+    let s = _iso_norm_path(p);
+    let parts = str_split(s, "/");
+    if len(parts) == 0 { return s; }
+    return parts[len(parts) - 1];
+}
+
+// Returns the filename stem (basename without `.sapp` extension).
+// Complexity: O(len(p)).
+fn _iso_stem(p) {
+    let b = _iso_basename(p);
+    if str_ends_with(b, ".sapp") and len(b) > 5 {
+        return str_slice(b, 0, len(b) - 5);
+    }
+    return b;
+}
+
+// Returns true iff filename matches `*_test.sapp` or `test_*.sapp`.
+// Complexity: O(len(name)).
+fn _iso_is_test_filename(name) {
+    if not str_ends_with(name, ".sapp") { return false; }
+    return str_ends_with(name, "_test.sapp") or str_starts_with(name, "test_");
+}
+
+// Returns true iff directory name should be skipped during recursive project scans.
+// Complexity: O(1).
+fn _iso_is_ignored_dir(name) {
+    if name == "" or name == "." or name == ".." { return true; }
+    if str_starts_with(name, ".") { return true; }
+    return name == "node_modules" or name == "target" or name == "dist"
+        or name == "build" or name == "__pycache__" or name == "vendor";
+}
+
+// Deterministically sorts an array of strings using bottom-up merge sort.
+// Complexity: O(N log N).
+fn _iso_sort_strings(arr) {
+    let n = len(arr);
+    let cur = [];
+    let i = 0;
+    while i < n {
+        push(cur, str(arr[i]));
+        i = i + 1;
+    }
+    if n <= 1 { return cur; }
+    let width = 1;
+    while width < n {
+        let next_arr = [];
+        let left = 0;
+        while left < n {
+            let mid = left + width;
+            if mid > n { mid = n; }
+            let right = left + width * 2;
+            if right > n { right = n; }
+            let li = left;
+            let ri = mid;
+            while li < mid and ri < right {
+                if cur[li] <= cur[ri] {
+                    push(next_arr, cur[li]);
+                    li = li + 1;
+                } else {
+                    push(next_arr, cur[ri]);
+                    ri = ri + 1;
+                }
+            }
+            while li < mid {
+                push(next_arr, cur[li]);
+                li = li + 1;
+            }
+            while ri < right {
+                push(next_arr, cur[ri]);
+                ri = ri + 1;
+            }
+            left = left + width * 2;
+        }
+        cur = next_arr;
+        width = width * 2;
+    }
+    return cur;
+}
+
+// Deduplicates and sorts an array of strings deterministically.
+// Complexity: O(N log N).
+fn _iso_unique_sorted(arr) {
+    let sorted = _iso_sort_strings(arr);
+    let out = [];
+    let i = 0;
+    while i < len(sorted) {
+        if i == 0 or sorted[i] != sorted[i - 1] {
+            push(out, sorted[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// Computes a deterministic FNV-1a 32-bit digest string for temp-dir isolation.
+// Complexity: O(len(text)).
+fn _iso_hash_hex(text) {
+    let s = str(text);
+    let h = 2166136261;
+    let i = 0;
+    while i < len(s) {
+        let c = strcharcodeat(s, i);
+        h = bit_xor(h, c);
+        h = bit_and(h * 16777619, 4294967295);
+        i = i + 1;
+    }
+    return str(h);
+}
+
+// Safely reads a text file, returning empty string on error.
+// Complexity: O(file_bytes).
+fn _iso_read_text(path) {
+    let txt = "";
+    try {
+        if fs_is_file(path) {
+            let raw = fs_read(path);
+            if raw != nil { txt = str(raw); }
+        }
+    } catch e {
+        txt = "";
+    }
+    return txt;
+}
+
+// Safely parses a positive integer from string or number with fallback and clamping.
+// Complexity: O(1).
+fn _iso_parse_bounded_int(val, default_v, lo, hi) {
+    let out = default_v;
+    if is_number(val) and num_isfinite(val) {
+        out = floor(val);
+    } elif is_string(val) and len(str_trim(val)) > 0 {
+        try {
+            let p = parse_number(str_trim(val));
+            if is_number(p) and num_isfinite(p) {
+                out = floor(p);
+            }
+        } catch e {
+            out = default_v;
+        }
+    }
+    if out < lo { out = lo; }
+    if out > hi { out = hi; }
+    return out;
+}
+
+// Pure-PBLang recursive directory & file cleanup (iterative post-order traversal).
+// Complexity: O(total entries in dir_path).
+fn _iso_rm_tree(dir_path) {
+    let target = _iso_norm_path(dir_path);
+    if target == "" or target == "/" or target == "." or target == "/tmp" {
+        return false;
+    }
+    let exists0 = false;
+    try { exists0 = fs_exists(target) == true; } catch e { exists0 = false; }
+    if not exists0 { return true; }
+
+    let is_d0 = false;
+    try { is_d0 = fs_is_dir(target) == true; } catch e { is_d0 = false; }
+    if not is_d0 {
+        try { fs_remove(target); } catch e {}
+        let still_f = true;
+        try { still_f = fs_exists(target) == true; } catch e { still_f = false; }
+        return not still_f;
+    }
+
+    let walk = [target];
+    let dirs_post = [];
+    let guard = 0;
+    while len(walk) > 0 and guard < 20000 {
+        guard = guard + 1;
+        let cur = pop(walk);
+        push(dirs_post, cur);
+        let entries: any = [];
+        try {
+            let listed = fs_listdir(cur);
+            if is_array(listed) { entries = listed; }
+        } catch e {
+            entries = [];
+        }
+        let i = 0;
+        while i < len(entries) {
+            let name = str(entries[i]);
+            if name != "" and name != "." and name != ".." {
+                let child = cur + "/" + name;
+                let child_dir = false;
+                try { child_dir = fs_is_dir(child) == true; } catch e { child_dir = false; }
+                if child_dir {
+                    push(walk, child);
+                } else {
+                    try { fs_remove(child); } catch e {}
+                }
+            }
+            i = i + 1;
+        }
+    }
+
+    let di = len(dirs_post) - 1;
+    while di >= 0 {
+        try { fs_remove(dirs_post[di]); } catch e {}
+        di = di - 1;
+    }
+
+    let still = true;
+    try { still = fs_exists(target) == true; } catch e { still = false; }
+    return not still;
+}
+
+// Extracts the compact tail of stdout/stderr for crisp diagnostic reporting.
+// Complexity: O(len(txt)).
+fn _iso_tail_text(txt, max_lines = 16, max_chars = 1600) {
+    let s = str_trim(str_replace_all(str(txt), "\r\n", "\n"));
+    if s == "" { return ""; }
+    let lines = str_split(s, "\n");
+    let start_i = 0;
+    if len(lines) > max_lines {
+        start_i = len(lines) - max_lines;
+    }
+    let out = "";
+    let i = start_i;
+    while i < len(lines) {
+        if len(out) > 0 { out = out + "\n"; }
+        out = out + lines[i];
+        i = i + 1;
+    }
+    if len(out) > max_chars {
+        out = str_slice(out, len(out) - max_chars, len(out));
+    }
+    return out;
+}
+
+// Resolves the `pblang` executable cleanly from opts, `PBLANG_BIN`, `$HOME/.local/bin/pblang`, or `PATH`.
+// Complexity: O(1).
+fn _iso_resolve_pblang_bin(opts) {
+    if is_map(opts) {
+        let b = map_get(opts, "pblang_bin", nil);
+        if is_string(b) and str_trim(b) != "" {
+            return str_trim(b);
+        }
+    }
+    let env_bin = str_trim(_iso_env("PBLANG_BIN"));
+    if env_bin != "" { return env_bin; }
+
+    let home_dir = str_trim(_iso_env("HOME"));
+    if home_dir != "" {
+        let local_bin = _iso_join(home_dir, ".local/bin/pblang");
+        let has_local = false;
+        try { has_local = fs_is_file(local_bin) == true; } catch e { has_local = false; }
+        if has_local { return local_bin; }
+    }
+    return "pblang";
+}
+
+// Returns true iff a path lies inside a `live/` test directory.
+// Complexity: O(len(path)).
+fn _iso_is_live_dir_path(path) {
+    let p = _iso_norm_path(path);
+    return str_starts_with(p, "tests/live/")
+        or str_starts_with(p, "live/")
+        or str_contains(p, "/tests/live/")
+        or str_contains(p, "/live/");
+}
+
+// Returns true iff source text carries a top-level `// @live-only` pragma comment.
+// Complexity: O(len(src)).
+fn _iso_has_live_pragma(src) {
+    let lines = str_split(str_replace_all(str(src), "\r\n", "\n"), "\n");
+    let i = 0;
+    while i < len(lines) {
+        let tr = str_trim(lines[i]);
+        if str_starts_with(tr, "//") {
+            let body = str_trim(str_slice(tr, 2, len(tr)));
+            if str_starts_with(str_lower(body), "@live-only") {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Strips `//` comments and quoted string literal contents from a single line of code.
+// Complexity: O(len(line)).
+fn _iso_strip_code_line(line) {
+    let n = len(line);
+    let out = "";
+    let in_dq = false;
+    let in_sq = false;
+    let esc = false;
+    let i = 0;
+    while i < n {
+        let c = strcharcodeat(line, i);
+        if esc {
+            esc = false;
+            i = i + 1;
+            continue;
+        }
+        if in_dq {
+            if c == 92 { esc = true; }
+            elif c == 34 { in_dq = false; out = out + " "; }
+            i = i + 1;
+            continue;
+        }
+        if in_sq {
+            if c == 92 { esc = true; }
+            elif c == 39 { in_sq = false; out = out + " "; }
+            i = i + 1;
+            continue;
+        }
+        if c == 47 and i + 1 < n and strcharcodeat(line, i + 1) == 47 {
+            break;
+        }
+        if c == 34 {
+            in_dq = true;
+            out = out + " ";
+            i = i + 1;
+            continue;
+        }
+        if c == 39 {
+            in_sq = true;
+            out = out + " ";
+            i = i + 1;
+            continue;
+        }
+        out = out + str_slice(line, i, i + 1);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Strips only trailing `//` comments outside string literals (keeps string contents for import scanning).
+// Complexity: O(len(line)).
+fn _iso_strip_comments_only(line) {
+    let n = len(line);
+    let in_dq = false;
+    let in_sq = false;
+    let esc = false;
+    let i = 0;
+    while i < n {
+        let c = strcharcodeat(line, i);
+        if esc {
+            esc = false;
+            i = i + 1;
+            continue;
+        }
+        if in_dq {
+            if c == 92 { esc = true; }
+            elif c == 34 { in_dq = false; }
+            i = i + 1;
+            continue;
+        }
+        if in_sq {
+            if c == 92 { esc = true; }
+            elif c == 39 { in_sq = false; }
+            i = i + 1;
+            continue;
+        }
+        if c == 47 and i + 1 < n and strcharcodeat(line, i + 1) == 47 {
+            return str_slice(line, 0, i);
+        }
+        if c == 34 { in_dq = true; }
+        elif c == 39 { in_sq = true; }
+        i = i + 1;
+    }
+    return line;
+}
+
+// Checks whether an identifier character is valid (`A-Z`, `a-z`, `0-9`, `_`).
+// Complexity: O(1).
+fn _iso_is_ident_cc(cc) {
+    return (cc >= 48 and cc <= 57)
+        or (cc >= 65 and cc <= 90)
+        or (cc >= 97 and cc <= 122)
+        or cc == 95;
+}
+
+// Checks whether `needle` appears at a non-identifier left boundary in `haystack`.
+// Complexity: O(len(haystack) * len(needle)).
+fn _iso_has_token_prefix(haystack, needle) {
+    let nlen = len(needle);
+    let hlen = len(haystack);
+    if nlen == 0 or nlen > hlen { return false; }
+    let pos = 0;
+    while pos + nlen <= hlen {
+        let sub = str_slice(haystack, pos, hlen);
+        let idx = str_index_of(sub, needle);
+        if idx < 0 { return false; }
+        let abs_idx = pos + idx;
+        let left_ok = abs_idx == 0 or not _iso_is_ident_cc(strcharcodeat(haystack, abs_idx - 1));
+        if left_ok { return true; }
+        pos = abs_idx + 1;
+    }
+    return false;
+}
+
+// Parses an explicit `// @test-caps: <spec>` pragma if present in source comments.
+// Complexity: O(len(src)).
+fn _iso_parse_caps_pragma(src) {
+    let lines = str_split(str_replace_all(str(src), "\r\n", "\n"), "\n");
+    let i = 0;
+    while i < len(lines) {
+        let tr = str_trim(lines[i]);
+        if str_starts_with(tr, "//") {
+            let body = str_trim(str_slice(tr, 2, len(tr)));
+            let low = str_lower(body);
+            if str_starts_with(low, "@test-caps:") {
+                let spec = str_trim(str_slice(low, 11, len(low)));
+                let sp = str_index_of(spec, " ");
+                if sp > 0 { spec = str_slice(spec, 0, sp); }
+                return spec;
+            }
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+// ============================================================================
+// 1. Test Discovery (Live-Safe by Default, Project-Agnostic)
+// ============================================================================
+
+// Recursively discovers `*_test.sapp` and `test_*.sapp` files under `root_dir` (or explicit `opts["paths"]`).
+// Skips `tests/live/` and `// @live-only` tests by default unless `opts["include_live"] == true`.
+// Complexity: O(F log F + total_live_check_bytes) where F is number of discovered files.
+fn iso_discover_tests(root_dir = ".", opts = nil) {
+    let root = _iso_norm_path(root_dir);
+    let include_live = is_map(opts) and map_get(opts, "include_live", false) == true;
+    let filter_sub = "";
+    if is_map(opts) {
+        let fraw = map_get(opts, "filter", nil);
+        if is_string(fraw) { filter_sub = str_trim(fraw); }
+    }
+    let explicit_paths: any = [];
+    if is_map(opts) {
+        let praw = map_get(opts, "paths", nil);
+        if is_array(praw) { explicit_paths = praw; }
+    }
+
+    let raw_candidates = [];
+
+    if len(explicit_paths) > 0 {
+        let pi = 0;
+        while pi < len(explicit_paths) {
+            let item = str_trim(str(explicit_paths[pi]));
+            if item != "" {
+                let full_item = if str_starts_with(item, "/") { _iso_norm_path(item) } else { _iso_join(root, item) };
+                let is_f = false;
+                let is_d = false;
+                try { is_f = fs_is_file(full_item) == true; } catch e { is_f = false; }
+                try { is_d = fs_is_dir(full_item) == true; } catch e { is_d = false; }
+
+                if is_f and str_ends_with(full_item, ".sapp") {
+                    let stored = if str_starts_with(item, "/") { full_item } else { _iso_norm_path(item) };
+                    push(raw_candidates, stored);
+                } elif is_d {
+                    let base_rel = if str_starts_with(item, "/") { full_item } else { _iso_norm_path(item) };
+                    let stack = [base_rel];
+                    while len(stack) > 0 {
+                        let cur_rel = pop(stack);
+                        let cur_full = if str_starts_with(cur_rel, "/") { cur_rel } else { _iso_join(root, cur_rel) };
+                        let entries: any = [];
+                        try {
+                            let listed = fs_listdir(cur_full);
+                            if is_array(listed) { entries = listed; }
+                        } catch e {
+                            entries = [];
+                        }
+                        let ei = 0;
+                        while ei < len(entries) {
+                            let ename = str(entries[ei]);
+                            if not _iso_is_ignored_dir(ename) {
+                                let child_rel = _iso_join(cur_rel, ename);
+                                let child_full = if str_starts_with(child_rel, "/") { child_rel } else { _iso_join(root, child_rel) };
+                                let cd = false;
+                                try { cd = fs_is_dir(child_full) == true; } catch e { cd = false; }
+                                if cd {
+                                    push(stack, child_rel);
+                                } elif _iso_is_test_filename(ename) {
+                                    push(raw_candidates, child_rel);
+                                }
+                            }
+                            ei = ei + 1;
+                        }
+                    }
+                }
+            }
+            pi = pi + 1;
+        }
+    } else {
+        let tests_dir = _iso_join(root, "tests");
+        let has_tests_dir = false;
+        try { has_tests_dir = fs_is_dir(tests_dir) == true; } catch e { has_tests_dir = false; }
+        let start_rel = if has_tests_dir { "tests" } else { "." };
+        let stack = [start_rel];
+        while len(stack) > 0 {
+            let cur_rel = pop(stack);
+            let cur_full = _iso_join(root, cur_rel);
+            let entries: any = [];
+            try {
+                let listed = fs_listdir(cur_full);
+                if is_array(listed) { entries = listed; }
+            } catch e {
+                entries = [];
+            }
+            let ei = 0;
+            while ei < len(entries) {
+                let ename = str(entries[ei]);
+                if not _iso_is_ignored_dir(ename) {
+                    let child_rel = if cur_rel == "." { ename } else { cur_rel + "/" + ename };
+                    let child_full = _iso_join(root, child_rel);
+                    let cd = false;
+                    try { cd = fs_is_dir(child_full) == true; } catch e { cd = false; }
+                    if cd {
+                        push(stack, child_rel);
+                    } elif _iso_is_test_filename(ename) {
+                        push(raw_candidates, child_rel);
+                    }
+                }
+                ei = ei + 1;
+            }
+        }
+    }
+
+    let sorted_all = _iso_unique_sorted(raw_candidates);
+    let tests = [];
+    let skipped_live = [];
+    let ci = 0;
+    while ci < len(sorted_all) {
+        let cand = sorted_all[ci];
+        if filter_sub != "" and not str_contains(str_lower(cand), str_lower(filter_sub)) {
+            ci = ci + 1;
+            continue;
+        }
+        let full_cand = if str_starts_with(cand, "/") { cand } else { _iso_join(root, cand) };
+        let is_live = _iso_is_live_dir_path(cand);
+        if not is_live {
+            let src_txt = _iso_read_text(full_cand);
+            if _iso_has_live_pragma(src_txt) {
+                is_live = true;
+            }
+        }
+        if is_live and not include_live {
+            push(skipped_live, cand);
+        } else {
+            push(tests, cand);
+        }
+        ci = ci + 1;
+    }
+
+    return map{
+        ok: true,
+        root: root,
+        tests: tests,
+        skipped_live: skipped_live,
+        total_discovered: len(tests),
+        skipped_live_count: len(skipped_live)
+    };
+}
+
+// ============================================================================
+// 2. Smart Least-Privilege Capability Classifier
+// ============================================================================
+
+// Classifies the minimum VM capability profile required to execute `test_path`.
+// Honors explicit `// @test-caps:` pragmas first; otherwise inspects non-comment code.
+// Complexity: O(len(source_text)).
+fn iso_classify_capabilities(test_path, source_text = nil, opts = nil) {
+    let src = "";
+    if is_string(source_text) {
+        src = str(source_text);
+    } else {
+        src = _iso_read_text(str(test_path));
+    }
+    let strict_sandbox = is_map(opts) and map_get(opts, "strict_sandbox", false) == true;
+
+    let lines = str_split(str_replace_all(src, "\r\n", "\n"), "\n");
+    let has_network = false;
+    let has_priv_io = false;
+    let has_exec = false;
+    let has_fs = false;
+    let has_stdlib = false;
+
+    let stdlib_dq = "im" + "port(\"stdlib:";
+    let stdlib_sq = "im" + "port('stdlib:";
+
+    let i = 0;
+    while i < len(lines) {
+        let raw_ln = lines[i];
+        let tr = str_trim(raw_ln);
+        if tr == "" or str_starts_with(tr, "//") {
+            i = i + 1;
+            continue;
+        }
+        let no_cmt = _iso_strip_comments_only(raw_ln);
+        if str_contains(no_cmt, stdlib_dq) or str_contains(no_cmt, stdlib_sq) {
+            has_stdlib = true;
+        }
+        let code_ln = _iso_strip_code_line(raw_ln);
+
+        if _iso_has_token_prefix(code_ln, "http_")
+            or _iso_has_token_prefix(code_ln, "tcp_")
+            or _iso_has_token_prefix(code_ln, "udp_")
+            or _iso_has_token_prefix(code_ln, "tls_")
+            or _iso_has_token_prefix(code_ln, "ws_") {
+            has_network = true;
+            has_priv_io = true;
+        }
+        if _iso_has_token_prefix(code_ln, "ffi_")
+            or _iso_has_token_prefix(code_ln, "db_open")
+            or _iso_has_token_prefix(code_ln, "sqlite_")
+            or _iso_has_token_prefix(code_ln, "gfx_") {
+            has_priv_io = true;
+        }
+        if _iso_has_token_prefix(code_ln, "proc_spawn")
+            or _iso_has_token_prefix(code_ln, "exec(")
+            or _iso_has_token_prefix(code_ln, "os_exec(")
+            or _iso_has_token_prefix(code_ln, "shell_exec(") {
+            has_exec = true;
+        }
+        if _iso_has_token_prefix(code_ln, "fs_read")
+            or _iso_has_token_prefix(code_ln, "fs_write")
+            or _iso_has_token_prefix(code_ln, "fs_exists")
+            or _iso_has_token_prefix(code_ln, "fs_mkdir")
+            or _iso_has_token_prefix(code_ln, "fs_remove")
+            or _iso_has_token_prefix(code_ln, "fs_listdir")
+            or _iso_has_token_prefix(code_ln, "fs_is_file")
+            or _iso_has_token_prefix(code_ln, "fs_is_dir")
+            or _iso_has_token_prefix(code_ln, "fs_stat")
+            or _iso_has_token_prefix(code_ln, "fs_append")
+            or _iso_has_token_prefix(code_ln, "fs_copy")
+            or _iso_has_token_prefix(code_ln, "fs_rename") {
+            has_fs = true;
+        }
+        i = i + 1;
+    }
+
+    let pragma = _iso_parse_caps_pragma(src);
+    let profile = "sandbox_pure";
+    let flags = ["--sandbox"];
+    let reason = "pure logic/math test: zero fs/exec/net/ffi capabilities needed";
+    let pragma_used = false;
+    let strict_forced = false;
+
+    if pragma != "" {
+        pragma_used = true;
+        if pragma == "sandbox" or pragma == "sandbox_pure" {
+            profile = "sandbox_pure";
+            flags = ["--sandbox"];
+            reason = "explicit @test-caps: sandbox pragma";
+        } elif pragma == "stdlib" or pragma == "sandbox_stdlib" {
+            profile = "sandbox_stdlib";
+            flags = ["--sandbox", "--allow-stdlib"];
+            reason = "explicit @test-caps: stdlib pragma";
+        } elif pragma == "fs" or pragma == "sandbox_fs" {
+            profile = "sandbox_fs";
+            flags = ["--sandbox", "--allow-stdlib", "--allow-fs"];
+            reason = "explicit @test-caps: fs pragma";
+        } elif pragma == "fs,exec" or pragma == "exec,fs" or pragma == "exec" or pragma == "sandbox_fs_exec" {
+            profile = "sandbox_fs_exec";
+            flags = ["--sandbox", "--allow-stdlib", "--allow-fs", "--allow-exec"];
+            reason = "explicit @test-caps: fs,exec pragma";
+        } elif pragma == "allow-all" or pragma == "allow_all" {
+            profile = "allow_all";
+            flags = ["--allow-all"];
+            reason = "explicit @test-caps: allow-all pragma";
+        } else {
+            pragma_used = false;
+        }
+    }
+
+    if not pragma_used {
+        if has_priv_io {
+            profile = "allow_all";
+            flags = ["--allow-all"];
+            reason = if has_network {
+                "uses network/socket APIs (http/tcp/udp/tls/ws)"
+            } else {
+                "uses privileged native APIs (ffi/sqlite/db_open/gfx)"
+            };
+        } elif has_exec {
+            profile = "sandbox_fs_exec";
+            flags = ["--sandbox", "--allow-stdlib", "--allow-fs", "--allow-exec"];
+            reason = "uses subprocess execution (proc_spawn/exec); network & ffi remain denied";
+        } elif has_fs {
+            profile = "sandbox_fs";
+            flags = ["--sandbox", "--allow-stdlib", "--allow-fs"];
+            reason = "uses filesystem APIs; exec, network & ffi remain denied";
+        } elif has_stdlib {
+            profile = "sandbox_stdlib";
+            flags = ["--sandbox", "--allow-stdlib"];
+            reason = "imports stdlib modules only; fs, exec, network & ffi remain denied";
+        }
+    }
+
+    if strict_sandbox and (profile == "allow_all" or profile == "sandbox_fs_exec") {
+        profile = "sandbox_strict";
+        flags = ["--sandbox"];
+        reason = "strict_sandbox forced: denied privileged capabilities (" + reason + ")";
+        strict_forced = true;
+    }
+
+    return map{
+        profile: profile,
+        flags: flags,
+        reason: reason,
+        has_network: has_network,
+        has_exec: has_exec,
+        has_fs: has_fs,
+        has_stdlib: has_stdlib,
+        pragma_used: pragma_used,
+        strict_forced: strict_forced
+    };
+}
+
+// ============================================================================
+// 3. Git-Aware Changed-Test Selection & Repo Hygiene Snapshot
+// ============================================================================
+
+// Selects tests affected by uncommitted git changes in `root_dir`.
+// Gracefully returns all tests for non-git projects or when 0 direct test hits occur.
+// Complexity: O(T * (C + file_size)) where T is test count and C is changed file count.
+fn iso_select_changed(root_dir = ".", all_tests = []) {
+    let root = _iso_norm_path(root_dir);
+    let tests_in = if is_array(all_tests) { all_tests } else { [] };
+
+    let git_ok = false;
+    let git_out = "";
+    try {
+        let r = proc_spawn_wait("git", ["-C", root, "status", "--porcelain"]);
+        if r != nil and r.exit_code == 0 {
+            git_ok = true;
+            git_out = str(r.stdout);
+        }
+    } catch e {
+        git_ok = false;
+    }
+
+    if not git_ok {
+        return map{
+            ok: true,
+            git_available: false,
+            selected: tests_in,
+            changed_files: [],
+            fallback_all: false
+        };
+    }
+
+    let lines = str_split(str_replace_all(git_out, "\r\n", "\n"), "\n");
+    let changed_files = [];
+    let changed_needles = [];
+    let li = 0;
+    while li < len(lines) {
+        let ln = lines[li];
+        if len(ln) >= 4 {
+            let path_part = str_trim(str_slice(ln, 3, len(ln)));
+            let arrow = str_index_of(path_part, " -> ");
+            if arrow >= 0 {
+                path_part = str_trim(str_slice(path_part, arrow + 4, len(path_part)));
+            }
+            if str_starts_with(path_part, "\"") and str_ends_with(path_part, "\"") and len(path_part) >= 2 {
+                path_part = str_slice(path_part, 1, len(path_part) - 1);
+            }
+            path_part = _iso_norm_path(path_part);
+            if path_part != "" and path_part != "." {
+                push(changed_files, path_part);
+                let bname = _iso_basename(path_part);
+                let stem = _iso_stem(path_part);
+                if len(bname) >= 3 { push(changed_needles, bname); }
+                if len(stem) >= 4 { push(changed_needles, stem); }
+            }
+        }
+        li = li + 1;
+    }
+
+    changed_files = _iso_unique_sorted(changed_files);
+    changed_needles = _iso_unique_sorted(changed_needles);
+
+    if len(changed_files) == 0 {
+        return map{
+            ok: true,
+            git_available: true,
+            selected: tests_in,
+            changed_files: [],
+            fallback_all: true
+        };
+    }
+
+    let selected = [];
+    let ti = 0;
+    while ti < len(tests_in) {
+        let tpath = _iso_norm_path(tests_in[ti]);
+        let matched = false;
+        let ci = 0;
+        while ci < len(changed_files) {
+            let cf = changed_files[ci];
+            if tpath == cf or str_ends_with(tpath, "/" + cf) or str_ends_with(cf, "/" + tpath) {
+                matched = true;
+                break;
+            }
+            ci = ci + 1;
+        }
+        if not matched and len(changed_needles) > 0 {
+            let full_t = if str_starts_with(tpath, "/") { tpath } else { _iso_join(root, tpath) };
+            let src = _iso_read_text(full_t);
+            let ni = 0;
+            while ni < len(changed_needles) {
+                if str_contains(src, changed_needles[ni]) {
+                    matched = true;
+                    break;
+                }
+                ni = ni + 1;
+            }
+        }
+        if matched {
+            push(selected, tests_in[ti]);
+        }
+        ti = ti + 1;
+    }
+
+    let fallback_all = false;
+    if len(selected) == 0 {
+        selected = tests_in;
+        fallback_all = true;
+    }
+
+    return map{
+        ok: true,
+        git_available: true,
+        selected: selected,
+        changed_files: changed_files,
+        fallback_all: fallback_all
+    };
+}
+
+// Captures a project hygiene snapshot (`git status --porcelain` if `.git` exists,
+// else sorted top-level directory listing of `root_dir`) to detect test pollution.
+// Complexity: O(E log E) where E is status or top-level entry count.
+fn iso_snapshot_repo(root_dir = ".") {
+    let root = _iso_norm_path(root_dir);
+    let has_git = false;
+    try { has_git = fs_exists(_iso_join(root, ".git")) == true; } catch e { has_git = false; }
+
+    if has_git {
+        let git_ok = false;
+        let git_out = "";
+        try {
+            let r = proc_spawn_wait("git", ["-C", root, "status", "--porcelain"]);
+            if r != nil and r.exit_code == 0 {
+                git_ok = true;
+                git_out = str(r.stdout);
+            }
+        } catch e {
+            git_ok = false;
+        }
+        if git_ok {
+            let raw_lines = str_split(str_replace_all(git_out, "\r\n", "\n"), "\n");
+            let entries = [];
+            let i = 0;
+            while i < len(raw_lines) {
+                if str_trim(raw_lines[i]) != "" {
+                    push(entries, raw_lines[i]);
+                }
+                i = i + 1;
+            }
+            entries = _iso_sort_strings(entries);
+            let sig = "";
+            let si = 0;
+            while si < len(entries) {
+                if si > 0 { sig = sig + "\n"; }
+                sig = sig + entries[si];
+                si = si + 1;
+            }
+            return map{
+                mode: "git",
+                root: root,
+                entries: entries,
+                signature: sig
+            };
+        }
+    }
+
+    let entries = [];
+    try {
+        let listed = fs_listdir(root);
+        if is_array(listed) {
+            let i = 0;
+            while i < len(listed) {
+                let ename = str(listed[i]);
+                if ename != "" and ename != "." and ename != ".." {
+                    let full_e = _iso_join(root, ename);
+                    let is_d = false;
+                    try { is_d = fs_is_dir(full_e) == true; } catch e { is_d = false; }
+                    push(entries, if is_d { ename + "/" } else { ename });
+                }
+                i = i + 1;
+            }
+        }
+    } catch e {
+        entries = [];
+    }
+    entries = _iso_sort_strings(entries);
+    let sig = "";
+    let si = 0;
+    while si < len(entries) {
+        if si > 0 { sig = sig + "\n"; }
+        sig = sig + entries[si];
+        si = si + 1;
+    }
+    return map{
+        mode: "fs",
+        root: root,
+        entries: entries,
+        signature: sig
+    };
+}
+
+// Computes added and removed entries between two repo hygiene snapshots.
+// Complexity: O(|before| + |after|).
+fn _iso_diff_snapshots(before_snap, after_snap) {
+    let b_map = map{};
+    let a_map = map{};
+    let b_entries = map_get(before_snap, "entries", []);
+    let a_entries = map_get(after_snap, "entries", []);
+    let i = 0;
+    while i < len(b_entries) {
+        b_map[str(b_entries[i])] = true;
+        i = i + 1;
+    }
+    let j = 0;
+    while j < len(a_entries) {
+        a_map[str(a_entries[j])] = true;
+        j = j + 1;
+    }
+    let added = [];
+    let removed = [];
+    let k = 0;
+    while k < len(a_entries) {
+        let ek = str(a_entries[k]);
+        if not map_has(b_map, ek) { push(added, ek); }
+        k = k + 1;
+    }
+    let m = 0;
+    while m < len(b_entries) {
+        let em = str(b_entries[m]);
+        if not map_has(a_map, em) { push(removed, em); }
+        m = m + 1;
+    }
+    return map{ added: added, removed: removed };
+}
+
+// ============================================================================
+// 4. Isolated Single-Test & Parallel Suite Execution
+// ============================================================================
+
+// Executes one test file in an isolated process with:
+//   - least-privilege capability flags (`iso_classify_capabilities`)
+//   - unset display vars (`DISPLAY`, `XAUTHORITY`, `WAYLAND_DISPLAY`)
+//   - unique per-test `TMPDIR`/`TEMP`/`TMP` directory cleaned immediately after run
+//   - hard wall-clock timeout via `timeout <N>s`
+//   - automatic working-directory scoping via `env -C <root_dir>`
+// Complexity: O(test_runtime + tmp_cleanup_entries).
+fn iso_run_one(test_path, opts = nil) {
+    let root_dir = ".";
+    let timeout_sec = 60;
+    let run_idx = 0;
+    if is_map(opts) {
+        let rraw = map_get(opts, "root_dir", nil);
+        if is_string(rraw) and str_trim(rraw) != "" {
+            root_dir = _iso_norm_path(rraw);
+        }
+        timeout_sec = _iso_parse_bounded_int(map_get(opts, "timeout_sec", 60), 60, 1, 3600);
+        run_idx = _iso_parse_bounded_int(map_get(opts, "run_idx", 0), 0, 0, 1000000);
+    }
+
+    let pblang_bin = _iso_resolve_pblang_bin(opts);
+    let t_norm = _iso_norm_path(test_path);
+    let full_test_path = if str_starts_with(t_norm, "/") { t_norm } else { _iso_join(root_dir, t_norm) };
+    let exec_test_path = t_norm;
+
+    let cap = iso_classify_capabilities(full_test_path, nil, opts);
+
+    let pid_v = 0;
+    try { pid_v = floor(os_pid()); } catch e { pid_v = 0; }
+    let stamp = str(pid_v) + "_" + str(run_idx) + "_" + _iso_hash_hex(full_test_path + ":" + str(floor(now_ms())));
+    let iso_tmp = "/tmp/pbtest_iso_" + str(run_idx) + "_" + _iso_hash_hex(stamp);
+    try { fs_mkdirs(iso_tmp); } catch e {}
+
+    let cur_cwd = "";
+    try { cur_cwd = _iso_norm_path(cwd()); } catch e { cur_cwd = ""; }
+
+    let cmd_args = [str(timeout_sec) + "s", "env"];
+    if root_dir != "." and root_dir != "" and root_dir != cur_cwd {
+        push(cmd_args, "-C");
+        push(cmd_args, root_dir);
+    }
+    push(cmd_args, "-u");
+    push(cmd_args, "DISPLAY");
+    push(cmd_args, "-u");
+    push(cmd_args, "XAUTHORITY");
+    push(cmd_args, "-u");
+    push(cmd_args, "WAYLAND_DISPLAY");
+    push(cmd_args, "TMPDIR=" + iso_tmp);
+    push(cmd_args, "TEMP=" + iso_tmp);
+    push(cmd_args, "TMP=" + iso_tmp);
+    push(cmd_args, "NO_COLOR=1");
+    push(cmd_args, "PBLANG_TEST_ISOLATED=1");
+    push(cmd_args, "PBLANG_BIN=" + pblang_bin);
+
+    let local_stdlib = _iso_join(root_dir, "stdlib");
+    let has_local_stdlib = false;
+    try { has_local_stdlib = fs_is_dir(local_stdlib) == true; } catch e { has_local_stdlib = false; }
+    if has_local_stdlib {
+        let stdlib_abs = if str_starts_with(local_stdlib, "/") {
+            local_stdlib
+        } elif cur_cwd != "" {
+            _iso_join(cur_cwd, local_stdlib)
+        } else {
+            local_stdlib
+        };
+        push(cmd_args, "PBLANG_STDLIB=" + stdlib_abs);
+    }
+
+    push(cmd_args, pblang_bin);
+    push(cmd_args, "run");
+    let cap_flags = cap["flags"];
+    let fi = 0;
+    while fi < len(cap_flags) {
+        push(cmd_args, str(cap_flags[fi]));
+        fi = fi + 1;
+    }
+    push(cmd_args, exec_test_path);
+
+    let t0 = now_ms();
+    let exit_code = -1;
+    let out_s = "";
+    let err_s = "";
+    try {
+        let proc_r = proc_spawn_wait("timeout", cmd_args);
+        if proc_r != nil {
+            exit_code = floor(proc_r.exit_code);
+            out_s = str(proc_r.stdout);
+            err_s = str(proc_r.stderr);
+        }
+    } catch e {
+        exit_code = -1;
+        err_s = "spawn failed: " + str(e);
+    }
+    let dt_ms = floor(now_ms() - t0);
+    if dt_ms < 0 { dt_ms = 0; }
+
+    let timed_out = (exit_code == 124);
+    let tmp_cleaned = _iso_rm_tree(iso_tmp);
+    let passed = (exit_code == 0) and (not timed_out);
+
+    return map{
+        ok: passed and tmp_cleaned,
+        passed: passed,
+        test: test_path,
+        profile: cap["profile"],
+        flags: cap["flags"],
+        reason: cap["reason"],
+        exit_code: exit_code,
+        timed_out: timed_out,
+        elapsed_ms: dt_ms,
+        isolated_display: true,
+        tmp_dir: iso_tmp,
+        tmp_cleaned: tmp_cleaned,
+        stdout_tail: _iso_tail_text(out_s, 16, 1600),
+        stderr_tail: _iso_tail_text(err_s, 16, 1600)
+    };
+}
+
+// Helper to bind fresh parameters per OS thread avoiding loop-variable closure aliasing.
+// Complexity: O(1) thread launch.
+fn _iso_spawn_one(t_path, one_opts) {
+    return spawn(fn() {
+        return iso_run_one(t_path, one_opts);
+    });
+}
+
+// Runs a suite of test files sequentially (`workers <= 1`) or in parallel OS threads
+// (`workers = 2..16`) with pre/post repo hygiene checks and deterministic result ordering.
+// Complexity: O(sum(test_runtimes) / workers + repo_snapshot_cost).
+fn iso_run_suite(test_paths, opts = nil) {
+    let tests_list = if is_array(test_paths) { test_paths } else { [] };
+    let root_dir = ".";
+    let workers = 1;
+    let timeout_sec = 60;
+    let fail_fast = false;
+    let strict_sandbox = false;
+    let skipped_live_count = 0;
+    let pblang_bin = _iso_resolve_pblang_bin(opts);
+
+    if is_map(opts) {
+        let rraw = map_get(opts, "root_dir", nil);
+        if is_string(rraw) and str_trim(rraw) != "" {
+            root_dir = _iso_norm_path(rraw);
+        }
+        workers = _iso_parse_bounded_int(map_get(opts, "workers", 1), 1, 1, 16);
+        timeout_sec = _iso_parse_bounded_int(map_get(opts, "timeout_sec", 60), 60, 1, 3600);
+        fail_fast = map_get(opts, "fail_fast", false) == true;
+        strict_sandbox = map_get(opts, "strict_sandbox", false) == true;
+        skipped_live_count = _iso_parse_bounded_int(map_get(opts, "skipped_live_count", 0), 0, 0, 1000000);
+    }
+
+    let before_snap = iso_snapshot_repo(root_dir);
+    let suite_t0 = now_ms();
+    let results = [];
+    let total_n = len(tests_list);
+    let workers_used = if workers > total_n and total_n > 0 { total_n } else { workers };
+    if workers_used < 1 { workers_used = 1; }
+
+    if workers_used <= 1 or total_n <= 1 {
+        let i = 0;
+        while i < total_n {
+            let one_opts = map{
+                root_dir: root_dir,
+                pblang_bin: pblang_bin,
+                timeout_sec: timeout_sec,
+                strict_sandbox: strict_sandbox,
+                run_idx: i
+            };
+            let res = iso_run_one(tests_list[i], one_opts);
+            push(results, res);
+            if fail_fast and not res["passed"] {
+                break;
+            }
+            i = i + 1;
+        }
+    } else {
+        let offset = 0;
+        while offset < total_n {
+            let handles = [];
+            let wave_end = offset + workers_used;
+            if wave_end > total_n { wave_end = total_n; }
+            let idx = offset;
+            while idx < wave_end {
+                let one_opts = map{
+                    root_dir: root_dir,
+                    pblang_bin: pblang_bin,
+                    timeout_sec: timeout_sec,
+                    strict_sandbox: strict_sandbox,
+                    run_idx: idx
+                };
+                push(handles, _iso_spawn_one(tests_list[idx], one_opts));
+                idx = idx + 1;
+            }
+            let wave_res = join_all(handles);
+            let wave_failed = false;
+            let wi = 0;
+            while wi < len(wave_res) {
+                let item_r = wave_res[wi];
+                push(results, item_r);
+                if not item_r["passed"] {
+                    wave_failed = true;
+                }
+                wi = wi + 1;
+            }
+            if fail_fast and wave_failed {
+                break;
+            }
+            offset = wave_end;
+        }
+    }
+
+    let elapsed_ms = floor(now_ms() - suite_t0);
+    if elapsed_ms < 0 { elapsed_ms = 0; }
+
+    let after_snap = iso_snapshot_repo(root_dir);
+    let hygiene_clean = before_snap["signature"] == after_snap["signature"];
+    let hygiene_diff = _iso_diff_snapshots(before_snap, after_snap);
+
+    let passed_cnt = 0;
+    let failed_cnt = 0;
+    let all_tmp_cleaned = true;
+    let all_display_isolated = true;
+    let profiles_used = map{};
+
+    let ri = 0;
+    while ri < len(results) {
+        let r = results[ri];
+        if r["passed"] { passed_cnt = passed_cnt + 1; } else { failed_cnt = failed_cnt + 1; }
+        if not r["tmp_cleaned"] { all_tmp_cleaned = false; }
+        if not r["isolated_display"] { all_display_isolated = false; }
+        let prof = str(r["profile"]);
+        let prev_c = map_get(profiles_used, prof, 0);
+        profiles_used[prof] = prev_c + 1;
+        ri = ri + 1;
+    }
+
+    let suite_ok = (failed_cnt == 0) and hygiene_clean and all_tmp_cleaned;
+
+    return map{
+        ok: suite_ok,
+        version: ISO_RUNNER_VERSION,
+        root: root_dir,
+        total: len(results),
+        passed: passed_cnt,
+        failed: failed_cnt,
+        skipped_live_count: skipped_live_count,
+        workers_used: workers_used,
+        hygiene_clean: hygiene_clean,
+        hygiene_mode: after_snap["mode"],
+        hygiene_diff: hygiene_diff,
+        all_tmp_cleaned: all_tmp_cleaned,
+        all_display_isolated: all_display_isolated,
+        elapsed_ms: elapsed_ms,
+        profiles_used: profiles_used,
+        results: results
+    };
+}
+
+// ============================================================================
+// 5. Human-Readable Report Formatter & Standalone CLI Entry Point
+// ============================================================================
+
+// Formats a structured suite report returned by `iso_run_suite` into a clear text summary.
+// Complexity: O(len(results)).
+fn iso_format_summary(rep) {
+    let status_lbl = if rep["ok"] { "PASS" } else { "FAIL" };
+    let out = "========================================================================\n";
+    out = out + " PBLang v" + str(rep["version"]) + " Universal Isolated Test Runner [" + status_lbl + "]\n";
+    out = out + "========================================================================\n";
+    out = out + "  Root       : " + str(rep["root"]) + "\n";
+    out = out + "  Summary    : " + str(rep["passed"]) + "/" + str(rep["total"]) + " passed, "
+        + str(rep["failed"]) + " failed, " + str(rep["skipped_live_count"]) + " live-skipped\n";
+    out = out + "  Execution  : workers=" + str(rep["workers_used"]) + ", elapsed=" + str(rep["elapsed_ms"]) + "ms\n";
+    out = out + "  Isolation  : display_isolated=" + str(rep["all_display_isolated"])
+        + ", tmp_cleaned=" + str(rep["all_tmp_cleaned"])
+        + ", repo_hygiene=" + str(rep["hygiene_clean"]) + " (" + str(rep["hygiene_mode"]) + ")\n";
+
+    let profs = rep["profiles_used"];
+    let pkeys = _iso_sort_strings(map_keys(profs));
+    if len(pkeys) > 0 {
+        let pstr = "";
+        let pi = 0;
+        while pi < len(pkeys) {
+            if pi > 0 { pstr = pstr + ", "; }
+            pstr = pstr + pkeys[pi] + "=" + str(profs[pkeys[pi]]);
+            pi = pi + 1;
+        }
+        out = out + "  Profiles   : " + pstr + "\n";
+    }
+
+    let results = rep["results"];
+    if len(results) > 0 {
+        out = out + "------------------------------------------------------------------------\n";
+        let ri = 0;
+        while ri < len(results) {
+            let r = results[ri];
+            let tag = if r["passed"] { "[PASS]" } elif r["timed_out"] { "[TIME]" } else { "[FAIL]" };
+            out = out + "  " + tag + " (" + str(r["profile"]) + ", " + str(r["elapsed_ms"]) + "ms) " + str(r["test"]) + "\n";
+            if not r["passed"] {
+                let err_t = str(r["stderr_tail"]);
+                let out_t = str(r["stdout_tail"]);
+                if err_t != "" {
+                    out = out + "         stderr: " + str_replace_all(err_t, "\n", " | ") + "\n";
+                } elif out_t != "" {
+                    out = out + "         stdout: " + str_replace_all(out_t, "\n", " | ") + "\n";
+                }
+            }
+            ri = ri + 1;
+        }
+    }
+
+    if not rep["hygiene_clean"] {
+        let hdiff = rep["hygiene_diff"];
+        out = out + "  [HYGIENE WARN] Repo state changed during test run! added="
+            + str(len(hdiff["added"])) + " removed=" + str(len(hdiff["removed"])) + "\n";
+    }
+    out = out + "========================================================================";
+    return out;
+}
+
+// Collects user arguments cleanly when invoked via `pblang eval` or direct function call.
+// Complexity: O(len(argv)).
+fn _iso_collect_cli_args(cli_args) {
+    if is_array(cli_args) {
+        let copied = [];
+        let ci = 0;
+        while ci < len(cli_args) {
+            push(copied, str(cli_args[ci]));
+            ci = ci + 1;
+        }
+        return copied;
+    }
+    let raw: any = [];
+    try {
+        let a = os_args();
+        if is_array(a) { raw = a; }
+    } catch e {
+        raw = [];
+    }
+    let out = [];
+    let after_sep = false;
+    let i = 0;
+    while i < len(raw) {
+        let tok = str(raw[i]);
+        if not after_sep {
+            if tok == "--" {
+                after_sep = true;
+                i = i + 1;
+                continue;
+            }
+            if i == 0 and (str_ends_with(tok, ".sapp") or str_ends_with(tok, "pblang") or tok == "eval" or tok == "run") {
+                i = i + 1;
+                continue;
+            }
+            if str_starts_with(tok, "--allow") or tok == "--sandbox" {
+                i = i + 1;
+                continue;
+            }
+        }
+        push(out, tok);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Full standalone CLI entry point usable directly via `pblang eval` or from wrapper tools.
+// Supports: `--root <dir>`, `--changed`, `--workers <N>`, `--timeout <sec>`, `--strict-sandbox`,
+// `--include-live`, `--fail-fast`, `--filter <substr>`, `--pblang-bin <bin>`, `--json`, `--help`.
+// Complexity: O(discovery + suite_execution).
+fn iso_cli_main(cli_args = nil) {
+    let args = _iso_collect_cli_args(cli_args);
+    let root_dir = ".";
+    let changed_only = false;
+    let workers = 1;
+    let timeout_sec = 60;
+    let strict_sandbox = false;
+    let include_live = false;
+    let fail_fast = false;
+    let json_mode = false;
+    let show_help = false;
+    let filter_sub = "";
+    let pblang_bin = "";
+    let paths = [];
+
+    let i = 0;
+    while i < len(args) {
+        let a = str(args[i]);
+        if a == "--help" or a == "-h" {
+            show_help = true;
+        } elif a == "--json" {
+            json_mode = true;
+        } elif a == "--changed" {
+            changed_only = true;
+        } elif a == "--strict-sandbox" {
+            strict_sandbox = true;
+        } elif a == "--include-live" {
+            include_live = true;
+        } elif a == "--fail-fast" {
+            fail_fast = true;
+        } elif a == "--root" and i + 1 < len(args) {
+            i = i + 1;
+            root_dir = str(args[i]);
+        } elif a == "--workers" and i + 1 < len(args) {
+            i = i + 1;
+            workers = _iso_parse_bounded_int(args[i], 1, 1, 16);
+        } elif a == "--timeout" and i + 1 < len(args) {
+            i = i + 1;
+            timeout_sec = _iso_parse_bounded_int(args[i], 60, 1, 3600);
+        } elif a == "--filter" and i + 1 < len(args) {
+            i = i + 1;
+            filter_sub = str(args[i]);
+        } elif a == "--pblang-bin" and i + 1 < len(args) {
+            i = i + 1;
+            pblang_bin = str(args[i]);
+        } elif not str_starts_with(a, "-") {
+            push(paths, a);
+        }
+        i = i + 1;
+    }
+
+    if show_help {
+        let usage = "PBLang v" + ISO_RUNNER_VERSION + " Universal Smart & Isolated Test Runner\n"
+            + "Usage:\n"
+            + "  pbtest_isolated [options] [test_files_or_dirs...]\n"
+            + "  pbflow test [options] [test_files_or_dirs...]\n\n"
+            + "Options:\n"
+            + "  --root <dir>        Project root directory (default: .)\n"
+            + "  --changed           Run only tests affected by uncommitted git changes\n"
+            + "  --workers <N>       Parallel OS-thread workers 1..16 (default: 1)\n"
+            + "  --timeout <sec>     Per-test wall-clock timeout in seconds (default: 60)\n"
+            + "  --strict-sandbox    Force --sandbox even for privileged tests\n"
+            + "  --include-live      Include tests/live/ and // @live-only tests\n"
+            + "  --fail-fast         Stop after first failure / failing parallel wave\n"
+            + "  --filter <substr>   Filter discovered test paths by substring\n"
+            + "  --pblang-bin <path> Explicit pblang binary path\n"
+            + "  --json              Emit machine-readable JSON report\n"
+            + "  --help, -h          Show this help message";
+        if json_mode {
+            println(json_stringify(map{ ok: true, help: true, version: ISO_RUNNER_VERSION, usage: usage }));
+        } else {
+            println(usage);
+        }
+        return map{ ok: true, help: true, version: ISO_RUNNER_VERSION };
+    }
+
+    let disc = iso_discover_tests(root_dir, map{
+        paths: paths,
+        include_live: include_live,
+        filter: filter_sub
+    });
+
+    let selected_tests = disc["tests"];
+    let changed_info = map{ used: false, git_available: false, changed_files: [], fallback_all: false };
+    if changed_only {
+        let sel = iso_select_changed(root_dir, selected_tests);
+        selected_tests = sel["selected"];
+        changed_info = map{
+            used: true,
+            git_available: sel["git_available"],
+            changed_files: sel["changed_files"],
+            fallback_all: sel["fallback_all"]
+        };
+    }
+
+    let suite_opts = map{
+        root_dir: root_dir,
+        workers: workers,
+        timeout_sec: timeout_sec,
+        fail_fast: fail_fast,
+        strict_sandbox: strict_sandbox,
+        skipped_live_count: disc["skipped_live_count"]
+    };
+    if pblang_bin != "" {
+        suite_opts["pblang_bin"] = pblang_bin;
+    }
+
+    let rep = iso_run_suite(selected_tests, suite_opts);
+    rep["changed_selection"] = changed_info;
+    rep["skipped_live"] = disc["skipped_live"];
+
+    if json_mode {
+        println(json_stringify(rep));
+    } else {
+        println(iso_format_summary(rep));
+    }
+    return rep;
+}
+
+export ISO_RUNNER_VERSION;
+export iso_discover_tests;
+export iso_classify_capabilities;
+export iso_select_changed;
+export iso_snapshot_repo;
+export iso_run_one;
+export iso_run_suite;
+export iso_format_summary;
+export iso_cli_main;

@@ -2,12 +2,12 @@
 
 <img src="assets/brand/icon.svg" width="96" height="96" alt="PBLang icon" />
 
-# PBLang `5.23.0`
+# PBLang `5.24.0`
 
 **Self-Hosting, Zero-Dependency Universal Programming Language (`.sapp`)**  
 *One clean language from `8-bit` MCUs and bare-metal `Ring-0` OS kernels to Desktop, Mobile, Web, AI & Quantum (`Q0 → Q3`).*
 
-[![Release](https://img.shields.io/badge/release-v5.23.0-0A84FF?style=for-the-badge)](https://github.com/PanosBiazis/pblang/releases/tag/v5.23.0)
+[![Release](https://img.shields.io/badge/release-v5.24.0-0A84FF?style=for-the-badge)](https://github.com/PanosBiazis/pblang/releases/tag/v5.24.0)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0_%2B_NOTICE-2EA043?style=for-the-badge)](LICENSE)
 [![Cheat Sheet](https://img.shields.io/badge/Cheat_Sheet-Humans_%26_LLMs-10B981?style=for-the-badge)](CHEATSHEET.md)
 [![Targets](https://img.shields.io/badge/Targets-64%2F32%2F16%2F8--bit_%7C_BSD_%7C_Mobile_%7C_WASM_%7C_Ring--0-8A2BE2?style=for-the-badge)](#universal-target-matrix)
@@ -36,8 +36,10 @@ Download a standalone `pblang` executable from [GitHub Releases](https://github.
 pblang --version
 pblang doctor --json
 
-# 2. Run inline, audit decoupled reuse, launch the flow guide, theme studio, or peak speed bench
-pblang -e 'println("Hello from PBLang 5.23.0!");'
+# 2. Run inline, run smart isolated tests, audit decoupled reuse, launch the flow guide, theme studio, or peak speed bench
+pblang -e 'println("Hello from PBLang 5.24.0!");'
+pblang run tools/pbtest_isolated.sapp --allow-all -- --workers 4 --json
+pblang run tools/pbflow.sapp -- test --changed
 pblang run tools/pbreuse_audit.sapp --allow-all -- --json --strict
 pblang run tools/pbflow.sapp -- guide
 pblang run tools/pbflow.sapp -- override-demo --json
@@ -52,7 +54,7 @@ pblang test tests/
 pblang build app.sapp -o app --aot-native
 ```
 
-Pure-`PBLang` compiler driver (`tools/pbc.sapp`), pure CLI tools (`tools/pbdoctor.sapp`, `tools/pblint.sapp`, `tools/pbreuse_audit.sapp`, `tools/pbbench.sapp`, `tools/pbflow.sapp`, `tools/pbdesign.sapp`, `tools/pbperf.sapp`), Stage-4 Zero-C native IEEE-754 `f64`/SSE2 self-hosted runtime (`stdlib/devtools/sovereign_pure_runtime.sapp`), 3-Tier Sovereign Engine Contracts (`stdlib/core/sovereign_engine_contracts.sapp`), built-in emulated release verifier (`tools/verify_universal_release_emulated.sapp`), and universal cross-bundler (`tools/build_universal_devices.sapp`) are all included.
+Pure-`PBLang` compiler driver (`tools/pbc.sapp`), pure CLI tools (`tools/pbtest_isolated.sapp`, `tools/pbdoctor.sapp`, `tools/pblint.sapp`, `tools/pbreuse_audit.sapp`, `tools/pbbench.sapp`, `tools/pbflow.sapp`, `tools/pbdesign.sapp`, `tools/pbperf.sapp`), Universal Smart & Isolated Test Runner (`stdlib/testing/sovereign_isolated_test_runner.sapp`), Stage-4 Zero-C native IEEE-754 `f64`/SSE2 self-hosted runtime (`stdlib/devtools/sovereign_pure_runtime.sapp`), 3-Tier Sovereign Engine Contracts (`stdlib/core/sovereign_engine_contracts.sapp`), built-in emulated release verifier (`tools/verify_universal_release_emulated.sapp`), and universal cross-bundler (`tools/build_universal_devices.sapp`) are all included.
 
 ---
 
@@ -62,7 +64,7 @@ Pure-`PBLang` compiler driver (`tools/pbc.sapp`), pure CLI tools (`tools/pbdocto
 
 ```pblang
 // 1. Variables, arrays & maps (maps ALWAYS use map{ ... }!)
-let name = str_replace("PBLang-5.23", "-", " ");
+let name = str_replace("PBLang-5.24", "-", " ");
 let nums = [1, 2, 3];
 push(nums, 4);
 let cfg = map{ host: "127.0.0.1", port: 8080, tls: true };
@@ -91,7 +93,7 @@ if map_has(cfg, "tls") and safe["ok"] {
 
 | Domain | Highlights | Key Stdlib Modules |
 | :--- | :--- | :--- |
-| **3-Tier Sovereign Contracts, Decoupled Leaf Micro-Kernels & Human-First Flow** | **4 Zero-Import Leaf Micro-Kernels** (`sovereign_engine_contracts`, `binary_codec`, `text_primitives`, `cli_common`) + `civil_date` & **Non-Blocking SSOT Advisor** (`sovereign_ssot_advisor`), blast-radius `fault_contain` + fail-closed `dual_mode_exec` differential verifier + 4-rule `contract_verify_engine`, `475+` native builtins, 1-import `stdlib/easy.sapp`, **DateTime/TZ/IANA/Base32/Base64URL/Base58/Glob Codec Kit**, Prelude, **Cross-OS/BSD/Device Adapter**, `tools/pbreuse_audit.sapp`, `pblang lint` & `doctor --json`. | `stdlib/core/sovereign_engine_contracts.sapp`, `stdlib/devtools/sovereign_ssot_advisor.sapp`, `stdlib/core/binary_codec.sapp`, `stdlib/core/text_primitives.sapp`, `stdlib/core/cli_common.sapp`, `stdlib/easy.sapp`, `stdlib/core/sovereign_datetime_tz_codec_kit.sapp`, `stdlib/prelude.sapp`, `stdlib/os/universal_device_adapter.sapp` |
+| **3-Tier Sovereign Contracts, Decoupled Leaf Micro-Kernels & Human-First Flow** | **5 Zero-Import Leaf Micro-Kernels** (`sovereign_engine_contracts`, `sovereign_isolated_test_runner`, `binary_codec`, `text_primitives`, `cli_common`) + `civil_date` & **Non-Blocking SSOT Advisor** (`sovereign_ssot_advisor`), blast-radius `fault_contain` + fail-closed `dual_mode_exec` differential verifier + 4-rule `contract_verify_engine`, `475+` native builtins, 1-import `stdlib/easy.sapp`, **DateTime/TZ/IANA/Base32/Base64URL/Base58/Glob Codec Kit**, Prelude, **Cross-OS/BSD/Device Adapter**, `tools/pbreuse_audit.sapp`, `pblang lint` & `doctor --json`. | `stdlib/core/sovereign_engine_contracts.sapp`, `stdlib/testing/sovereign_isolated_test_runner.sapp`, `stdlib/devtools/sovereign_ssot_advisor.sapp`, `stdlib/core/binary_codec.sapp`, `stdlib/core/text_primitives.sapp`, `stdlib/core/cli_common.sapp`, `stdlib/easy.sapp`, `stdlib/core/sovereign_datetime_tz_codec_kit.sapp`, `stdlib/prelude.sapp`, `stdlib/os/universal_device_adapter.sapp` |
 | **Visual Beauty, Design System & Adaptive UI** | **10 curated flagship themes** (all exceeding WCAG 2.1 AAA contrast), automatic WCAG contrast guardian, physics easing + damped spring motion engine, zero-overlap responsive layout solver (`watch 240×240` → `4K`), **3-target renderer** (Unicode TUI, self-contained zero-CDN XSS-safe glass HTML5+CSS, native Framebuffer DrawList), `.pbicon` Icon Kit & `tools/pbdesign.sapp`. | `stdlib/ui/sovereign_design_system.sapp`, `stdlib/ui/sovereign_icon_theme_kit.sapp`, `tools/pbdesign.sapp` |
 | **Multi-Core Speed, Parallel Streams & Stage-4 Zero-C Native `f64`/SSE2** | **Stage-4 Native IEEE-754 `f64`/SSE2 x86-64 Machine-Code Emitter & Zero-Libc Runtime** (13 hardware SSE2 intrinsics: `f64_from_i64`/`to_i64`/`add`/`sub`/`mul`/`div`/`sqrt`/`neg`/`abs`/`lt`/`le`/`eq`/`fma`, static ELF64 `bench-f64`, `"native_f64_sse2":true`), **Multi-Core Resource Governor** (`PBLANG_WORKERS`, core-aware partitioning, token-bucket/sliding-window limiters, bulkheads, singleflight, plugin DAG & thermal/RAM throttling), **Deterministic Parallel Map-Reduce + Multi-Layer HNSW-Lite ANN + Zero-Leak Ring Buffer/EventBus + RFC-4231/5869/6962 HMAC/HKDF/Merkle**, SIMD `f64buf_*` + `hpc_gemm` (`41.10 GFLOPS` 512×512), native BitNet b1.58 `mul=0`, Graph/A\*/MST/DP Kit. | `stdlib/native/codegen_x64.sapp`, `stdlib/devtools/sovereign_pure_runtime.sapp`, `stdlib/core/sovereign_multicore_resource_governor.sapp`, `stdlib/runtime/sovereign_parallel_stream_engine.sapp`, `stdlib/perf/sovereign_hw_peak_engine.sapp`, `stdlib/algorithms/sovereign_graph_algo_kit.sapp` |
 | **Security, Real-Time Shield AV, Sandbox & PQC** | **Hardened VM/JIT/Sandbox** (multi-bit capability masks, Ed25519 manifest binding, CLI sandbox lock, Micro-VM bounds, HTTP CRLF/redirect guard, `comptime` budget), **Real-Time OS Shield AV** (`/proc` + 5-layer disk scanner + SHA-256 Quarantine Vault + Multi-Sensor HW RAPL/Battery Power Probe), **4 Guardrail Profiles** + Scoped TTL/SHA-256 Audited Lab Overrides, `TLS 1.3` + `X25519MLKEM768` (`ML-KEM-768`) & `Ed25519`. | `stdlib/security/sovereign_realtime_shield_av.sapp`, `stdlib/security/sovereign_human_guardrails.sapp`, `stdlib/security/sovereign_zero_trust_kit.sapp`, `stdlib/pqc_mlkem768.sapp`, `stdlib/tls.sapp` |
@@ -100,7 +102,7 @@ if map_has(cfg, "tls") and safe["ok"] {
 | **Embedded Omni-Polyglot v4** | `156` canonical language families (`519` IDs), **`92` zero-subprocess Pure-`PBLang` native engines** (Forth, Prolog, Mustache/Handlebars, SemVer, Markdown Query, Calc/HTTP/URL DSL, Python, JS/TS, C/Rust/Go/Zig, Lua, Ruby, AWK, R, Julia, Elixir, Perl, Clojure, SQL, JQ, INI/DotEnv, Regex/Glob, Cron, BitNet DSL) + **31-language Transpiler-to-Pure-`PBLang`**. | `stdlib/polyglot.sapp`, `stdlib/polyglot_universal.sapp` |
 | **Networking, IPv4/CIDR, Web/API & Databases** | Native `HTTP/1.1` / `HTTP/2` / `HTTP/3` (`QUIC`, `DoH`/`DoQ`), Offline IPv4/CIDR Calculator & Splitter, IMDS Classifier, HTTP Smuggling (`CL.CL`/`CL.TE`) Guard, 5-Field Cron & JSONL/CLF/Syslog Log Parser, Fail-Closed URL parser, `:param` HTTP router, A+ security headers, sovereign ACID `PBDB`, PostgreSQL/MSSQL/MySQL drivers. | `stdlib/net/sovereign_net_cidr_dns_kit.sapp`, `stdlib/net/sovereign_web_api_kit.sapp`, `stdlib/net/http2_http3_adaptive.sapp`, `stdlib/db/sovereign_unified_db.sapp` |
 | **Mathematics, Science & Quantum (`Q0 → Q3`)** | Complete `MSC2020` symbolic CAS (`90K+` LOC), `CAD` & `CIC` proof kernel, CODATA Physics/SI Units/Chemistry, statevector/Clifford/QEC quantum simulation, `OpenQASM 3.0`, and `Cirq`/`Qiskit` bridges. | `stdlib/mathematics.sapp`, `stdlib/science/sovereign_physics_units_chem.sapp`, `stdlib/quantum_computing.sapp`, `stdlib/quantum/reversible_qmorph_compiler.sapp` |
-| **Profiler, DocGen, JSON Schema & DevTools** | **Micro-Profiler (`p50`/`p95`/`p99` + regression compare), Static `.sapp` API DocGen & Recursive Fail-Closed JSON Schema Validator**, Non-Blocking SSOT Advisor (`sovereign_ssot_advisor.sapp`), Reuse & Dependency Auditor (`tools/pbreuse_audit.sapp`), Sovereign Test Suite, `pblang check`, `lint`, `fmt`, `test --coverage`, `fuzz`, `doctor --json`, `lsp` (JSON-RPC 2.0), VS Code Extension (`v5.23.0`), and emulated release verifier. | `stdlib/devtools/sovereign_profiler_docgen_suite.sapp`, `stdlib/devtools/sovereign_ssot_advisor.sapp`, `stdlib/testing/sovereign_test_suite.sapp`, `stdlib/static_checker.sapp`, `tools/pbreuse_audit.sapp`, `tools/verify_universal_release_emulated.sapp`, `stdlib/devtools/workspace_lsp_v42.sapp` |
+| **Isolated Testing, Profiler, DocGen, JSON Schema & DevTools** | **Universal Smart & Isolated Test Runner (`sovereign_isolated_test_runner.sapp`, `tools/pbtest_isolated.sapp`, `pbflow test`: least-privilege auto-sandbox, headless `DISPLAY` isolation, auto-cleaned per-test `TMPDIR`, `--changed`, `--workers N`, post-run hygiene audit)**, Micro-Profiler (`p50`/`p95`/`p99` + regression compare), Static `.sapp` API DocGen & Recursive Fail-Closed JSON Schema Validator, Non-Blocking SSOT Advisor (`sovereign_ssot_advisor.sapp`), Reuse & Dependency Auditor (`tools/pbreuse_audit.sapp`), Sovereign Test Suite, `pblang check`, `lint`, `fmt`, `test --coverage`, `fuzz`, `doctor --json`, `lsp` (JSON-RPC 2.0), VS Code Extension (`v5.24.0`), and emulated release verifier. | `stdlib/testing/sovereign_isolated_test_runner.sapp`, `tools/pbtest_isolated.sapp`, `stdlib/devtools/sovereign_profiler_docgen_suite.sapp`, `stdlib/devtools/sovereign_ssot_advisor.sapp`, `stdlib/testing/sovereign_test_suite.sapp`, `stdlib/static_checker.sapp`, `tools/pbreuse_audit.sapp`, `tools/verify_universal_release_emulated.sapp`, `stdlib/devtools/workspace_lsp_v42.sapp` |
 
 ---
 

@@ -1,3 +1,21 @@
+## [5.24.0] - 2026-12-12
+
+### Added (100% Pure `PBLang` `.sapp` — Universal Smart & Isolated Test Runner)
+- **Zero-Import Universal Smart & Isolated Test Runner Engine (`stdlib/testing/sovereign_isolated_test_runner.sapp`, `0` External Imports, strict lint `0/0`)**:
+  - **Smart Least-Privilege Capability Classifier**: Automatically inspects every `.sapp` test file (and optional explicit `// @test-caps:` pragmas) to assign minimal runtime privileges (`sandbox_pure` -> `--sandbox`, `sandbox_stdlib`, `sandbox_fs`, `sandbox_fs_exec`, `allow_all`), with `--strict-sandbox` forcing strict sandbox execution across all discovered tests.
+  - **Headless Display & Per-Test `TMPDIR` Isolation**: Automatically unsets `DISPLAY`, `XAUTHORITY`, and `WAYLAND_DISPLAY` (`PBLANG_TEST_ISOLATED=1`) so tests never touch or disrupt the developer's active desktop session, provisions a dedicated ephemeral `/tmp/pbtest_iso_...` `TMPDIR` per test, and cleans it up immediately after execution (`all_tmp_cleaned == true`).
+  - **Smart Discovery, Git-Changed Filtering & Multi-Core Workers**: Skips live/GUI probes under `tests/live/` by default (opt-in via `include_live: true`), supports `--changed` incremental git-diff selection, per-test `--timeout` enforcement (`timed_out == true` on infinite loops), and multi-core `--workers N` parallel execution.
+  - **Post-Run Workspace Hygiene Verification**: Snapshots project-root cleanliness before and after test execution (`hygiene_clean == true`), immediately flagging any stray files written outside the isolated per-test `TMPDIR`.
+- **Universal Isolated Test Runner CLI & `pbflow test` Integration (`tools/pbtest_isolated.sapp`, `tools/pbflow.sapp`)**:
+  - Drop-in CLI (`pblang run tools/pbtest_isolated.sapp --allow-all -- --root <dir> --workers N --changed --strict-sandbox --timeout <sec> --json`) usable in ANY external `PBLang` project, integrated seamlessly into `pbflow test`.
+- **Stage-4 Self-Hosted Pure Runtime (`5.24.0-stage4-pure`) & `tools/pbdoctor.sapp` (`5.24.0`)**:
+  - Updated Stage-4 zero-libc ELF64 runtime version to `5.24.0-stage4-pure` and synchronized host diagnostics (`pbdoctor`).
+- **Comprehensive `v5.24.0` Verification Suite (`tests/v5240_isolated_smart_test_runner_test.sapp`, `32/32 PASS`)**:
+  - Verifies zero-import engine hygiene & `--strict-ssot` lint, all least-privilege capability profiles & `// @test-caps:` overrides, complete end-to-end isolation on an ephemeral external user project (`--sandbox` FS denial, `DISPLAY` unset, auto-cleaned per-test `TMPDIR`, `tests/live/` default skip, isolated failure capture, `--workers 2`, `--strict-sandbox`, `--timeout 1` infinite-loop termination, post-run hygiene clean/dirty detection), `tools/pbtest_isolated.sapp` & `pbflow test`, `tools/pbreuse_audit.sapp --strict`, `tools/ci_docs_privacy_audit.sapp -- --expected-version 5.24.0`, manifest parity, and zero OPSEC/temp residue.
+
+### Improved & Synchronized
+- **Docs, Cheatsheet & Manifests Sync (`5.24.0`)**: Updated `CHEATSHEET.md`, `docs/DECOUPLED_REUSE_AND_DEPENDENCY_GUIDE.md`, `tools/README.md`, `tests/README.md`, `README.md`, `SECURITY.md`, `CITATION.cff`, `pblang.toml`, `Cargo.toml`, `editors/vscode/package.json`, and `pblang.lock` (`manifest_sha256`).
+
 ## [5.23.0] - 2026-12-12
 
 ### Added (100% Pure `PBLang` `.sapp` — Stage-4 Native IEEE-754 `f64`/SSE2 & 3-Tier Sovereign Engine Contracts)

@@ -1,19 +1,25 @@
 # PBLang Verification & Safety Test Suite (`tests/`)
 
-This directory contains the automated verification tests for **PBLang `5.21.0`**, spanning the complete `v5.0.0 → v5.21.0` evolution: hardened Zero-Rust multi-core VM/JIT & capability sandbox, Ed25519 manifest binding, Multi-Core Resource Governor & DateTime/TZ/Codec kits, Columnar DataFrame + Read-Only SQL-Lite Engine, Micro-Profiler / DocGen / JSON Schema Validator, Real-Time OS Shield AV & Multi-Sensor HW RAPL/Power Probe, `PBW2` BitNet (`mul=0`) & `PBW1`/`PBZ2` Compression, Parallel Map-Reduce & HNSW-Lite ANN, 16-Shard BM25/RAG, Scoped Audited Lab Overrides, 64-Lang Synthetic DataGen, Visual Design System, Omni-Polyglot v4, all **24 Sovereign Pillars**, Complete `MSC2020 (00–97)` & `CAD`/`CIC` Proof Kernel, Stage-4 Zero-C self-hosting compilers, and public release hygiene.
+This directory contains the automated verification tests for **PBLang `5.24.0`**, spanning the complete `v5.0.0 → v5.24.0` evolution: **Universal Smart & Isolated Test Runner** (`stdlib/testing/sovereign_isolated_test_runner.sapp`, `tools/pbtest_isolated.sapp`, `pbflow test`), Stage-4 Native IEEE-754 `f64`/SSE2 x86-64 Machine-Code Compiler & Zero-Libc Runtime, 3-Tier Sovereign Engine Contracts & Dual-Mode Differential Verifier, Non-Blocking SSOT Advisor, Decoupled 0-Import Leaf Micro-Kernels & Reuse Auditor, hardened Zero-Rust multi-core VM/JIT & capability sandbox, Ed25519 manifest binding, Multi-Core Resource Governor & DateTime/TZ/Codec kits, Columnar DataFrame + Read-Only SQL-Lite Engine, Micro-Profiler / DocGen / JSON Schema Validator, Real-Time OS Shield AV & Multi-Sensor HW RAPL/Power Probe, `PBW2` BitNet (`mul=0`) & `PBW1`/`PBZ2` Compression, Parallel Map-Reduce & HNSW-Lite ANN, 16-Shard BM25/RAG, Scoped Audited Lab Overrides, 64-Lang Synthetic DataGen, Visual Design System, Omni-Polyglot v4, all **24 Sovereign Pillars**, Complete `MSC2020 (00–97)` & `CAD`/`CIC` Proof Kernel, Stage-4 Zero-C self-hosting compilers, and public release hygiene.
 
 ---
 
 ## Key Verification Suites
 
 ```bash
-# 0. Latest v5.16–v5.21 Sovereign Pure-PBLang Flagship Suites:
+# 0. Universal Smart & Isolated Test Runner (works on ANY .sapp project with headless DISPLAY, auto-cleaned TMPDIR & least-privilege sandbox):
+pblang run tools/pbtest_isolated.sapp --allow-all -- --root . --workers 4 --changed --json
+pblang run tools/pbflow.sapp -- test --workers 4
+
+# 0b. Latest v5.16–v5.24 Sovereign Pure-PBLang Flagship Suites:
+pblang run tests/v5240_isolated_smart_test_runner_test.sapp --allow-all
+pblang run tests/v5230_stage4_f64_sse2_and_3tier_contracts_test.sapp --allow-all
+pblang run tests/v5220_decoupled_reuse_dedup_docs_test.sapp --allow-all
 pblang run tests/v5200_dataframe_sql_prof_schema_test.sapp --allow-all
 pblang run tests/v5190_realtime_av_rapl_bitnet_ckpt_test.sapp --allow-all
 pblang run tests/v5180_parallel_hnsw_crypto_test.sapp --allow-all
 pblang run tests/v5170_pbw_v2_nary_compress_gate_test.sapp --allow-all
 pblang run tests/v5160_noophyon_pbw_v8_test.sapp --allow-all
-# (Run all v5.21.0 hardening, multi-core governor & datetime/tz/codec tests via `pblang test tests/`)
 
 # 1. v5.8–v5.15 Pure-PBLang Tooling, Polyglot v1–v4, Flow, Design, Perf, Overrides & Graph/Net Suites:
 pblang run tests/v5150_graph_net_sharded_bm25_test.sapp --allow-all
@@ -50,11 +56,14 @@ pblang run tests/public_release_readiness_test.sapp --allow-all
 
 ## Directory Layout
 
-### `v5.8.0 – v5.21.0` Modern Pure-PBLang Release Suites
+### `v5.8.0 – v5.24.0` Modern Pure-PBLang Release Suites
 
 | Path | Description |
 | :--- | :--- |
-| `v5210_*` (`5.21.0` suites) | Verifies `v5.21.0` security/memory hardening (multi-bit capability masks, Ed25519 manifest binding, CLI sandbox lock, JIT `OP_NOT_EQ`, Micro-VM bounds, HTTP CRLF/redirect, `comptime` budget, multi-core `PBLANG_WORKERS`/`f64buf` `hpc_gemm`), Multi-Core Resource Governor (`stdlib/os/sovereign_multicore_resource_governor.sapp`), DateTime/TZ/Codec Kit (`stdlib/core/sovereign_datetime_tz_codec_kit.sapp`), BSD adapter, and `57/57` tool/SQLi fixes. |
+| [v5240_isolated_smart_test_runner_test.sapp](v5240_isolated_smart_test_runner_test.sapp) | Verifies the 0-import `stdlib/testing/sovereign_isolated_test_runner.sapp` engine, `tools/pbtest_isolated.sapp` CLI & `pbflow test`: least-privilege auto-sandbox classification & `// @test-caps:` overrides, headless `DISPLAY` unset isolation, auto-cleaned per-test `TMPDIR`, `tests/live/` default skip, isolated failure capture, `--workers 2`, `--strict-sandbox`, `--timeout 1` infinite-loop kill, post-run workspace hygiene checks, manifest parity, and zero OPSEC/temp residue (`32/32 PASS`). |
+| [v5230_stage4_f64_sse2_and_3tier_contracts_test.sapp](v5230_stage4_f64_sse2_and_3tier_contracts_test.sapp) | Verifies Stage-4 Native IEEE-754 `f64`/SSE2 x86-64 machine code (all 13 `f64_*` intrinsics & static zero-libc ELF64 runtime), 3-Tier Sovereign Engine Contracts & real `sha256_pb` vs native differential verification, and Non-Blocking SSOT Advisor (`36/36 PASS`). |
+| [v5220_decoupled_reuse_dedup_docs_test.sapp](v5220_decoupled_reuse_dedup_docs_test.sapp) | Verifies the 3 zero-import leaf micro-kernels (`binary_codec`, `text_primitives`, `cli_common`), flagship docstrings + `O(...)` complexity, `CHEATSHEET.md` path integrity, and `tools/pbreuse_audit.sapp --strict` (`36/36 PASS`). |
+| `v5210_*` (`5.21.0` suites) | Verifies `v5.21.0` security/memory hardening (multi-bit capability masks, Ed25519 manifest binding, CLI sandbox lock, JIT `OP_NOT_EQ`, Micro-VM bounds, HTTP CRLF/redirect, `comptime` budget, multi-core `PBLANG_WORKERS`/`f64buf` `hpc_gemm`), Multi-Core Resource Governor (`stdlib/core/sovereign_multicore_resource_governor.sapp`), DateTime/TZ/Codec Kit (`stdlib/core/sovereign_datetime_tz_codec_kit.sapp`), BSD adapter, and `57/57` tool/SQLi fixes. |
 | [v5200_dataframe_sql_prof_schema_test.sapp](v5200_dataframe_sql_prof_schema_test.sapp) | Verifies Columnar DataFrame (`df_select/filter/sort/group_agg/join/describe`), Fail-Closed Read-Only SQL-Lite (`8/8` SQLi/DDL vectors rejected), Micro-Profiler, API DocGen, and recursive JSON Schema validator (`36/36 PASS`). |
 | [v5190_realtime_av_rapl_bitnet_ckpt_test.sapp](v5190_realtime_av_rapl_bitnet_ckpt_test.sapp) | Verifies Real-Time OS Shield AV (5-layer disk scanner, `/proc` + TCP auditor, SHA-256 Quarantine Vault), Multi-Sensor HW RAPL/Battery probe, and Fail-Closed `PBW2-BITNET-CKPT` (`mul=0`) loader (`36/36 PASS`). |
 | [v5180_parallel_hnsw_crypto_test.sapp](v5180_parallel_hnsw_crypto_test.sapp) | Verifies Deterministic Parallel Map-Reduce, Multi-Layer HNSW-Lite ANN (`100%` Recall@5), bounded Ring Buffer/EventBus, and RFC-4231/5869/6962 HMAC/HKDF/Merkle proofs (`36/36 PASS`). |

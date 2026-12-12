@@ -1,6 +1,6 @@
 # PBLang Cheat Sheet (for Humans & LLMs)
 
-> **Version:** `PBLang 5.23.0` · **File extension:** `.sapp` · **Zero external runtime dependencies**  
+> **Version:** `PBLang 5.24.0` · **File extension:** `.sapp` · **Zero external runtime dependencies**  
 > Designed as a single-page, high-signal reference so both **human developers** and **LLMs / AI coding agents** can write idiomatic, decoupled, compile-clean `.sapp` code on the first try.
 
 ---
@@ -15,13 +15,15 @@ pblang repl                                 # Launch interactive REPL
 pblang check app.sapp                       # Static type, safety & @nogc check (0 errors = ready)
 pblang lint app.sapp                        # Pure-PBLang strict static lint + Levenshtein hints (tools/pblint.sapp)
 pblang test tests/                          # Run test suite (--coverage for HTML/JSON coverage)
+pblang run tools/pbtest_isolated.sapp --allow-all -- --root . --workers 4 --changed --json  # Smart isolated least-privilege test runner
+pblang run tools/pbflow.sapp -- test --workers 4   # Human-first isolated test runner via pbflow (headless DISPLAY, auto-cleaned TMPDIR)
 pblang fmt --write app.sapp                 # Format .sapp source files
 pblang build app.sapp -o app --aot-native   # Build standalone native executable
 pblang build app.sapp --target wasm         # Cross-compile (x64, pe64, arm64, wasm, android-apk, rv32, ...)
 pblang lsp                                  # Start JSON-RPC 2.0 Language Server
 pblang doctor --json                        # Pure-PBLang runtime/SIMD/hardware diagnostics (tools/pbdoctor.sapp)
 pblang run tools/pbreuse_audit.sapp --allow-all -- --json  # Audit stdlib/tools import graph, cycles & fragile paths
-pblang run tools/pbflow.sapp -- guide       # Human-first scaffolding, lab_audit, override-demo & privacy audit
+pblang run tools/pbflow.sapp -- guide       # Human-first scaffolding, isolated test, lab_audit, override-demo & privacy audit
 pblang run tools/pbdesign.sapp -- themes    # Sovereign Visual Design System (10 AAA themes, TUI/HTML/DrawList)
 pblang run tools/pbperf.sapp -- bench       # Hardware-near-peak SIMD/BitNet/SHA-256 speed profiler & advisor
 pblang run tools/pbbench.sapp -- --self     # Pure-PBLang micro-benchmark runner (min/avg/median/p95/ops_sec)
@@ -149,7 +151,7 @@ Choose the **lightest tier** that solves your task so modules stay fast, auditab
 | Tier | Coupling & Load Cost | When to Use | Canonical Entrypoints |
 | :--- | :--- | :--- | :--- |
 | **Tier 1: Zero-Cost VM Builtins** | `0` imports · native C/SIMD speed | Everyday hashing, JSON, clamping, array/map queries, contiguous SIMD math | `sha256()`, `json_parse()`, `num_clamp()`, `array_contains()`, `map_keys()`, `f64buf_*`, `hpc_gemm()`, `bitnet_matvec()` |
-| **Tier 2: 0-Import Leaf Micro-Kernels** | `1` leaf import · `0` transitive deps | 3-Tier engine contracts / fault containment / dual-mode differential verifier, binary wire framing, ASCII/escape/edit-distance helpers, CLI args/boxes, civil dates | `stdlib:core/sovereign_engine_contracts.sapp` · `stdlib:core/binary_codec.sapp` · `stdlib:core/text_primitives.sapp` · `stdlib:core/cli_common.sapp` · `stdlib:civil_date.sapp` |
+| **Tier 2: 0-Import Leaf Micro-Kernels** | `1` leaf import · `0` transitive deps | 3-Tier engine contracts / fault containment / dual-mode differential verifier, smart isolated least-privilege test runner, binary wire framing, ASCII/escape/edit-distance helpers, CLI args/boxes, civil dates | `stdlib:core/sovereign_engine_contracts.sapp` · `stdlib:testing/sovereign_isolated_test_runner.sapp` · `stdlib:core/binary_codec.sapp` · `stdlib:core/text_primitives.sapp` · `stdlib:core/cli_common.sapp` · `stdlib:civil_date.sapp` |
 | **Tier 3A: Ergonomic / Functional Layers** | `1` self-contained `0`-import module | Batteries-included files/CSV/config/BM25/redact/TUI (`easy.sapp`) vs monadic `ok`/`err`/combinators/formatters (`prelude.sapp`) | `stdlib:easy.sapp` vs `stdlib:prelude.sapp` |
 | **Tier 3B: Full-Stack Domain Engines** | `0`-import domain engines (no cross-engine tangle) | Full RFC-3339/IANA TZ/Base32/58/Glob, multi-core governance/rate-limiting, SQL-Lite DataFrames, B-Tree/LRU/Deque collections, synthetic data generation | `stdlib:core/sovereign_datetime_tz_codec_kit.sapp` · `stdlib:core/sovereign_multicore_resource_governor.sapp` · `stdlib:data/sovereign_dataframe_sql_engine.sapp` · `stdlib:collections/sovereign_collections.sapp` |
 | **Tier 3C: Disambiguating Similar Names** | Pick exact domain engine — never import both blindly | `ai/sovereign_synthetic_data_generator.sapp` = ML training/curriculum corpus generator (`AI`-focused); `data/sovereign_synthetic_data_generator.sapp` = universal 64-lang / 28-script / 12-modality structured dataset & `sdg_audit_quality` generator | `stdlib:ai/sovereign_synthetic_data_generator.sapp` vs `stdlib:data/sovereign_synthetic_data_generator.sapp` |
@@ -162,7 +164,7 @@ Choose the **lightest tier** that solves your task so modules stay fast, auditab
 | :--- | :--- | :--- | :--- | :--- |
 | **Stage-3 Host Runtime (`pblang`)** | `runtime_stage3/` (Pure C99 host VM + JIT + CLI) | **ONLY `libc.so.6` + `libm.so.6`** (`ldd` verified) | OpenSSL, SQLite3, X11, FreeType, zlib, OpenCL (only loaded on demand when invoked) | **`0` Rust** (`0` `_ZN` symbols in active `pblang`), **`0` `system()` / `popen()`** |
 | **Stage-4 Native ELF64 (`sovereign_pure_runtime` + `codegen_x64`)** | `stdlib/devtools/sovereign_pure_runtime.sapp` · `stdlib/native/codegen_x64.sapp` | **`0` C, `0` Rust, `0` libc, `0` `.so`** (static x86-64 ELF64 using direct Linux syscalls + **hardware IEEE-754 `f64`/SSE2**!) | None (100% freestanding static ELF64) | **`0` Rust**, **`0` C**, **`0` external deps** |
-| **Standard Library & `58+` CLI Tools** | `stdlib/`, `tools/` | **100% Pure `PBLang` (`.sapp`)** | None | **`0` Python, `0` Node.js, `0` Rust** |
+| **Standard Library & `59+` CLI Tools** | `stdlib/`, `tools/` | **100% Pure `PBLang` (`.sapp`)** | None | **`0` Python, `0` Node.js, `0` Rust** |
 | **Legacy Rust Workspace** | `crates/` + `Cargo.toml` | Archived reference bootstrap workspace only (not used by active `pblang` binary or releases) | — | Reference only |
 
 ---
@@ -251,7 +253,7 @@ fn fast_dot(xs, ys, n) {
 | **Networking (`TLS 1.3`, `HTTP/2/3`, `CIDR`, `Web`)** | `stdlib:tls.sapp` · `stdlib:net/sovereign_net_cidr_dns_kit.sapp` · `stdlib:net/sovereign_web_api_kit.sapp` · `stdlib:net/http2_http3_adaptive.sapp` |
 | **Databases (`PBDB`, `Postgres`, `MSSQL`, `MySQL`)** | `stdlib:db/sovereign_unified_db.sapp` · `stdlib:db/postgres_wire_v3.sapp` |
 | **Math, Physics/Chem & Quantum (`Q0 → Q3`)** | `stdlib:mathematics.sapp` · `stdlib:math.sapp` · `stdlib:science/sovereign_physics_units_chem.sapp` · `stdlib:quantum_computing.sapp` · `stdlib:quantum/reversible_qmorph_compiler.sapp` |
-| **Profiler, DocGen, JSON Schema, Testing, Stage-4 & Static** | `stdlib:devtools/sovereign_profiler_docgen_suite.sapp` · `stdlib:devtools/sovereign_ssot_advisor.sapp` · `stdlib:devtools/sovereign_pure_runtime.sapp` · `stdlib:native/codegen_x64.sapp` · `stdlib:testing/sovereign_test_suite.sapp` · `stdlib:static_checker.sapp` · `stdlib:polyglot_universal.sapp` |
+| **Profiler, DocGen, JSON Schema, Isolated Testing, Stage-4 & Static** | `stdlib:testing/sovereign_isolated_test_runner.sapp` · `stdlib:devtools/sovereign_profiler_docgen_suite.sapp` · `stdlib:devtools/sovereign_ssot_advisor.sapp` · `stdlib:devtools/sovereign_pure_runtime.sapp` · `stdlib:native/codegen_x64.sapp` · `stdlib:testing/sovereign_test_suite.sapp` · `stdlib:static_checker.sapp` · `stdlib:polyglot_universal.sapp` |
 
 ---
 
@@ -273,10 +275,29 @@ fn fast_dot(xs, ys, n) {
 
 ---
 
-## 9. Minimal Self-Contained Test Template
+## 9. Minimal Self-Contained Test Template & Smart Isolated Test Runner
+
+### Running Smart, Isolated Tests in ANY Project (`tools/pbtest_isolated.sapp` & `pbflow test`)
+
+Every project can run fast, least-privilege, headless isolated tests powered by the 0-import `stdlib:testing/sovereign_isolated_test_runner.sapp` engine — guaranteeing:
+- **Least-privilege auto-sandbox classification**: pure tests automatically run under `--sandbox`, with optional explicit `// @test-caps: sandbox | stdlib | fs | fs_exec | allow_all` pragmas (or `--strict-sandbox` to force sandbox everywhere).
+- **Zero GUI / desktop leakage**: `DISPLAY`, `XAUTHORITY`, and `WAYLAND_DISPLAY` are automatically unset (`PBLANG_TEST_ISOLATED=1`), and `tests/live/` GUI/live probes are skipped by default.
+- **Auto-cleaned per-test `TMPDIR` & post-run hygiene check**: each test runs with an ephemeral `/tmp/pbtest_iso_...` `TMPDIR` deleted immediately after execution, followed by a project-root cleanliness check (`hygiene_clean == true`).
+
+```bash
+# Run all tests in ANY project in parallel with automatic isolation & JSON summary:
+pblang run tools/pbtest_isolated.sapp --allow-all -- --root /path/to/my_project --workers 4 --json
+
+# Run only tests affected by git changes, with strict sandboxing & 10s per-test timeout:
+pblang run tools/pbtest_isolated.sapp --allow-all -- --root . --changed --strict-sandbox --timeout 10
+
+# Or launch via the human-first pbflow CLI:
+pblang run tools/pbflow.sapp -- test --workers 4 --changed
+```
 
 ```pblang
 // tests/my_feature_test.sapp
+// @test-caps: sandbox
 let Mod = import("src/my_feature.sapp");
 
 let passed = 0;

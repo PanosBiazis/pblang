@@ -1,19 +1,21 @@
 # PBLang Self-Hosted Compiler & Pure-PBLang CLI Toolchain (`tools/`)
 
-This directory contains **`57` 100% Pure-PBLang (`.sapp`)** compiler drivers, developer workflows, diagnostic/lint/benchmark/design/performance tools, security & OPSEC privacy auditors, universal cross-device release bundlers, and emulated release verifiers for **PBLang `5.21.0`** — with **zero Python or Node.js scripts**.
+This directory contains **`59` 100% Pure-PBLang (`.sapp`)** compiler drivers, smart isolated test runners, reuse/dependency auditors, developer workflows, diagnostic/lint/benchmark/design/performance tools, security & OPSEC privacy auditors, universal cross-device release bundlers, and emulated release verifiers for **PBLang `5.24.0`** — with **zero Python or Node.js scripts**.
 
-All `57/57` pure-PBLang tools support clean `NO_COLOR` / `COLUMNS`-responsive TUI output and pass strict static/security verification.
+All pure-PBLang tools support clean `NO_COLOR` / `COLUMNS`-responsive TUI output and pass strict static/security verification.
 
 ---
 
-## Flagship Pure-PBLang CLI Tools (`5.21.0`)
+## Flagship Pure-PBLang CLI Tools (`5.24.0`)
 
 | File | Description |
 | :--- | :--- |
-| [pbc.sapp](pbc.sapp) | Self-hosted PBLang compiler driver supporting `.pbck` v1 bytecode (`--target pbck`), hosted `C99` (`--target c`), Stage-4 SSA/SIMD self-hosting static Linux `x86-64 ELF64` (`--target x64`), dynamic OS-FFI `ELF64` (`--target x64-dyn`), Windows `PE32+` `.exe` (`--target pe64`), `ARM64 ELF64` (`--target arm64`), `RISC-V 64` (`rv64`), `WASM32` (`--target wasm`), and `<= 32-bit` targets (`--target x86`, `pe32`, `rv32`, `dos16`, `cpm80`, `c64`, `avr8`). |
+| [pbtest_isolated.sapp](pbtest_isolated.sapp) | Universal Smart & Isolated Test Runner CLI powered by the 0-import `stdlib/testing/sovereign_isolated_test_runner.sapp` engine — runs ANY project's `.sapp` tests with least-privilege auto-sandbox classification (`sandbox_pure` -> `--sandbox`, `sandbox_stdlib`, `sandbox_fs`, `sandbox_fs_exec`, `allow_all`, `// @test-caps:` overrides), headless `DISPLAY`/`XAUTHORITY`/`WAYLAND_DISPLAY` unset isolation, auto-cleaned per-test `TMPDIR`, `--changed` git filtering, `--workers N` parallelism, `--timeout <sec>`, `--strict-sandbox`, `--json`, and post-run workspace hygiene checks. |
+| [pbreuse_audit.sapp](pbreuse_audit.sapp) | Pure-PBLang static import DAG & decoupled reuse auditor verifying zero circular imports, zero fragile `"stdlib/..."` or `"../..."` paths, zero dynamic stdlib imports, and zero broken `stdlib:` references in `CHEATSHEET.md` (`--json --strict`). |
+| [pbc.sapp](pbc.sapp) | Self-hosted PBLang compiler driver supporting `.pbck` v1 bytecode (`--target pbck`), hosted `C99` (`--target c`), Stage-4 SSA/SIMD/IEEE-754 `f64`/SSE2 self-hosting static Linux `x86-64 ELF64` (`--target x64`), dynamic OS-FFI `ELF64` (`--target x64-dyn`), Windows `PE32+` `.exe` (`--target pe64`), `ARM64 ELF64` (`--target arm64`), `RISC-V 64` (`rv64`), `WASM32` (`--target wasm`), and `<= 32-bit` targets (`--target x86`, `pe32`, `rv32`, `dos16`, `cpm80`, `c64`, `avr8`). |
 | [pbdoctor.sapp](pbdoctor.sapp) | Pure-PBLang runtime, hardware, CPU/SIMD, multi-core `PBLANG_WORKERS`, OS/BSD, and toolchain diagnostics (`pblang doctor --json`). |
-| [pblint.sapp](pblint.sapp) | Strict Pure-PBLang static linter with Levenshtein identifier hints, unused/pitfall checks, and security hygiene rules (`pblang lint <file.sapp>`). |
-| [pbflow.sapp](pbflow.sapp) | Human-first developer flow CLI (`guide`, `new <cli\|web\|ai\|data\|script\|test\|lab_audit> <name>`, `override-demo`, `explain <file.sapp>`, `privacy <file.sapp>`, `doctor`). |
+| [pblint.sapp](pblint.sapp) | Strict Pure-PBLang static linter with Levenshtein identifier hints, unused/pitfall checks, non-blocking SSOT duplication advisor (`--strict-ssot`, `--no-ssot`), and security hygiene rules (`pblang lint <file.sapp>`). |
+| [pbflow.sapp](pbflow.sapp) | Human-first developer flow CLI (`guide`, `test` [delegates to smart isolated test runner], `new <cli\|web\|ai\|data\|script\|test\|lab_audit> <name>`, `override-demo`, `explain <file.sapp>`, `privacy <file.sapp>`, `doctor`). |
 | [pbdesign.sapp](pbdesign.sapp) | Sovereign Visual Design System CLI (`themes`, `preview <theme> --mode tui\|html\|drawlist`, `contrast`, `layout` — 10 WCAG 2.1 AAA themes). |
 | [pbperf.sapp](pbperf.sapp) | Hardware-near-peak SIMD `f64buf_*` / `hpc_gemm`, BitNet b1.58 `mul=0`, SHA-256, and VM speed profiler & execution backend advisor (`bench --quick`). |
 | [pbbench.sapp](pbbench.sapp) | Pure-PBLang micro-benchmark runner reporting `min`, `avg`, `median`, `p95`, and `ops/sec` (`--self` or custom `.sapp` targets). |
@@ -37,8 +39,10 @@ All `57/57` pure-PBLang tools support clean `NO_COLOR` / `COLUMNS`-responsive TU
 ## Quick Verification
 
 ```bash
-# Run hardware/runtime diagnostics, flow guide, and docs/privacy audit
+# Run isolated smart tests, reuse audit, hardware/runtime diagnostics, flow guide, and docs/privacy audit
+pblang run tools/pbtest_isolated.sapp --allow-all -- --workers 4 --json
+pblang run tools/pbreuse_audit.sapp --allow-all -- --json --strict
 pblang doctor --json
 pblang run tools/pbflow.sapp -- guide
-pblang run tools/ci_docs_privacy_audit.sapp --allow-all
+pblang run tools/ci_docs_privacy_audit.sapp --allow-all -- --expected-version 5.24.0
 ```
