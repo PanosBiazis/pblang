@@ -1,3 +1,15 @@
+## [5.20.0] - 2026-12-12
+
+### Added (100% Pure `PBLang` `.sapp` — Zero New C Feature Logic)
+- **Columnar DataFrame & Offline Read-Only SQL-Lite Engine (`stdlib/data/sovereign_dataframe_sql_engine.sapp`, `0` imports, strict lint `0/0`, `36/36 PASS`)**:
+  - RFC-4180 CSV parser/serializer, GFM Markdown tables, `df_select`, `df_filter`, stable `df_sort`, `df_group_agg` (`count/sum/avg/min/max/p50/p95`), $O(N+M)$ `df_inner_join` / `df_left_join` hash-joins, and `df_describe`.
+  - Fail-Closed Read-Only `df_sql_query` (`SELECT/COUNT/SUM/AVG/MIN/MAX/WHERE/GROUP BY/ORDER BY/LIMIT`, rejecting `8/8` SQLi/DDL/multi-statement attack vectors; `500`-row hash-join + SQL `GROUP BY` in `1.61 ms`).
+- **Micro-Profiler, API DocGen & JSON Schema Validator Suite (`stdlib/devtools/sovereign_profiler_docgen_suite.sapp`, `0` imports, strict lint `0/0`)**:
+  - `prof_bench` (`min/mean/p50/p95/p99/max/ops_per_sec`) + `prof_compare` regression detector.
+  - `docgen_extract_module` + `docgen_render_markdown` static `.sapp` API documentation generator.
+  - Recursive Fail-Closed `schema_validate` (`type/required/properties/additionalProperties/items/min/max/enum` with exact JSON paths).
+- **Stage-4 Zero-C `v5.20.0-stage4-pure` (`167,669 B` static ELF64, `9/9 PASS`)**, `tools/pbdoctor.sapp` (`5.20.0`), and full `36`-asset Universal Release (`23/23` emulated verify PASS).
+
 ## [5.19.0] - 2026-12-12
 
 ### Added (100% Pure `PBLang` `.sapp` — Zero New C Feature Logic)

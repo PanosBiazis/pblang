@@ -1,0 +1,1810 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/data/sovereign_dataframe_sql_engine.sapp — PBLang v5.20.0
+// Sovereign Columnar DataFrame Core & Offline Fail-Closed Read-Only SQL-Lite Engine.
+// 100% Pure PBLang, zero external stdlib imports, zero C feature additions.
+
+let DF_SQL_VERSION = "5.20.0";
+
+// ── Internal Scalar & Typing Helpers ──
+
+fn _df_is_int_str(s) {
+    let n = len(s);
+    if n == 0 { return false; }
+    let start = 0;
+    let c0 = str_char_code_at(s, 0);
+    if c0 == 45 or c0 == 43 {
+        if n == 1 { return false; }
+        start = 1;
+    }
+    let digits = n - start;
+    if digits > 1 and str_char_code_at(s, start) == 48 {
+        return false;
+    }
+    let i = start;
+    while i < n {
+        let ch = str_char_code_at(s, i);
+        if ch < 48 or ch > 57 { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn _df_is_float_str(s) {
+    let n = len(s);
+    if n == 0 { return false; }
+    let start = 0;
+    let c0 = str_char_code_at(s, 0);
+    if c0 == 45 or c0 == 43 {
+        if n == 1 { return false; }
+        start = 1;
+    }
+    let seen_dot = false;
+    let seen_exp = false;
+    let seen_digit = false;
+    let exp_digit = false;
+    let i = start;
+    while i < n {
+        let ch = str_char_code_at(s, i);
+        if ch >= 48 and ch <= 57 {
+            if seen_exp {
+                exp_digit = true;
+            } else {
+                seen_digit = true;
+            }
+        } elif ch == 46 {
+            if seen_dot or seen_exp { return false; }
+            seen_dot = true;
+        } elif ch == 101 or ch == 69 {
+            if seen_exp or not seen_digit { return false; }
+            seen_exp = true;
+            if i + 1 < n {
+                let nxt = str_char_code_at(s, i + 1);
+                if nxt == 43 or nxt == 45 {
+                    i = i + 1;
+                }
+            }
+        } else {
+            return false;
+        }
+        i = i + 1;
+    }
+    if not seen_digit { return false; }
+    if seen_exp and not exp_digit { return false; }
+    return seen_dot or seen_exp;
+}
+
+fn _df_infer_scalar(raw_text, was_quoted) {
+    if was_quoted {
+        return str(raw_text);
+    }
+    let t = str_trim(str(raw_text));
+    if len(t) == 0 { return nil; }
+    let low = str_lower(t);
+    if low == "null" or low == "nil" { return nil; }
+    if low == "true" { return true; }
+    if low == "false" { return false; }
+    if _df_is_int_str(t) {
+        let parsed_i = parse_number(t);
+        if parsed_i != nil and num_isfinite(parsed_i) {
+            return to_int(parsed_i);
+        }
+    }
+    if _df_is_float_str(t) {
+        let parsed_f = parse_number(t);
+        if parsed_f != nil and num_isfinite(parsed_f) {
+            return parsed_f;
+        }
+    }
+    return t;
+}
+
+fn _df_type_rank(v) {
+    if v == nil { return 99; }
+    if is_number(v) { return 1; }
+    if is_bool(v) { return 2; }
+    if is_string(v) { return 3; }
+    return 4;
+}
+
+fn _df_compare_values(a, b) {
+    if a == nil and b == nil { return 0; }
+    if a == nil { return 1; }
+    if b == nil { return -1; }
+    if is_number(a) and is_number(b) {
+        if a < b { return -1; }
+        if a > b { return 1; }
+        return 0;
+    }
+    if is_bool(a) and is_bool(b) {
+        let ba = 0;
+        if a { ba = 1; }
+        let bb = 0;
+        if b { bb = 1; }
+        if ba < bb { return -1; }
+        if ba > bb { return 1; }
+        return 0;
+    }
+    if is_string(a) and is_string(b) {
+        if a < b { return -1; }
+        if a > b { return 1; }
+        return 0;
+    }
+    let ra = _df_type_rank(a);
+    let rb = _df_type_rank(b);
+    if ra < rb { return -1; }
+    if ra > rb { return 1; }
+    let sa = str(a);
+    let sb = str(b);
+    if sa < sb { return -1; }
+    if sa > sb { return 1; }
+    return 0;
+}
+
+fn _df_values_equal(a, b) {
+    if a == nil and b == nil { return true; }
+    if a == nil or b == nil { return false; }
+    if is_number(a) and is_number(b) { return a == b; }
+    if is_bool(a) and is_bool(b) { return a == b; }
+    if is_string(a) and is_string(b) { return a == b; }
+    return false;
+}
+
+fn _df_key_tag(v) {
+    if v == nil { return "N:"; }
+    if is_bool(v) {
+        if v { return "B:1"; }
+        return "B:0";
+    }
+    if is_number(v) {
+        return "D:" + str(v);
+    }
+    return "S:" + str(v);
+}
+
+fn _df_is_valid_df(df) {
+    if not is_map(df) { return false; }
+    if not map_has(df, "columns") or not map_has(df, "data") { return false; }
+    if not is_array(df["columns"]) or not is_map(df["data"]) { return false; }
+    return true;
+}
+
+fn _df_make_frame(cols, data_map, row_count) {
+    return map{
+        ok: true,
+        columns: cols,
+        data: data_map,
+        row_count: row_count,
+        col_count: len(cols)
+    };
+}
+
+fn _df_err_frame(msg) {
+    return map{
+        ok: false,
+        error: str(msg),
+        columns: [],
+        data: map{},
+        row_count: 0,
+        col_count: 0
+    };
+}
+
+fn _df_sort_numbers_merge(arr) {
+    let n = len(arr);
+    if n <= 1 { return array_clone(arr); }
+    let mid = to_int(num_floor(n / 2));
+    let left = _df_sort_numbers_merge(array_slice(arr, 0, mid));
+    let right = _df_sort_numbers_merge(array_slice(arr, mid, n));
+    let out = [];
+    let i = 0;
+    let j = 0;
+    while i < len(left) and j < len(right) {
+        if left[i] <= right[j] {
+            push(out, left[i]);
+            i = i + 1;
+        } else {
+            push(out, right[j]);
+            j = j + 1;
+        }
+    }
+    while i < len(left) {
+        push(out, left[i]);
+        i = i + 1;
+    }
+    while j < len(right) {
+        push(out, right[j]);
+        j = j + 1;
+    }
+    return out;
+}
+
+fn _df_percentile_sorted(sorted_nums, p_frac) {
+    let n = len(sorted_nums);
+    if n == 0 { return nil; }
+    if n == 1 { return sorted_nums[0] * 1.0; }
+    let pos = p_frac * (n - 1);
+    let lo = to_int(num_floor(pos));
+    let hi = to_int(num_ceil(pos));
+    if lo < 0 { lo = 0; }
+    if hi >= n { hi = n - 1; }
+    if lo == hi { return sorted_nums[lo] * 1.0; }
+    let weight = pos - lo;
+    return (sorted_nums[lo] * 1.0) + weight * ((sorted_nums[hi] * 1.0) - (sorted_nums[lo] * 1.0));
+}
+
+fn _df_sort_indices_merge(indices, col_vals, desc) {
+    let n = len(indices);
+    if n <= 1 { return array_clone(indices); }
+    let mid = to_int(num_floor(n / 2));
+    let left = _df_sort_indices_merge(array_slice(indices, 0, mid), col_vals, desc);
+    let right = _df_sort_indices_merge(array_slice(indices, mid, n), col_vals, desc);
+    let out = [];
+    let i = 0;
+    let j = 0;
+    while i < len(left) and j < len(right) {
+        let li = left[i];
+        let ri = right[j];
+        let va = col_vals[li];
+        let vb = col_vals[ri];
+        let take_left = true;
+        if va == nil and vb == nil {
+            take_left = li <= ri;
+        } elif va == nil {
+            take_left = false;
+        } elif vb == nil {
+            take_left = true;
+        } else {
+            let cmp = _df_compare_values(va, vb);
+            if desc { cmp = 0 - cmp; }
+            if cmp < 0 {
+                take_left = true;
+            } elif cmp > 0 {
+                take_left = false;
+            } else {
+                take_left = li <= ri;
+            }
+        }
+        if take_left {
+            push(out, li);
+            i = i + 1;
+        } else {
+            push(out, ri);
+            j = j + 1;
+        }
+    }
+    while i < len(left) {
+        push(out, left[i]);
+        i = i + 1;
+    }
+    while j < len(right) {
+        push(out, right[j]);
+        j = j + 1;
+    }
+    return out;
+}
+
+// ── Public Columnar DataFrame Core API ──
+
+// Builds a columnar DataFrame from an array of row maps and an optional column list.
+fn df_from_rows(rows_arr, cols = nil) {
+    if not is_array(rows_arr) {
+        return _df_err_frame("rows_arr must be an array");
+    }
+    let col_list = [];
+    let col_seen = map{};
+    if cols != nil {
+        if not is_array(cols) {
+            return _df_err_frame("cols must be an array or nil");
+        }
+        let ci = 0;
+        while ci < len(cols) {
+            let cname = str(cols[ci]);
+            if not map_has(col_seen, cname) {
+                col_seen[cname] = true;
+                push(col_list, cname);
+            }
+            ci = ci + 1;
+        }
+    } else {
+        let ri = 0;
+        while ri < len(rows_arr) {
+            let row = rows_arr[ri];
+            if is_map(row) {
+                let rkeys = map_keys(row);
+                let ki = 0;
+                while ki < len(rkeys) {
+                    let k = str(rkeys[ki]);
+                    if not map_has(col_seen, k) {
+                        col_seen[k] = true;
+                        push(col_list, k);
+                    }
+                    ki = ki + 1;
+                }
+            }
+            ri = ri + 1;
+        }
+    }
+    let data_map = map{};
+    let c0 = 0;
+    while c0 < len(col_list) {
+        data_map[col_list[c0]] = [];
+        c0 = c0 + 1;
+    }
+    let nrows = len(rows_arr);
+    let r = 0;
+    while r < nrows {
+        let row = rows_arr[r];
+        let c = 0;
+        while c < len(col_list) {
+            let col = col_list[c];
+            let val = nil;
+            if is_map(row) and map_has(row, col) {
+                val = row[col];
+            }
+            push(data_map[col], val);
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    return _df_make_frame(col_list, data_map, nrows);
+}
+
+// Converts a columnar DataFrame into an array of row maps.
+fn df_to_rows(df) {
+    if not _df_is_valid_df(df) { return []; }
+    let cols = df["columns"];
+    let data = df["data"];
+    let nrows = df["row_count"];
+    let out = [];
+    let r = 0;
+    while r < nrows {
+        let row = map{};
+        let c = 0;
+        while c < len(cols) {
+            let cname = cols[c];
+            row[cname] = data[cname][r];
+            c = c + 1;
+        }
+        push(out, row);
+        r = r + 1;
+    }
+    return out;
+}
+
+// Parses RFC-4180 CSV text (supporting quoted fields, escaped quotes, embedded commas/newlines)
+// with automatic int/float/bool/null/string typing into a columnar DataFrame.
+fn df_from_csv(csv_text) {
+    if not is_string(csv_text) {
+        return _df_err_frame("csv_text must be a string");
+    }
+    let n = len(csv_text);
+    let records = [];
+    let cur_row = [];
+    let cur_buf = "";
+    let in_quotes = false;
+    let field_quoted = false;
+    let field_started = false;
+    let i = 0;
+    while i < n {
+        let ch = str_char_code_at(csv_text, i);
+        if in_quotes {
+            if ch == 34 {
+                if i + 1 < n and str_char_code_at(csv_text, i + 1) == 34 {
+                    cur_buf = cur_buf + "\"";
+                    i = i + 2;
+                } else {
+                    in_quotes = false;
+                    i = i + 1;
+                }
+            } else {
+                cur_buf = cur_buf + str_slice(csv_text, i, i + 1);
+                i = i + 1;
+            }
+        } else {
+            if ch == 34 and not field_started {
+                in_quotes = true;
+                field_quoted = true;
+                field_started = true;
+                i = i + 1;
+            } elif ch == 44 {
+                push(cur_row, map{ text: cur_buf, quoted: field_quoted });
+                cur_buf = "";
+                field_quoted = false;
+                field_started = false;
+                i = i + 1;
+            } elif ch == 13 or ch == 10 {
+                push(cur_row, map{ text: cur_buf, quoted: field_quoted });
+                push(records, cur_row);
+                cur_row = [];
+                cur_buf = "";
+                field_quoted = false;
+                field_started = false;
+                if ch == 13 and i + 1 < n and str_char_code_at(csv_text, i + 1) == 10 {
+                    i = i + 2;
+                } else {
+                    i = i + 1;
+                }
+            } else {
+                if not field_started and (ch == 32 or ch == 9) {
+                    cur_buf = cur_buf + str_slice(csv_text, i, i + 1);
+                    i = i + 1;
+                } else {
+                    field_started = true;
+                    cur_buf = cur_buf + str_slice(csv_text, i, i + 1);
+                    i = i + 1;
+                }
+            }
+        }
+    }
+    if field_started or len(cur_row) > 0 or len(cur_buf) > 0 {
+        push(cur_row, map{ text: cur_buf, quoted: field_quoted });
+        push(records, cur_row);
+    }
+
+    // Filter trailing blank lines
+    let non_empty = [];
+    let ri = 0;
+    while ri < len(records) {
+        let rec = records[ri];
+        let is_blank = len(rec) == 1 and not rec[0]["quoted"] and len(str_trim(rec[0]["text"])) == 0;
+        if not is_blank {
+            push(non_empty, rec);
+        }
+        ri = ri + 1;
+    }
+    if len(non_empty) == 0 {
+        return _df_make_frame([], map{}, 0);
+    }
+
+    let hdr_rec = non_empty[0];
+    let cols = [];
+    let data_map = map{};
+    let hi = 0;
+    while hi < len(hdr_rec) {
+        let cname = str_trim(hdr_rec[hi]["text"]);
+        if len(cname) == 0 { cname = "col_" + str(hi); }
+        push(cols, cname);
+        data_map[cname] = [];
+        hi = hi + 1;
+    }
+
+    let row_cnt = len(non_empty) - 1;
+    let r = 1;
+    while r < len(non_empty) {
+        let rec = non_empty[r];
+        let c = 0;
+        while c < len(cols) {
+            let cname = cols[c];
+            let val = nil;
+            if c < len(rec) {
+                val = _df_infer_scalar(rec[c]["text"], rec[c]["quoted"]);
+            }
+            push(data_map[cname], val);
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    return _df_make_frame(cols, data_map, row_cnt);
+}
+
+fn _df_csv_escape_field(val) {
+    if val == nil { return ""; }
+    if is_bool(val) {
+        if val { return "true"; }
+        return "false";
+    }
+    if is_number(val) { return str(val); }
+    let s = str(val);
+    let low = str_lower(str_trim(s));
+    let needs_quote = str_contains(s, ",") or str_contains(s, "\"")
+        or str_contains(s, "\n") or str_contains(s, "\r")
+        or len(s) == 0
+        or low == "true" or low == "false" or low == "null" or low == "nil"
+        or _df_is_int_str(str_trim(s)) or _df_is_float_str(str_trim(s));
+    if not needs_quote {
+        return s;
+    }
+    let escaped = str_replace_all(s, "\"", "\"\"");
+    return "\"" + escaped + "\"";
+}
+
+// Serializes a columnar DataFrame to RFC-4180 CSV text with lossless type-preserving quoting.
+fn df_to_csv(df) {
+    if not _df_is_valid_df(df) { return ""; }
+    let cols = df["columns"];
+    let data = df["data"];
+    let nrows = df["row_count"];
+    let lines = [];
+    let hdr_cells = [];
+    let c = 0;
+    while c < len(cols) {
+        let hc = str(cols[c]);
+        if str_contains(hc, ",") or str_contains(hc, "\"") or str_contains(hc, "\n") {
+            hc = "\"" + str_replace_all(hc, "\"", "\"\"") + "\"";
+        }
+        push(hdr_cells, hc);
+        c = c + 1;
+    }
+    push(lines, str_join(hdr_cells, ","));
+    let r = 0;
+    while r < nrows {
+        let cells = [];
+        let ci = 0;
+        while ci < len(cols) {
+            push(cells, _df_csv_escape_field(data[cols[ci]][r]));
+            ci = ci + 1;
+        }
+        push(lines, str_join(cells, ","));
+        r = r + 1;
+    }
+    return str_join(lines, "\n");
+}
+
+fn _df_md_escape(v) {
+    if v == nil { return "null"; }
+    let s = str(v);
+    s = str_replace_all(s, "|", "\\|");
+    s = str_replace_all(s, "\r\n", "<br>");
+    s = str_replace_all(s, "\n", "<br>");
+    return s;
+}
+
+// Renders a columnar DataFrame as a GitHub-Flavored Markdown table.
+fn df_to_markdown(df) {
+    if not _df_is_valid_df(df) { return ""; }
+    let cols = df["columns"];
+    let data = df["data"];
+    let nrows = df["row_count"];
+    if len(cols) == 0 { return ""; }
+
+    let lines = [];
+    let hdr = [];
+    let sep = [];
+    let c = 0;
+    while c < len(cols) {
+        let cname = cols[c];
+        push(hdr, _df_md_escape(cname));
+        let col_arr = data[cname];
+        let all_num = nrows > 0;
+        let has_any = false;
+        let ri = 0;
+        while ri < nrows {
+            let v = col_arr[ri];
+            if v != nil {
+                has_any = true;
+                if not is_number(v) { all_num = false; }
+            }
+            ri = ri + 1;
+        }
+        if all_num and has_any {
+            push(sep, "---:");
+        } else {
+            push(sep, "---");
+        }
+        c = c + 1;
+    }
+    push(lines, "| " + str_join(hdr, " | ") + " |");
+    push(lines, "| " + str_join(sep, " | ") + " |");
+    let r = 0;
+    while r < nrows {
+        let cells = [];
+        let ci = 0;
+        while ci < len(cols) {
+            push(cells, _df_md_escape(data[cols[ci]][r]));
+            ci = ci + 1;
+        }
+        push(lines, "| " + str_join(cells, " | ") + " |");
+        r = r + 1;
+    }
+    return str_join(lines, "\n");
+}
+
+// Selects an ordered subset of columns from a DataFrame.
+fn df_select(df, cols_arr) {
+    if not _df_is_valid_df(df) { return _df_err_frame("invalid DataFrame"); }
+    if not is_array(cols_arr) { return _df_err_frame("cols_arr must be an array"); }
+    let data = df["data"];
+    let out_cols = [];
+    let out_data = map{};
+    let i = 0;
+    while i < len(cols_arr) {
+        let cname = str(cols_arr[i]);
+        if not map_has(data, cname) {
+            return _df_err_frame("unknown column: " + cname);
+        }
+        push(out_cols, cname);
+        out_data[cname] = array_clone(data[cname]);
+        i = i + 1;
+    }
+    return _df_make_frame(out_cols, out_data, df["row_count"]);
+}
+
+// Filters rows of a DataFrame using a predicate function pred_fn(row_map) -> bool.
+fn df_filter(df, pred_fn) {
+    if not _df_is_valid_df(df) { return _df_err_frame("invalid DataFrame"); }
+    if not is_fn(pred_fn) { return _df_err_frame("pred_fn must be a function"); }
+    let cols = df["columns"];
+    let data = df["data"];
+    let nrows = df["row_count"];
+    let out_data = map{};
+    let c0 = 0;
+    while c0 < len(cols) {
+        out_data[cols[c0]] = [];
+        c0 = c0 + 1;
+    }
+    let kept = 0;
+    let r = 0;
+    while r < nrows {
+        let row = map{};
+        let c = 0;
+        while c < len(cols) {
+            let cname = cols[c];
+            row[cname] = data[cname][r];
+            c = c + 1;
+        }
+        let keep = false;
+        try {
+            keep = pred_fn(row) == true;
+        } catch e {
+            return _df_err_frame("pred_fn threw error: " + str(e));
+        }
+        if keep {
+            let ck = 0;
+            while ck < len(cols) {
+                let cname = cols[ck];
+                push(out_data[cname], data[cname][r]);
+                ck = ck + 1;
+            }
+            kept = kept + 1;
+        }
+        r = r + 1;
+    }
+    return _df_make_frame(array_clone(cols), out_data, kept);
+}
+
+// Deterministically sorts a DataFrame by column using stable merge sort (numeric vs string order).
+fn df_sort(df, col, desc = false) {
+    if not _df_is_valid_df(df) { return _df_err_frame("invalid DataFrame"); }
+    let cname = str(col);
+    let data = df["data"];
+    if not map_has(data, cname) {
+        return _df_err_frame("unknown sort column: " + cname);
+    }
+    let nrows = df["row_count"];
+    let indices = [];
+    let i = 0;
+    while i < nrows {
+        push(indices, i);
+        i = i + 1;
+    }
+    let sorted_idx = _df_sort_indices_merge(indices, data[cname], desc == true);
+    let cols = df["columns"];
+    let out_data = map{};
+    let c = 0;
+    while c < len(cols) {
+        let cn = cols[c];
+        let src = data[cn];
+        let dst = [];
+        let ri = 0;
+        while ri < nrows {
+            push(dst, src[sorted_idx[ri]]);
+            ri = ri + 1;
+        }
+        out_data[cn] = dst;
+        c = c + 1;
+    }
+    return _df_make_frame(array_clone(cols), out_data, nrows);
+}
+
+// Groups rows by group_col and computes per-group count, sum, avg, min, max, p50, p95 on target_col.
+fn df_group_agg(df, group_col, target_col) {
+    if not _df_is_valid_df(df) {
+        return map{ ok: false, error: "invalid DataFrame", groups: map{}, rows: [] };
+    }
+    let gcol = str(group_col);
+    let tcol = str(target_col);
+    let data = df["data"];
+    if not map_has(data, gcol) {
+        return map{ ok: false, error: "unknown group_col: " + gcol, groups: map{}, rows: [] };
+    }
+    if not map_has(data, tcol) {
+        return map{ ok: false, error: "unknown target_col: " + tcol, groups: map{}, rows: [] };
+    }
+    let g_arr = data[gcol];
+    let t_arr = data[tcol];
+    let nrows = df["row_count"];
+
+    let key_order = [];
+    let key_raw = map{};
+    let buckets = map{};
+    let counts = map{};
+
+    let r = 0;
+    while r < nrows {
+        let gv = g_arr[r];
+        let gkey = "null";
+        if gv != nil { gkey = str(gv); }
+        if not map_has(buckets, gkey) {
+            push(key_order, gkey);
+            key_raw[gkey] = gv;
+            buckets[gkey] = [];
+            counts[gkey] = 0;
+        }
+        counts[gkey] = counts[gkey] + 1;
+        let tv = t_arr[r];
+        if is_number(tv) and num_isfinite(tv) {
+            push(buckets[gkey], tv * 1.0);
+        }
+        r = r + 1;
+    }
+
+    let groups_out = map{};
+    let rows_out = [];
+    let gi = 0;
+    while gi < len(key_order) {
+        let gk = key_order[gi];
+        let vals = _df_sort_numbers_merge(buckets[gk]);
+        let n_num = len(vals);
+        let total = 0.0;
+        let vi = 0;
+        while vi < n_num {
+            total = total + vals[vi];
+            vi = vi + 1;
+        }
+        let avg_v = nil;
+        let min_v = nil;
+        let max_v = nil;
+        let p50_v = nil;
+        let p95_v = nil;
+        if n_num > 0 {
+            avg_v = total / n_num;
+            min_v = vals[0];
+            max_v = vals[n_num - 1];
+            p50_v = _df_percentile_sorted(vals, 0.50);
+            p95_v = _df_percentile_sorted(vals, 0.95);
+        }
+        let stat = map{
+            group: key_raw[gk],
+            count: counts[gk],
+            numeric_count: n_num,
+            sum: total,
+            avg: avg_v,
+            min: min_v,
+            max: max_v,
+            p50: p50_v,
+            p95: p95_v
+        };
+        groups_out[gk] = stat;
+        let row_m = map{
+            count: counts[gk],
+            sum: total,
+            avg: avg_v,
+            min: min_v,
+            max: max_v,
+            p50: p50_v,
+            p95: p95_v
+        };
+        row_m[gcol] = key_raw[gk];
+        push(rows_out, row_m);
+        gi = gi + 1;
+    }
+
+    let out_cols = [gcol, "count", "sum", "avg", "min", "max", "p50", "p95"];
+    let out_df = df_from_rows(rows_out, out_cols);
+    return map{
+        ok: true,
+        group_col: gcol,
+        target_col: tcol,
+        groups: groups_out,
+        rows: rows_out,
+        df: out_df
+    };
+}
+
+fn _df_hash_join_impl(left_df, right_df, on_col, is_left) {
+    if not _df_is_valid_df(left_df) or not _df_is_valid_df(right_df) {
+        return _df_err_frame("invalid DataFrame in join");
+    }
+    let jcol = str(on_col);
+    let ldata = left_df["data"];
+    let rdata = right_df["data"];
+    if not map_has(ldata, jcol) {
+        return _df_err_frame("left DataFrame missing join column: " + jcol);
+    }
+    if not map_has(rdata, jcol) {
+        return _df_err_frame("right DataFrame missing join column: " + jcol);
+    }
+
+    // Build hash index on right_df[on_col]
+    let r_index = map{};
+    let r_key_col = rdata[jcol];
+    let r_nrows = right_df["row_count"];
+    let ri = 0;
+    while ri < r_nrows {
+        let rv = r_key_col[ri];
+        if rv != nil {
+            let tag = _df_key_tag(rv);
+            if not map_has(r_index, tag) {
+                r_index[tag] = [];
+            }
+            push(r_index[tag], ri);
+        }
+        ri = ri + 1;
+    }
+
+    // Assemble output schema (disambiguate colliding right column names with "_right")
+    let lcols = left_df["columns"];
+    let rcols = right_df["columns"];
+    let out_cols = [];
+    let left_set = map{};
+    let out_data = map{};
+    let li_c = 0;
+    while li_c < len(lcols) {
+        let lc = lcols[li_c];
+        push(out_cols, lc);
+        left_set[lc] = true;
+        out_data[lc] = [];
+        li_c = li_c + 1;
+    }
+
+    let right_col_map = [];
+    let ri_c = 0;
+    while ri_c < len(rcols) {
+        let rc = rcols[ri_c];
+        if rc != jcol {
+            let out_name = rc;
+            if map_has(left_set, out_name) {
+                out_name = rc + "_right";
+            }
+            push(out_cols, out_name);
+            out_data[out_name] = [];
+            push(right_col_map, map{ src: rc, dst: out_name });
+        }
+        ri_c = ri_c + 1;
+    }
+
+    // Probe left rows against hash index
+    let l_key_col = ldata[jcol];
+    let l_nrows = left_df["row_count"];
+    let out_rows = 0;
+    let li = 0;
+    while li < l_nrows {
+        let lv = l_key_col[li];
+        let matches = nil;
+        if lv != nil {
+            let ltag = _df_key_tag(lv);
+            if map_has(r_index, ltag) {
+                matches = r_index[ltag];
+            }
+        }
+        if matches != nil and len(matches) > 0 {
+            let mi = 0;
+            while mi < len(matches) {
+                let r_row_idx = matches[mi];
+                let c1 = 0;
+                while c1 < len(lcols) {
+                    let lc = lcols[c1];
+                    push(out_data[lc], ldata[lc][li]);
+                    c1 = c1 + 1;
+                }
+                let c2 = 0;
+                while c2 < len(right_col_map) {
+                    let rm = right_col_map[c2];
+                    push(out_data[rm["dst"]], rdata[rm["src"]][r_row_idx]);
+                    c2 = c2 + 1;
+                }
+                out_rows = out_rows + 1;
+                mi = mi + 1;
+            }
+        } elif is_left {
+            let c1 = 0;
+            while c1 < len(lcols) {
+                let lc = lcols[c1];
+                push(out_data[lc], ldata[lc][li]);
+                c1 = c1 + 1;
+            }
+            let c2 = 0;
+            while c2 < len(right_col_map) {
+                let rm = right_col_map[c2];
+                push(out_data[rm["dst"]], nil);
+                c2 = c2 + 1;
+            }
+            out_rows = out_rows + 1;
+        }
+        li = li + 1;
+    }
+    return _df_make_frame(out_cols, out_data, out_rows);
+}
+
+// Performs an O(N + M) hash inner join of left_df and right_df on on_col.
+fn df_inner_join(left_df, right_df, on_col) {
+    return _df_hash_join_impl(left_df, right_df, on_col, false);
+}
+
+// Performs an O(N + M) hash left outer join of left_df and right_df on on_col.
+fn df_left_join(left_df, right_df, on_col) {
+    return _df_hash_join_impl(left_df, right_df, on_col, true);
+}
+
+// Computes per-column summary statistics: type, count, nulls, unique, mean, min, max, stddev.
+fn df_describe(df) {
+    if not _df_is_valid_df(df) {
+        return map{ ok: false, error: "invalid DataFrame", columns: map{} };
+    }
+    let cols = df["columns"];
+    let data = df["data"];
+    let nrows = df["row_count"];
+    let stats_map = map{};
+    let summary_rows = [];
+
+    let c = 0;
+    while c < len(cols) {
+        let cname = cols[c];
+        let arr = data[cname];
+        let cnt = 0;
+        let nulls = 0;
+        let uniq_set = map{};
+        let uniq_cnt = 0;
+
+        let n_int = 0;
+        let n_flt = 0;
+        let n_bool = 0;
+        let n_str = 0;
+        let nums = [];
+        let min_v = nil;
+        let max_v = nil;
+
+        let r = 0;
+        while r < nrows {
+            let v = arr[r];
+            if v == nil {
+                nulls = nulls + 1;
+            } else {
+                cnt = cnt + 1;
+                let tag = _df_key_tag(v);
+                if not map_has(uniq_set, tag) {
+                    uniq_set[tag] = true;
+                    uniq_cnt = uniq_cnt + 1;
+                }
+                if is_number(v) and num_isfinite(v) {
+                    if num_floor(v) == v {
+                        n_int = n_int + 1;
+                    } else {
+                        n_flt = n_flt + 1;
+                    }
+                    push(nums, v * 1.0);
+                } elif is_bool(v) {
+                    n_bool = n_bool + 1;
+                } elif is_string(v) {
+                    n_str = n_str + 1;
+                }
+                if min_v == nil or _df_compare_values(v, min_v) < 0 {
+                    min_v = v;
+                }
+                if max_v == nil or _df_compare_values(v, max_v) > 0 {
+                    max_v = v;
+                }
+            }
+            r = r + 1;
+        }
+
+        let col_type = "null";
+        if cnt > 0 {
+            let n_num_tot = n_int + n_flt;
+            if n_num_tot == cnt {
+                if n_flt == 0 {
+                    col_type = "integer";
+                } else {
+                    col_type = "float";
+                }
+            } elif n_bool == cnt {
+                col_type = "boolean";
+            } elif n_str == cnt {
+                col_type = "string";
+            } else {
+                col_type = "mixed";
+            }
+        }
+
+        let mean_v = nil;
+        let stddev_v = nil;
+        if len(nums) > 0 and (col_type == "integer" or col_type == "float") {
+            let sum_x = 0.0;
+            let ni = 0;
+            while ni < len(nums) {
+                sum_x = sum_x + nums[ni];
+                ni = ni + 1;
+            }
+            mean_v = sum_x / len(nums);
+            let sq_sum = 0.0;
+            let nj = 0;
+            while nj < len(nums) {
+                let d = nums[nj] - mean_v;
+                sq_sum = sq_sum + (d * d);
+                nj = nj + 1;
+            }
+            stddev_v = num_sqrt(sq_sum / len(nums));
+        }
+
+        let cstat = map{
+            column: cname,
+            type: col_type,
+            count: cnt,
+            nulls: nulls,
+            unique: uniq_cnt,
+            mean: mean_v,
+            min: min_v,
+            max: max_v,
+            stddev: stddev_v
+        };
+        stats_map[cname] = cstat;
+        push(summary_rows, cstat);
+        c = c + 1;
+    }
+
+    let sum_df = df_from_rows(summary_rows, ["column", "type", "count", "nulls", "unique", "mean", "min", "max", "stddev"]);
+    return map{
+        ok: true,
+        row_count: nrows,
+        col_count: len(cols),
+        columns: stats_map,
+        summary_df: sum_df
+    };
+}
+
+// ── Offline Fail-Closed Read-Only SQL-Lite Engine ──
+
+fn _sql_is_ident_start(ch) {
+    return (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or ch == 95;
+}
+
+fn _sql_is_ident_part(ch) {
+    return _sql_is_ident_start(ch) or (ch >= 48 and ch <= 57) or ch == 46;
+}
+
+fn _sql_is_digit(ch) {
+    return ch >= 48 and ch <= 57;
+}
+
+fn _sql_is_space(ch) {
+    return ch == 32 or ch == 9 or ch == 10 or ch == 13;
+}
+
+fn _sql_tokenize(sql_str) {
+    let s = str_trim(str(sql_str));
+    let n = len(s);
+    // Allow at most one single trailing semicolon
+    if n > 0 and str_char_code_at(s, n - 1) == 59 {
+        s = str_trim(str_slice(s, 0, n - 1));
+        n = len(s);
+    }
+    if n == 0 {
+        return map{ ok: false, error: "SQL_ERROR: empty query", tokens: [] };
+    }
+    let toks = [];
+    let i = 0;
+    while i < n {
+        let ch = str_char_code_at(s, i);
+        if _sql_is_space(ch) {
+            i = i + 1;
+        } elif ch == 59 {
+            return map{ ok: false, error: "SQL_SECURITY_REJECTED: multi-statement ';' injection forbidden", tokens: [] };
+        } elif ch == 45 and i + 1 < n and str_char_code_at(s, i + 1) == 45 {
+            return map{ ok: false, error: "SQL_SECURITY_REJECTED: SQL line comment '--' forbidden", tokens: [] };
+        } elif ch == 47 and i + 1 < n and str_char_code_at(s, i + 1) == 42 {
+            return map{ ok: false, error: "SQL_SECURITY_REJECTED: SQL block comment '/*' forbidden", tokens: [] };
+        } elif ch == 39 {
+            // Single-quoted string literal
+            i = i + 1;
+            let buf = "";
+            let closed = false;
+            while i < n {
+                let sc = str_char_code_at(s, i);
+                if sc == 39 {
+                    if i + 1 < n and str_char_code_at(s, i + 1) == 39 {
+                        buf = buf + "'";
+                        i = i + 2;
+                    } else {
+                        closed = true;
+                        i = i + 1;
+                        break;
+                    }
+                } else {
+                    buf = buf + str_slice(s, i, i + 1);
+                    i = i + 1;
+                }
+            }
+            if not closed {
+                return map{ ok: false, error: "SQL_SYNTAX_ERROR: unterminated string literal", tokens: [] };
+            }
+            push(toks, map{ kind: "STR", val: buf, upper: buf });
+        } elif ch == 44 {
+            push(toks, map{ kind: "COMMA", val: ",", upper: "," });
+            i = i + 1;
+        } elif ch == 40 {
+            push(toks, map{ kind: "LPAREN", val: "(", upper: "(" });
+            i = i + 1;
+        } elif ch == 41 {
+            push(toks, map{ kind: "RPAREN", val: ")", upper: ")" });
+            i = i + 1;
+        } elif ch == 42 {
+            push(toks, map{ kind: "STAR", val: "*", upper: "*" });
+            i = i + 1;
+        } elif ch == 61 or ch == 33 or ch == 60 or ch == 62 {
+            let op_s = str_slice(s, i, i + 1);
+            if i + 1 < n {
+                let nxt = str_char_code_at(s, i + 1);
+                if (ch == 33 and nxt == 61) or (ch == 60 and nxt == 61)
+                    or (ch == 62 and nxt == 61) or (ch == 60 and nxt == 62)
+                    or (ch == 61 and nxt == 61) {
+                    op_s = str_slice(s, i, i + 2);
+                    i = i + 2;
+                } else {
+                    i = i + 1;
+                }
+            } else {
+                i = i + 1;
+            }
+            push(toks, map{ kind: "OP", val: op_s, upper: op_s });
+        } elif _sql_is_digit(ch) or (ch == 45 and i + 1 < n and _sql_is_digit(str_char_code_at(s, i + 1))) {
+            let start = i;
+            if ch == 45 { i = i + 1; }
+            let seen_dot = false;
+            while i < n {
+                let dc = str_char_code_at(s, i);
+                if _sql_is_digit(dc) {
+                    i = i + 1;
+                } elif dc == 46 and not seen_dot {
+                    seen_dot = true;
+                    i = i + 1;
+                } else {
+                    break;
+                }
+            }
+            let num_txt = str_slice(s, start, i);
+            let num_val = parse_number(num_txt);
+            if num_val == nil {
+                return map{ ok: false, error: "SQL_SYNTAX_ERROR: invalid number '" + num_txt + "'", tokens: [] };
+            }
+            if not seen_dot { num_val = to_int(num_val); }
+            push(toks, map{ kind: "NUM", val: num_val, upper: num_txt });
+        } elif _sql_is_ident_start(ch) {
+            let start = i;
+            while i < n and _sql_is_ident_part(str_char_code_at(s, i)) {
+                i = i + 1;
+            }
+            let word = str_slice(s, start, i);
+            push(toks, map{ kind: "IDENT", val: word, upper: str_upper(word) });
+        } else {
+            return map{ ok: false, error: "SQL_SYNTAX_ERROR: unexpected character '" + str_slice(s, i, i + 1) + "'", tokens: [] };
+        }
+    }
+    return map{ ok: true, tokens: toks };
+}
+
+fn _sql_security_gate(tokens) {
+    if len(tokens) == 0 {
+        return map{ ok: false, error: "SQL_SECURITY_REJECTED: empty token stream" };
+    }
+    if tokens[0]["kind"] != "IDENT" or tokens[0]["upper"] != "SELECT" {
+        return map{ ok: false, error: "SQL_SECURITY_REJECTED: only read-only SELECT statements are permitted" };
+    }
+    let blocked = map{
+        "DROP": true, "DELETE": true, "INSERT": true, "UPDATE": true, "ALTER": true,
+        "CREATE": true, "TRUNCATE": true, "REPLACE": true, "ATTACH": true, "DETACH": true,
+        "PRAGMA": true, "EXEC": true, "EXECUTE": true, "GRANT": true, "REVOKE": true,
+        "MERGE": true, "VACUUM": true, "INTO": true
+    };
+    let i = 0;
+    while i < len(tokens) {
+        let tk = tokens[i];
+        if tk["kind"] == "IDENT" and map_has(blocked, tk["upper"]) {
+            return map{ ok: false, error: "SQL_SECURITY_REJECTED: forbidden write/DDL keyword '" + tk["upper"] + "'" };
+        }
+        i = i + 1;
+    }
+    return map{ ok: true };
+}
+
+fn _sql_like_match(text_val, pattern_str) {
+    if text_val == nil { return false; }
+    let s = str(text_val);
+    let p = str(pattern_str);
+    let sn = len(s);
+    let pn = len(p);
+    let si = 0;
+    let pi = 0;
+    let star_pi = -1;
+    let star_si = 0;
+    while si < sn {
+        if pi < pn and (str_char_code_at(p, pi) == 95 or str_char_code_at(p, pi) == str_char_code_at(s, si)) {
+            si = si + 1;
+            pi = pi + 1;
+        } elif pi < pn and str_char_code_at(p, pi) == 37 {
+            star_pi = pi;
+            star_si = si;
+            pi = pi + 1;
+        } elif star_pi != -1 {
+            pi = star_pi + 1;
+            star_si = star_si + 1;
+            si = star_si;
+        } else {
+            return false;
+        }
+    }
+    while pi < pn and str_char_code_at(p, pi) == 37 {
+        pi = pi + 1;
+    }
+    return pi == pn;
+}
+
+fn _sql_eval_cond(row, cond) {
+    let col = cond["col"];
+    let op_s = cond["op"];
+    let rhs = cond["val"];
+    let lhs = nil;
+    if map_has(row, col) { lhs = row[col]; }
+    if op_s == "IS_NULL" { return lhs == nil; }
+    if op_s == "IS_NOT_NULL" { return lhs != nil; }
+    if op_s == "LIKE" { return _sql_like_match(lhs, rhs); }
+    if lhs == nil or rhs == nil {
+        if op_s == "!=" or op_s == "<>" { return lhs != rhs; }
+        return false;
+    }
+    if op_s == "=" or op_s == "==" { return _df_values_equal(lhs, rhs); }
+    if op_s == "!=" or op_s == "<>" { return not _df_values_equal(lhs, rhs); }
+    let cmp = _df_compare_values(lhs, rhs);
+    if op_s == "<" { return cmp < 0; }
+    if op_s == "<=" { return cmp <= 0; }
+    if op_s == ">" { return cmp > 0; }
+    if op_s == ">=" { return cmp >= 0; }
+    return false;
+}
+
+fn _sql_compute_agg(func_name, col_name, group_rows) {
+    if func_name == "COUNT" {
+        if col_name == "*" { return len(group_rows); }
+        let cnt = 0;
+        let i = 0;
+        while i < len(group_rows) {
+            let r = group_rows[i];
+            if map_has(r, col_name) and r[col_name] != nil { cnt = cnt + 1; }
+            i = i + 1;
+        }
+        return cnt;
+    }
+    let vals = [];
+    let all_non_null = [];
+    let i = 0;
+    while i < len(group_rows) {
+        let r = group_rows[i];
+        if map_has(r, col_name) and r[col_name] != nil {
+            let v = r[col_name];
+            push(all_non_null, v);
+            if is_number(v) and num_isfinite(v) {
+                push(vals, v * 1.0);
+            }
+        }
+        i = i + 1;
+    }
+    if func_name == "SUM" {
+        if len(vals) == 0 { return 0.0; }
+        let s = 0.0;
+        let vi = 0;
+        while vi < len(vals) {
+            s = s + vals[vi];
+            vi = vi + 1;
+        }
+        return s;
+    }
+    if func_name == "AVG" {
+        if len(vals) == 0 { return nil; }
+        let s = 0.0;
+        let vi = 0;
+        while vi < len(vals) {
+            s = s + vals[vi];
+            vi = vi + 1;
+        }
+        return s / len(vals);
+    }
+    if func_name == "MIN" {
+        if len(all_non_null) == 0 { return nil; }
+        let best = all_non_null[0];
+        let vi = 1;
+        while vi < len(all_non_null) {
+            if _df_compare_values(all_non_null[vi], best) < 0 {
+                best = all_non_null[vi];
+            }
+            vi = vi + 1;
+        }
+        return best;
+    }
+    if func_name == "MAX" {
+        if len(all_non_null) == 0 { return nil; }
+        let best = all_non_null[0];
+        let vi = 1;
+        while vi < len(all_non_null) {
+            if _df_compare_values(all_non_null[vi], best) > 0 {
+                best = all_non_null[vi];
+            }
+            vi = vi + 1;
+        }
+        return best;
+    }
+    return nil;
+}
+
+fn _sql_err(msg, t0) {
+    return map{
+        ok: false,
+        error: str(msg),
+        columns: [],
+        rows: [],
+        row_count: 0,
+        elapsed_ms: (clock() * 1000.0) - t0
+    };
+}
+
+// Executes a Fail-Closed Read-Only SQL-Lite query against tables_map (name -> DataFrame or row array).
+// Supports SELECT (<cols|*|COUNT|SUM|AVG|MIN|MAX> [AS alias]), FROM, WHERE (... AND ...),
+// GROUP BY, ORDER BY [ASC|DESC], LIMIT. Rejects write/DDL keywords and multi-statement injection.
+fn df_sql_query(tables_map, sql_str) {
+    let t0 = clock() * 1000.0;
+    if not is_map(tables_map) {
+        return _sql_err("SQL_ERROR: tables_map must be a map", t0);
+    }
+    if not is_string(sql_str) {
+        return _sql_err("SQL_ERROR: sql_str must be a string", t0);
+    }
+    let lex = _sql_tokenize(sql_str);
+    if not lex["ok"] {
+        return _sql_err(lex["error"], t0);
+    }
+    let toks = lex["tokens"];
+    let gate = _sql_security_gate(toks);
+    if not gate["ok"] {
+        return _sql_err(gate["error"], t0);
+    }
+
+    let ntoks = len(toks);
+    let pos = 1; // skip SELECT
+
+    // Parse SELECT items
+    let agg_funcs = map{ "COUNT": true, "SUM": true, "AVG": true, "MIN": true, "MAX": true };
+    let select_items = [];
+    let has_agg = false;
+    while pos < ntoks {
+        if toks[pos]["kind"] == "IDENT" and toks[pos]["upper"] == "FROM" {
+            break;
+        }
+        if toks[pos]["kind"] == "STAR" {
+            push(select_items, map{ kind: "STAR", col: "*", func: "", alias: "*" });
+            pos = pos + 1;
+        } elif toks[pos]["kind"] == "IDENT" {
+            let name = toks[pos]["val"];
+            let up = toks[pos]["upper"];
+            if map_has(agg_funcs, up) and pos + 1 < ntoks and toks[pos + 1]["kind"] == "LPAREN" {
+                pos = pos + 2;
+                if pos >= ntoks {
+                    return _sql_err("SQL_SYNTAX_ERROR: expected argument inside " + up + "()", t0);
+                }
+                let arg_col = "";
+                if toks[pos]["kind"] == "STAR" and up == "COUNT" {
+                    arg_col = "*";
+                } elif toks[pos]["kind"] == "IDENT" {
+                    arg_col = toks[pos]["val"];
+                } else {
+                    return _sql_err("SQL_SYNTAX_ERROR: invalid argument inside " + up + "()", t0);
+                }
+                pos = pos + 1;
+                if pos >= ntoks or toks[pos]["kind"] != "RPAREN" {
+                    return _sql_err("SQL_SYNTAX_ERROR: missing ')' after " + up + "(" + arg_col, t0);
+                }
+                pos = pos + 1;
+                let default_alias = up + "(" + arg_col + ")";
+                let alias = default_alias;
+                if pos < ntoks and toks[pos]["kind"] == "IDENT" and toks[pos]["upper"] == "AS" {
+                    pos = pos + 1;
+                    if pos >= ntoks or toks[pos]["kind"] != "IDENT" {
+                        return _sql_err("SQL_SYNTAX_ERROR: expected alias after AS", t0);
+                    }
+                    alias = toks[pos]["val"];
+                    pos = pos + 1;
+                }
+                has_agg = true;
+                push(select_items, map{ kind: "AGG", func: up, col: arg_col, alias: alias, expr: default_alias });
+            } else {
+                pos = pos + 1;
+                let alias = name;
+                if pos < ntoks and toks[pos]["kind"] == "IDENT" and toks[pos]["upper"] == "AS" {
+                    pos = pos + 1;
+                    if pos >= ntoks or toks[pos]["kind"] != "IDENT" {
+                        return _sql_err("SQL_SYNTAX_ERROR: expected alias after AS", t0);
+                    }
+                    alias = toks[pos]["val"];
+                    pos = pos + 1;
+                }
+                push(select_items, map{ kind: "COL", col: name, func: "", alias: alias, expr: name });
+            }
+        } else {
+            return _sql_err("SQL_SYNTAX_ERROR: unexpected token in SELECT list", t0);
+        }
+        if pos < ntoks and toks[pos]["kind"] == "COMMA" {
+            pos = pos + 1;
+        }
+    }
+    if len(select_items) == 0 {
+        return _sql_err("SQL_SYNTAX_ERROR: empty SELECT projection list", t0);
+    }
+
+    // Parse FROM <table>
+    if pos >= ntoks or toks[pos]["kind"] != "IDENT" or toks[pos]["upper"] != "FROM" {
+        return _sql_err("SQL_SYNTAX_ERROR: expected FROM clause", t0);
+    }
+    pos = pos + 1;
+    if pos >= ntoks or toks[pos]["kind"] != "IDENT" {
+        return _sql_err("SQL_SYNTAX_ERROR: expected table name after FROM", t0);
+    }
+    let table_name = toks[pos]["val"];
+    pos = pos + 1;
+
+    // Resolve table
+    let tbl_obj = nil;
+    if map_has(tables_map, table_name) {
+        tbl_obj = tables_map[table_name];
+    } else {
+        let tkeys = map_keys(tables_map);
+        let tki = 0;
+        let t_low = str_lower(table_name);
+        while tki < len(tkeys) {
+            if str_lower(str(tkeys[tki])) == t_low {
+                tbl_obj = tables_map[tkeys[tki]];
+                break;
+            }
+            tki = tki + 1;
+        }
+    }
+    if tbl_obj == nil {
+        return _sql_err("SQL_ERROR: unknown table '" + table_name + "'", t0);
+    }
+    let src_df = tbl_obj;
+    if is_array(tbl_obj) {
+        src_df = df_from_rows(tbl_obj);
+    }
+    if not _df_is_valid_df(src_df) {
+        return _sql_err("SQL_ERROR: table '" + table_name + "' is not a valid DataFrame", t0);
+    }
+
+    // Parse optional WHERE (supports AND-chained predicates)
+    let where_conds = [];
+    if pos < ntoks and toks[pos]["kind"] == "IDENT" and toks[pos]["upper"] == "WHERE" {
+        pos = pos + 1;
+        while pos < ntoks {
+            if toks[pos]["kind"] == "IDENT" {
+                let kw = toks[pos]["upper"];
+                if kw == "GROUP" or kw == "ORDER" or kw == "LIMIT" {
+                    break;
+                }
+            }
+            if toks[pos]["kind"] != "IDENT" {
+                return _sql_err("SQL_SYNTAX_ERROR: expected column name in WHERE clause", t0);
+            }
+            let wcol = toks[pos]["val"];
+            pos = pos + 1;
+            if pos >= ntoks {
+                return _sql_err("SQL_SYNTAX_ERROR: expected operator in WHERE clause", t0);
+            }
+            let cond_map = map{ col: wcol, op: "", val: nil };
+            if toks[pos]["kind"] == "IDENT" and toks[pos]["upper"] == "IS" {
+                pos = pos + 1;
+                if pos < ntoks and toks[pos]["kind"] == "IDENT" and toks[pos]["upper"] == "NOT" {
+                    pos = pos + 1;
+                    if pos >= ntoks or toks[pos]["upper"] != "NULL" {
+                        return _sql_err("SQL_SYNTAX_ERROR: expected NULL after IS NOT", t0);
+                    }
+                    cond_map["op"] = "IS_NOT_NULL";
+                    pos = pos + 1;
+                } elif pos < ntoks and toks[pos]["kind"] == "IDENT" and toks[pos]["upper"] == "NULL" {
+                    cond_map["op"] = "IS_NULL";
+                    pos = pos + 1;
+                } else {
+                    return _sql_err("SQL_SYNTAX_ERROR: expected NULL or NOT NULL after IS", t0);
+                }
+            } else {
+                if toks[pos]["kind"] == "OP" {
+                    cond_map["op"] = toks[pos]["val"];
+                    pos = pos + 1;
+                } elif toks[pos]["kind"] == "IDENT" and toks[pos]["upper"] == "LIKE" {
+                    cond_map["op"] = "LIKE";
+                    pos = pos + 1;
+                } else {
+                    return _sql_err("SQL_SYNTAX_ERROR: invalid operator in WHERE clause", t0);
+                }
+                if pos >= ntoks {
+                    return _sql_err("SQL_SYNTAX_ERROR: missing value in WHERE clause", t0);
+                }
+                let vt = toks[pos];
+                if vt["kind"] == "STR" or vt["kind"] == "NUM" {
+                    cond_map["val"] = vt["val"];
+                } elif vt["kind"] == "IDENT" {
+                    if vt["upper"] == "TRUE" { cond_map["val"] = true; }
+                    elif vt["upper"] == "FALSE" { cond_map["val"] = false; }
+                    elif vt["upper"] == "NULL" { cond_map["val"] = nil; }
+                    else { cond_map["val"] = vt["val"]; }
+                } else {
+                    return _sql_err("SQL_SYNTAX_ERROR: invalid literal in WHERE clause", t0);
+                }
+                pos = pos + 1;
+            }
+            push(where_conds, cond_map);
+            if pos < ntoks and toks[pos]["kind"] == "IDENT" and toks[pos]["upper"] == "AND" {
+                pos = pos + 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    // Parse optional GROUP BY <col>
+    let group_col = nil;
+    if pos < ntoks and toks[pos]["kind"] == "IDENT" and toks[pos]["upper"] == "GROUP" {
+        pos = pos + 1;
+        if pos >= ntoks or toks[pos]["kind"] != "IDENT" or toks[pos]["upper"] != "BY" {
+            return _sql_err("SQL_SYNTAX_ERROR: expected BY after GROUP", t0);
+        }
+        pos = pos + 1;
+        if pos >= ntoks or toks[pos]["kind"] != "IDENT" {
+            return _sql_err("SQL_SYNTAX_ERROR: expected column name after GROUP BY", t0);
+        }
+        group_col = toks[pos]["val"];
+        pos = pos + 1;
+    }
+
+    // Parse optional ORDER BY <col|expr> [ASC|DESC]
+    let order_col = nil;
+    let order_desc = false;
+    if pos < ntoks and toks[pos]["kind"] == "IDENT" and toks[pos]["upper"] == "ORDER" {
+        pos = pos + 1;
+        if pos >= ntoks or toks[pos]["kind"] != "IDENT" or toks[pos]["upper"] != "BY" {
+            return _sql_err("SQL_SYNTAX_ERROR: expected BY after ORDER", t0);
+        }
+        pos = pos + 1;
+        if pos >= ntoks or toks[pos]["kind"] != "IDENT" {
+            return _sql_err("SQL_SYNTAX_ERROR: expected column after ORDER BY", t0);
+        }
+        let oname = toks[pos]["val"];
+        let oup = toks[pos]["upper"];
+        if map_has(agg_funcs, oup) and pos + 1 < ntoks and toks[pos + 1]["kind"] == "LPAREN" {
+            pos = pos + 2;
+            let aarg = "*";
+            if pos < ntoks and toks[pos]["kind"] == "IDENT" { aarg = toks[pos]["val"]; }
+            pos = pos + 1;
+            if pos < ntoks and toks[pos]["kind"] == "RPAREN" { pos = pos + 1; }
+            order_col = oup + "(" + aarg + ")";
+        } else {
+            order_col = oname;
+            pos = pos + 1;
+        }
+        if pos < ntoks and toks[pos]["kind"] == "IDENT" {
+            if toks[pos]["upper"] == "DESC" {
+                order_desc = true;
+                pos = pos + 1;
+            } elif toks[pos]["upper"] == "ASC" {
+                order_desc = false;
+                pos = pos + 1;
+            }
+        }
+    }
+
+    // Parse optional LIMIT <n>
+    let limit_n = -1;
+    if pos < ntoks and toks[pos]["kind"] == "IDENT" and toks[pos]["upper"] == "LIMIT" {
+        pos = pos + 1;
+        if pos >= ntoks or toks[pos]["kind"] != "NUM" {
+            return _sql_err("SQL_SYNTAX_ERROR: expected integer after LIMIT", t0);
+        }
+        let lv = toks[pos]["val"];
+        if lv < 0 or num_floor(lv) != lv {
+            return _sql_err("SQL_SYNTAX_ERROR: LIMIT must be a non-negative integer", t0);
+        }
+        limit_n = to_int(lv);
+        pos = pos + 1;
+    }
+
+    if pos < ntoks {
+        return _sql_err("SQL_SYNTAX_ERROR: unexpected trailing token '" + str(toks[pos]["val"]) + "'", t0);
+    }
+
+    // Step 1: Materialize & Filter rows
+    let all_rows = df_to_rows(src_df);
+    let filt_rows = [];
+    let ri = 0;
+    while ri < len(all_rows) {
+        let row = all_rows[ri];
+        let keep = true;
+        let ci = 0;
+        while ci < len(where_conds) {
+            if not _sql_eval_cond(row, where_conds[ci]) {
+                keep = false;
+                break;
+            }
+            ci = ci + 1;
+        }
+        if keep {
+            push(filt_rows, row);
+        }
+        ri = ri + 1;
+    }
+
+    // Step 2: Project & Aggregate
+    let out_cols = [];
+    let result_rows = [];
+
+    if group_col != nil or has_agg {
+        // Build projected column headers
+        let si = 0;
+        while si < len(select_items) {
+            let item = select_items[si];
+            if item["kind"] == "STAR" {
+                return _sql_err("SQL_SYNTAX_ERROR: SELECT * cannot be combined with aggregates/GROUP BY", t0);
+            }
+            push(out_cols, item["alias"]);
+            si = si + 1;
+        }
+
+        if group_col != nil {
+            if not map_has(src_df["data"], group_col) {
+                return _sql_err("SQL_ERROR: unknown GROUP BY column '" + group_col + "'", t0);
+            }
+            let g_order = [];
+            let g_buckets = map{};
+            let fi = 0;
+            while fi < len(filt_rows) {
+                let r = filt_rows[fi];
+                let gv = r[group_col];
+                let gtag = _df_key_tag(gv);
+                if not map_has(g_buckets, gtag) {
+                    push(g_order, gtag);
+                    g_buckets[gtag] = [];
+                }
+                push(g_buckets[gtag], r);
+                fi = fi + 1;
+            }
+            let gi = 0;
+            while gi < len(g_order) {
+                let grp_rows = g_buckets[g_order[gi]];
+                let out_r = map{};
+                let s2 = 0;
+                while s2 < len(select_items) {
+                    let it = select_items[s2];
+                    if it["kind"] == "AGG" {
+                        out_r[it["alias"]] = _sql_compute_agg(it["func"], it["col"], grp_rows);
+                    } else {
+                        out_r[it["alias"]] = grp_rows[0][it["col"]];
+                    }
+                    s2 = s2 + 1;
+                }
+                push(result_rows, out_r);
+                gi = gi + 1;
+            }
+        } else {
+            // Whole-table aggregate without GROUP BY
+            let out_r = map{};
+            let s2 = 0;
+            while s2 < len(select_items) {
+                let it = select_items[s2];
+                if it["kind"] == "AGG" {
+                    out_r[it["alias"]] = _sql_compute_agg(it["func"], it["col"], filt_rows);
+                } else {
+                    if len(filt_rows) > 0 {
+                        out_r[it["alias"]] = filt_rows[0][it["col"]];
+                    } else {
+                        out_r[it["alias"]] = nil;
+                    }
+                }
+                s2 = s2 + 1;
+            }
+            push(result_rows, out_r);
+        }
+    } else {
+        // Non-aggregate projection
+        let expanded = [];
+        let si = 0;
+        while si < len(select_items) {
+            let it = select_items[si];
+            if it["kind"] == "STAR" {
+                let sc = 0;
+                while sc < len(src_df["columns"]) {
+                    let cn = src_df["columns"][sc];
+                    push(expanded, map{ col: cn, alias: cn });
+                    push(out_cols, cn);
+                    sc = sc + 1;
+                }
+            } else {
+                if not map_has(src_df["data"], it["col"]) {
+                    return _sql_err("SQL_ERROR: unknown column '" + it["col"] + "'", t0);
+                }
+                push(expanded, map{ col: it["col"], alias: it["alias"] });
+                push(out_cols, it["alias"]);
+            }
+            si = si + 1;
+        }
+        let fi = 0;
+        while fi < len(filt_rows) {
+            let src_r = filt_rows[fi];
+            let out_r = map{};
+            let ei = 0;
+            while ei < len(expanded) {
+                let ex = expanded[ei];
+                out_r[ex["alias"]] = src_r[ex["col"]];
+                ei = ei + 1;
+            }
+            push(result_rows, out_r);
+            fi = fi + 1;
+        }
+    }
+
+    // Step 3: ORDER BY
+    if order_col != nil and len(result_rows) > 1 {
+        let resolved_order = order_col;
+        if not map_has(result_rows[0], resolved_order) {
+            // Check if order_col matched an aggregate expression aliased in SELECT
+            let si = 0;
+            while si < len(select_items) {
+                if map_has(select_items[si], "expr") and select_items[si]["expr"] == order_col {
+                    resolved_order = select_items[si]["alias"];
+                    break;
+                }
+                si = si + 1;
+            }
+        }
+        let sort_vals = [];
+        let idx_arr = [];
+        let oi = 0;
+        while oi < len(result_rows) {
+            let r = result_rows[oi];
+            let sv = nil;
+            if map_has(r, resolved_order) { sv = r[resolved_order]; }
+            push(sort_vals, sv);
+            push(idx_arr, oi);
+            oi = oi + 1;
+        }
+        let sorted_idx = _df_sort_indices_merge(idx_arr, sort_vals, order_desc);
+        let ordered_rows = [];
+        let si2 = 0;
+        while si2 < len(sorted_idx) {
+            push(ordered_rows, result_rows[sorted_idx[si2]]);
+            si2 = si2 + 1;
+        }
+        result_rows = ordered_rows;
+    }
+
+    // Step 4: LIMIT
+    if limit_n >= 0 and len(result_rows) > limit_n {
+        result_rows = array_slice(result_rows, 0, limit_n);
+    }
+
+    return map{
+        ok: true,
+        columns: out_cols,
+        rows: result_rows,
+        row_count: len(result_rows),
+        elapsed_ms: (clock() * 1000.0) - t0
+    };
+}
+
+export DF_SQL_VERSION;
+export df_from_rows;
+export df_to_rows;
+export df_from_csv;
+export df_to_csv;
+export df_to_markdown;
+export df_select;
+export df_filter;
+export df_sort;
+export df_group_agg;
+export df_inner_join;
+export df_left_join;
+export df_describe;
+export df_sql_query;

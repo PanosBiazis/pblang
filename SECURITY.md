@@ -1,11 +1,11 @@
-# Security & Privacy Policy (`PBLang 5.19.0`)
+# Security & Privacy Policy (`PBLang 5.20.0`)
 
 ## Supported Versions
 
 | Version | Channel | Supported | Security Updates |
 | :--- | :--- | :--- | :--- |
-| **`5.19.x`** | **`stable`** | ✅ **Yes** | Active support — **Real-Time OS Shield AV (`/proc` + Disk + Quarantine Vault + Incremental Watch) & Anti-Tamper Multi-Sensor RAPL/Battery Power Probe (`stdlib/security/sovereign_realtime_shield_av.sapp`)**, **Fail-Closed SHA-256 `PBW2-BITNET-CKPT` Loader (`stdlib/ai/sovereign_bitnet_checkpoint_loader.sapp`)**, **RFC-4231 HMAC / RFC-5869 HKDF / RFC-6962 Merkle (`stdlib/runtime/sovereign_parallel_stream_engine.sapp`)**, **PBW v2 Compression/Smart Gate**, **HTTP Request-Smuggling Guard**, Scoped Audited Lab Overrides & Hybrid PQC TLS 1.3 |
-| `5.15.x – 5.18.x` | `maintenance` | ✅ Yes | Previous `5.15–5.18` series; upgrade to `5.19.0` recommended |
+| **`5.20.x`** | **`stable`** | ✅ **Yes** | Active support — **Fail-Closed Read-Only SQL-Lite Engine (`stdlib/data/sovereign_dataframe_sql_engine.sapp`, SQLi/DDL/multi-stmt blocker)**, **Recursive JSON Schema Validator (`stdlib/devtools/sovereign_profiler_docgen_suite.sapp`)**, **Real-Time OS Shield AV (`/proc` + Disk + Quarantine Vault) & Multi-Sensor HW RAPL/Power (`stdlib/security/sovereign_realtime_shield_av.sapp`)**, **Fail-Closed SHA-256 `PBW2-BITNET-CKPT` Loader**, **RFC HMAC/HKDF/Merkle**, Scoped Audited Lab Overrides & Hybrid PQC TLS 1.3 |
+| `5.15.x – 5.19.x` | `maintenance` | ✅ Yes | Previous `5.15–5.19` series; upgrade to `5.20.0` recommended |
 | `5.14.x` | `maintenance` | ✅ Yes | Previous `5.14` Scoped Audited Lab Overrides & 64-Lang Synthetic DataGen series; upgrade to `5.19.0` recommended |
 | `5.13.x` | `maintenance` | ✅ Yes | Previous `5.13` Human-First Easy/Flow, Visual Design System & HW-Peak Speed series; upgrade to `5.19.0` recommended |
 | `5.12.x` | `maintenance` | ✅ Yes | Previous `5.12` BM25/RAG, Formats Codec & Omni-Polyglot v4 series; upgrade to `5.18.0` recommended |
