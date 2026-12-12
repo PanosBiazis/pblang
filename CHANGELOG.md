@@ -1,3 +1,22 @@
+## [5.26.0] - 2026-12-12
+
+### Added (100% Pure `PBLang` `.sapp` — `0` C LOC Changed: Stage-4 Leaf XMM-Pinning, 0-Libc Native Heap Buffers & Lean-4.36-Class Automated Theorem Prover)
+- **Stage-4 Native x86-64 Leaf XMM-Pinning (`xmm8..xmm15`), `f64_gt/ge/min/max` & 0-Libc Native Heap Buffers (`stdlib/native/codegen_x64.sapp`, `stdlib/devtools/sovereign_pure_runtime.sapp` `5.26.0-stage4-pure`)**:
+  - **Leaf XMM-Pinning (`xmm8..xmm15`)**: Automatically pins floating-point locals in leaf functions directly into dedicated SSE2 registers (`xmm8..xmm15`), eliminating redundant stack spills/reloads in numeric inner loops (verified with 2M Nilakantha `π` → `3141592` in static zero-libc ELF64).
+  - **`f64_gt`, `f64_ge`, `f64_min`, `f64_max` & Direct `if f64_gt/ge` Branches**: Added hardware NaN-safe ordered comparisons (`ucomisd`, returning `0` on NaN) with direct fused conditional branch lowering (`if f64_gt(...)`, `if f64_ge(...)`) plus `minsd`/`maxsd` intrinsics across positive, negative, and NaN operands.
+  - **0-Libc Native Heap Buffers (`s4_bytes_*`, `s4_i64_*`, `s4_f64_*`)**: Direct Linux `mmap`-backed freestanding native byte, 64-bit integer, and direct-XMM `f64` buffers with zero `libc` or `.so` linkage (verified with Sieve of Eratosthenes `100,000` → exact `9592` primes, native Quicksort `10,000` ints, and direct-XMM dot product & Mandelbrot `100×100`), alongside true recursion (`tak(18, 12, 6) == 7`), Collatz `1..50,000 == 5025114` zero-regression parity, and `5.26.0-stage4-pure` zero-libc runtime (`bench-f64 --json`).
+- **0-Import Lean-4.36-Class Automated Theorem Prover (`stdlib/math/sovereign_lean_auto_tactics.sapp`, `tools/pbprove.sapp`, `0` External Imports, strict lint `0/0`)**:
+  - **`tac_grind` & `grind_lint` (`#grind_lint`)**: E-graph congruence closure (`a = b, f(b) = c ⊢ f(a) = c` and `g(a, b) = c, a = x, b = y ⊢ g(x, y) = c`) with satellite `ring` & `omega` decision engines, plus static rewrite linter catching non-terminating looping rules (`f(x) → f(f(x))`).
+  - **`tac_ring`, `tac_linarith` & `tac_omega`**: Multivariate polynomial normalizer (proves `(a+b)^3`, Brahmagupta–Fibonacci identity, refutes `(a+b)^2 = a^2+b^2` with concrete counterexample); rational linear arithmetic prover with verified Farkas certificates (honestly refusing integer-only gaps over $\mathbb{Q}$); and Presburger integer + GCD divisibility prover (`2x ≤ 3, x ≥ 2 ⊢ false` and `2x + 4y = 3 ⊢ false`).
+  - **`tac_simp` & `tac_simp_query` (`simp?`), `tac_norm_num`, `tac_tauto` & `tac_decide`**: Algebraic simplifier with exact `"Try this: simp only [...]"` lemma trace, exact `bigint` arithmetic/number-theory normalizer (`2^64`, `gcd`, `is_prime`, `mod_pow`), classical propositional tautology prover with countermodels (Peirce's law, De Morgan), and finite-domain `forall`/`exists` decision procedure with counterexamples.
+  - **`verify_termination` & `verify_algebraic_laws`**: Lexicographic well-founded termination verifier (proving Ackermann `(m, n)` termination and rejecting `f(n) → f(n+1)`) and finite algebraic structure verifier (`Z/5Z` Field, `Z/6Z` Ring not Field, `S3` non-Abelian Group).
+  - **Combined Theorem Suite & CLI (`pbmathlib_auto_suite()`, `tools/pbprove.sapp`)**: `45+` auto-proved theorems combined with `stdlib/math/lean_cic_prover.sapp` for **`82+` verified theorems (`0 sorry`)** via `pblang run tools/pbprove.sapp -- mathlib --json` and latency benchmark via `bench --json`.
+- **Comprehensive `v5.26.0` Verification Suite (`tests/v5260_stage4_xmm_pin_and_lean4_auto_prover_test.sapp`, `40/40 PASS`)**:
+  - Verifies Stage-4 Leaf XMM-pinning, `f64_gt/ge/min/max`, direct `if f64_gt/ge` branches, `s4_bytes_*` / `s4_i64_*` / `s4_f64_*` 0-libc native heap buffers, `tak(18, 12, 6)`, Collatz `1..50k`, `5.26.0-stage4-pure` runtime, every Lean-4.36-class automated tactic & `tools/pbprove.sapp`, `0/0` check & `--strict-ssot` lint, dynamic `5.x` manifests/lockfile SHA-256 parity, `pbreuse_audit --strict`, `ci_docs_privacy_audit`, and zero OPSEC/temp residue.
+
+### Improved & Synchronized
+- **Docs, Cheatsheet & Manifests Sync (`5.26.0`)**: Updated `CHEATSHEET.md`, `docs/DECOUPLED_REUSE_AND_DEPENDENCY_GUIDE.md`, `tools/README.md`, `tests/README.md`, `README.md`, `SECURITY.md`, `CITATION.cff`, `pblang.toml`, `Cargo.toml`, `editors/vscode/package.json`, `tools/pbdoctor.sapp`, and `pblang.lock` (`manifest_sha256`).
+
 ## [5.25.0] - 2026-12-12
 
 ### Extreme Performance — Stage-4 Direct XMM `f64` Lowering & Stage-3 Engine Overhaul

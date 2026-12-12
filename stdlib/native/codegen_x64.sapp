@@ -1621,6 +1621,8 @@ fn _ge_rax(node0, code, slots, calls) {
         }
         let ri = _reg_of(slots, node.name);
         if ri >= 0 { _reg_ld(code, ri); return true; }      // register-allocated local
+        let xr = _xmm_of(slots, node.name);
+        if xr >= 0 { _emit_movq_rax_xmm(code, xr); return true; } // leaf-pinned XMM f64 local
         let g = try slots.globals catch nil;                // top-level global (unless a local shadows it)
         if g != nil and map_has(g, node.name) and not map_has(slots.names, node.name) { _emit_global_load(code, g[node.name]); return true; }
         let i = _slot_of(slots, node.name);
@@ -2789,19 +2791,151 @@ fn _try_emit_sys_or_ffi_call(node, code, slots, calls) {
         push(code, 72); push(code, 137); push(code, 220); push(code, 91);    // mov rsp, rbx; pop rbx
         return true;
     }
-    // ── Native x86-64 SSE2 IEEE-754 f64 Intrinsics (Direct XMM Register Expression Emitter; 0 C, 0 libc!) ──
-    if nm == "f64_to_i64" and na == 1 {
-        _emit_f64_to_xmm(node.args[0], 0, code, slots, calls);
-        push(code, 242); push(code, 72); push(code, 15); push(code, 44); push(code, 192);   // cvttsd2si rax, xmm0
+    // ── Native 0-Libc Unboxed Heap Buffers (mmap + raw byte/i64/f64 load/store; 0 C, 0 libc!) ──
+    if (nm == "s4_bytes_alloc" or nm == "s4_i64_alloc" or nm == "s4_f64_alloc") and na == 1 {
+        let is_qword = (nm != "s4_bytes_alloc");
+        _ge_rax(node.args[0], code, slots, calls);
+        push(code, 72); push(code, 133); push(code, 192);                                   // test rax, rax
+        push(code, 127); push(code, 5);                                                     // jg +5
+        let min_elems = 4096;
+        if is_qword { min_elems = 512; }
+        push(code, 184); _elf.le(code, min_elems, 4);                                       // mov eax, min_elems (5B)
+        push(code, 72); push(code, 137); push(code, 198);                                   // mov rsi, rax
+        if is_qword { push(code, 72); push(code, 193); push(code, 230); push(code, 3); }    // shl rsi, 3
+        push(code, 49); push(code, 255);                                                    // xor edi, edi (NULL)
+        push(code, 106); push(code, 3); push(code, 90);                                     // push 3; pop rdx (PROT_READ|PROT_WRITE)
+        push(code, 106); push(code, 34); push(code, 65); push(code, 90);                    // push 0x22; pop r10 (MAP_PRIVATE|MAP_ANONYMOUS)
+        push(code, 106); push(code, 255); push(code, 65); push(code, 88);                   // push -1; pop r8 (fd=-1)
+        push(code, 69); push(code, 49); push(code, 201);                                    // xor r9d, r9d (offset=0)
+        push(code, 184); _elf.le(code, 9, 4);                                               // mov eax, 9 (SYS_mmap)
+        push(code, 15); push(code, 5);                                                      // syscall
+        push(code, 72); push(code, 133); push(code, 192);                                   // test rax, rax
+        push(code, 121); push(code, 2);                                                     // jns +2
+        push(code, 15); push(code, 11);                                                     // ud2 (mmap failed)
         return true;
     }
-    if (nm == "f64_lt" or nm == "f64_le" or nm == "f64_eq") and na == 2 {
+    if nm == "s4_bytes_get" and na == 2 {
+        let p0 = _fold(node.args[0]);
+        let idx0 = _fold(node.args[1]);
+        let pri = if p0.kind == "ident" and not _is_cap_or_boxed(p0.name, slots) { _reg_of(slots, p0.name) } else { 0 - 1 };
+        if pri >= 0 and not _deep_has_call(idx0) and idx0.kind != "assign" {
+            _ge_rax(idx0, code, slots, calls);
+            push(code, 76); push(code, 137); push(code, 225 + pri * 8);                     // mov rcx, r(12+pri)
+        } else {
+            _ge_rax(p0, code, slots, calls); push(code, 80);                                // push ptr
+            _ge_rax(idx0, code, slots, calls);                                              // rax = idx
+            push(code, 89);                                                                 // pop rcx (ptr)
+        }
+        push(code, 15); push(code, 182); push(code, 4); push(code, 1);                      // movzx eax, byte [rcx+rax]
+        return true;
+    }
+    if nm == "s4_bytes_set" and na == 3 {
+        let p0 = _fold(node.args[0]);
+        let idx0 = _fold(node.args[1]);
+        let v0 = _fold(node.args[2]);
+        let pri = if p0.kind == "ident" and not _is_cap_or_boxed(p0.name, slots) { _reg_of(slots, p0.name) } else { 0 - 1 };
+        let iri = if idx0.kind == "ident" and not _is_cap_or_boxed(idx0.name, slots) { _reg_of(slots, idx0.name) } else { 0 - 1 };
+        if pri >= 0 and iri >= 0 and not _deep_has_call(v0) and v0.kind != "assign" {
+            _ge_rax(v0, code, slots, calls);
+            push(code, 76); push(code, 137); push(code, 225 + pri * 8);                     // mov rcx, r(12+pri)
+            push(code, 76); push(code, 137); push(code, 226 + iri * 8);                     // mov rdx, r(12+iri)
+        } else {
+            _ge_rax(p0, code, slots, calls); push(code, 80);                                // push ptr
+            _ge_rax(idx0, code, slots, calls); push(code, 80);                              // push idx
+            _ge_rax(v0, code, slots, calls);                                                // rax = val
+            push(code, 90); push(code, 89);                                                 // pop rdx; pop rcx
+        }
+        push(code, 136); push(code, 4); push(code, 17);                                     // mov byte [rcx+rdx], al
+        return true;
+    }
+    if (nm == "s4_i64_get" or nm == "s4_f64_get") and na == 2 {
+        let p0 = _fold(node.args[0]);
+        let idx0 = _fold(node.args[1]);
+        let pri = if p0.kind == "ident" and not _is_cap_or_boxed(p0.name, slots) { _reg_of(slots, p0.name) } else { 0 - 1 };
+        if pri >= 0 and not _deep_has_call(idx0) and idx0.kind != "assign" {
+            _ge_rax(idx0, code, slots, calls);
+            push(code, 76); push(code, 137); push(code, 225 + pri * 8);                     // mov rcx, r(12+pri)
+        } else {
+            _ge_rax(p0, code, slots, calls); push(code, 80);                                // push ptr
+            _ge_rax(idx0, code, slots, calls);                                              // rax = idx
+            push(code, 89);                                                                 // pop rcx (ptr)
+        }
+        push(code, 72); push(code, 139); push(code, 4); push(code, 193);                    // mov rax, qword [rcx+rax*8]
+        return true;
+    }
+    if nm == "s4_f64_set" and na == 3 {
+        let p0 = _fold(node.args[0]);
+        let idx0 = _fold(node.args[1]);
+        let v0 = _fold(node.args[2]);
+        let vxr = if v0.kind == "ident" { _xmm_of(slots, v0.name) } else { 0 - 1 };
+        let pri = if p0.kind == "ident" and not _is_cap_or_boxed(p0.name, slots) { _reg_of(slots, p0.name) } else { 0 - 1 };
+        let iri = if idx0.kind == "ident" and not _is_cap_or_boxed(idx0.name, slots) { _reg_of(slots, idx0.name) } else { 0 - 1 };
+        if vxr >= 0 {
+            if pri >= 0 and iri >= 0 {
+                push(code, 76); push(code, 137); push(code, 225 + pri * 8);                 // mov rcx, r(12+pri)
+                push(code, 76); push(code, 137); push(code, 226 + iri * 8);                 // mov rdx, r(12+iri)
+            } else {
+                _ge_rax(p0, code, slots, calls); push(code, 80);
+                _ge_rax(idx0, code, slots, calls);
+                push(code, 72); push(code, 137); push(code, 194);                           // mov rdx, rax
+                push(code, 89);                                                             // pop rcx
+            }
+            _emit_movsd_rcx_rdx8_xmm(code, vxr);                                            // movsd [rcx+rdx*8], xmm<vxr>
+            return true;
+        }
+        if _is_f64_value_call(v0) {
+            if pri >= 0 and iri >= 0 and not _has_non_f64_call(v0) {
+                _emit_f64_to_xmm(v0, 0, code, slots, calls);
+                push(code, 76); push(code, 137); push(code, 225 + pri * 8);                 // mov rcx, r(12+pri)
+                push(code, 76); push(code, 137); push(code, 226 + iri * 8);                 // mov rdx, r(12+iri)
+            } else {
+                _ge_rax(p0, code, slots, calls); push(code, 80);
+                _ge_rax(idx0, code, slots, calls); push(code, 80);
+                _emit_f64_to_xmm(v0, 0, code, slots, calls);
+                push(code, 90); push(code, 89);                                             // pop rdx; pop rcx
+            }
+            _emit_movsd_rcx_rdx8_xmm(code, 0);                                              // movsd [rcx+rdx*8], xmm0
+            return true;
+        }
+        // Fallback: store 64-bit IEEE-754 bit pattern via GPR path below
+    }
+    if (nm == "s4_i64_set" or nm == "s4_f64_set") and na == 3 {
+        let p0 = _fold(node.args[0]);
+        let idx0 = _fold(node.args[1]);
+        let v0 = _fold(node.args[2]);
+        let pri = if p0.kind == "ident" and not _is_cap_or_boxed(p0.name, slots) { _reg_of(slots, p0.name) } else { 0 - 1 };
+        let iri = if idx0.kind == "ident" and not _is_cap_or_boxed(idx0.name, slots) { _reg_of(slots, idx0.name) } else { 0 - 1 };
+        if pri >= 0 and iri >= 0 and not _deep_has_call(v0) and v0.kind != "assign" {
+            _ge_rax(v0, code, slots, calls);
+            push(code, 76); push(code, 137); push(code, 225 + pri * 8);                     // mov rcx, r(12+pri)
+            push(code, 76); push(code, 137); push(code, 226 + iri * 8);                     // mov rdx, r(12+iri)
+        } else {
+            _ge_rax(p0, code, slots, calls); push(code, 80);
+            _ge_rax(idx0, code, slots, calls); push(code, 80);
+            _ge_rax(v0, code, slots, calls);
+            push(code, 90); push(code, 89);                                                 // pop rdx; pop rcx
+        }
+        push(code, 72); push(code, 137); push(code, 4); push(code, 209);                    // mov qword [rcx+rdx*8], rax
+        return true;
+    }
+    // ── Native x86-64 SSE2 IEEE-754 f64 Intrinsics (Direct XMM Register Expression Emitter; 0 C, 0 libc!) ──
+    if nm == "f64_to_i64" and na == 1 {
+        let a0 = _fold(node.args[0]);
+        if a0.kind == "ident" {
+            let rx = _xmm_of(slots, a0.name);
+            if rx >= 0 { _emit_cvttsd2si_rax_xmm(code, rx); return true; }
+        }
+        _emit_f64_to_xmm(node.args[0], 0, code, slots, calls);
+        _emit_cvttsd2si_rax_xmm(code, 0);
+        return true;
+    }
+    if (nm == "f64_lt" or nm == "f64_le" or nm == "f64_gt" or nm == "f64_ge" or nm == "f64_eq") and na == 2 {
         _emit_f64_cmp_flags(nm, node.args[0], node.args[1], code, slots, calls);
-        if nm == "f64_lt" {
-            push(code, 15); push(code, 151); push(code, 192);                               // seta al (b > a & !NaN)
+        if nm == "f64_lt" or nm == "f64_gt" {
+            push(code, 15); push(code, 151); push(code, 192);                               // seta al (strict & !NaN)
             push(code, 15); push(code, 182); push(code, 192);                               // movzx eax, al
-        } elif nm == "f64_le" {
-            push(code, 15); push(code, 147); push(code, 192);                               // setae al (b >= a & !NaN)
+        } elif nm == "f64_le" or nm == "f64_ge" {
+            push(code, 15); push(code, 147); push(code, 192);                               // setae al (inclusive & !NaN)
             push(code, 15); push(code, 182); push(code, 192);                               // movzx eax, al
         } else {
             push(code, 15); push(code, 148); push(code, 192);                               // sete al
@@ -2835,7 +2969,7 @@ fn _try_emit_sys_or_ffi_call(node, code, slots, calls) {
     return false;
 }
 
-// ── Direct XMM Register Expression Emitter for IEEE-754 f64_* Trees (xmm0..xmm6 tree, xmm7 spill scratch) ──
+// ── Direct XMM Register Expression Emitter & Leaf-Function XMM Pinning (xmm0..7 scratch, xmm8..13 locals, xmm14/15 masks) ──
 fn _is_f64_value_call(node) {
     if not is_map(node) { return false; }
     if (try node.kind catch nil) != "call" { return false; }
@@ -2843,7 +2977,7 @@ fn _is_f64_value_call(node) {
     let nm = node.func.name;
     let na = len(node.args);
     if na == 1 and (nm == "f64_from_i64" or nm == "f64_sqrt" or nm == "f64_neg" or nm == "f64_abs") { return true; }
-    if na == 2 and (nm == "f64_add" or nm == "f64_sub" or nm == "f64_mul" or nm == "f64_div") { return true; }
+    if na == 2 and (nm == "f64_add" or nm == "f64_sub" or nm == "f64_mul" or nm == "f64_div" or nm == "f64_min" or nm == "f64_max" or nm == "s4_f64_get") { return true; }
     if na == 3 and nm == "f64_fma" { return true; }
     return false;
 }
@@ -2852,10 +2986,10 @@ fn _is_f64_inline_call(node) {
     if not is_map(node) or (try node.kind catch nil) != "call" or (try node.func.kind catch nil) != "ident" { return false; }
     let nm = node.func.name; let na = len(node.args);
     if na == 1 and nm == "f64_to_i64" { return true; }
-    if na == 2 and (nm == "f64_lt" or nm == "f64_le" or nm == "f64_eq") { return true; }
+    if na == 2 and (nm == "f64_lt" or nm == "f64_le" or nm == "f64_gt" or nm == "f64_ge" or nm == "f64_eq" or nm == "s4_bytes_get" or nm == "s4_i64_get") { return true; }
     return false;
 }
-// True if `node` contains any call/exception that can clobber caller-saved xmm0..xmm7 (excludes pure inline f64_* ops).
+// True if `node` contains any call/exception that can clobber caller-saved xmm0..xmm7 (excludes pure inline f64_* / s4_*_get ops).
 fn _has_non_f64_call(node) {
     if not is_map(node) { return false; }
     let k = try node.kind catch nil;
@@ -2878,6 +3012,260 @@ fn _has_non_f64_call(node) {
     if k == "map" { let i = 0; while i < len(node.entries) { if _has_non_f64_call(node.entries[i].value) { return true; } i = i + 1; } return false; }
     return false;
 }
+fn _expr_refs_ident(node, name) {
+    if not is_map(node) { return false; }
+    let k = try node.kind catch nil;
+    if k == "ident" { return node.name == name; }
+    if k == "binary" { return _expr_refs_ident(node.left, name) or _expr_refs_ident(node.right, name); }
+    if k == "unary" { return _expr_refs_ident(node.operand, name); }
+    if k == "assign" { return node.name == name or _expr_refs_ident(node.value, name); }
+    if k == "assign_to" { return _expr_refs_ident(node.target, name) or _expr_refs_ident(node.value, name); }
+    if k == "call" {
+        if _expr_refs_ident(node.func, name) { return true; }
+        let i = 0; while i < len(node.args) { if _expr_refs_ident(node.args[i], name) { return true; } i = i + 1; }
+        return false;
+    }
+    if k == "index" { return _expr_refs_ident(node.obj, name) or _expr_refs_ident(node.index, name); }
+    if k == "member" { return _expr_refs_ident(node.obj, name); }
+    if k == "if_expr" { return _expr_refs_ident(node.cond, name) or _expr_refs_ident(node.then, name) or _expr_refs_ident(node.else, name); }
+    if k == "array" { let i = 0; while i < len(node.items) { if _expr_refs_ident(node.items[i], name) { return true; } i = i + 1; } return false; }
+    if k == "map" { let i = 0; while i < len(node.entries) { if _expr_refs_ident(node.entries[i].value, name) { return true; } i = i + 1; } return false; }
+    return false;
+}
+fn _xmm_of(slots, name) {
+    let xv = try slots.xmmvars catch nil;
+    if xv == nil { return 0 - 1; }
+    let r = try xv[name] catch nil;
+    if r == nil { return 0 - 1; }
+    return r;
+}
+fn _is_xmm_leaf_safe_callee(nm) {
+    return nm == "f64_from_i64" or nm == "f64_to_i64"
+        or nm == "f64_add" or nm == "f64_sub" or nm == "f64_mul" or nm == "f64_div"
+        or nm == "f64_fma" or nm == "f64_sqrt" or nm == "f64_neg" or nm == "f64_abs"
+        or nm == "f64_min" or nm == "f64_max"
+        or nm == "f64_lt" or nm == "f64_le" or nm == "f64_gt" or nm == "f64_ge" or nm == "f64_eq"
+        or nm == "s4_bytes_alloc" or nm == "s4_bytes_get" or nm == "s4_bytes_set"
+        or nm == "s4_i64_alloc" or nm == "s4_i64_get" or nm == "s4_i64_set"
+        or nm == "s4_f64_alloc" or nm == "s4_f64_get" or nm == "s4_f64_set"
+        or nm == "bit_not" or nm == "bit_and" or nm == "bit_or" or nm == "bit_xor" or nm == "bit_shl" or nm == "bit_shr"
+        or nm == "fd_write" or nm == "fd_read" or nm == "str" or nm == "time_ms" or nm == "now_ms"
+        or nm == "os_exit" or nm == "len" or nm == "strcharcodeat" or nm == "strfromcharcode" or nm == "num_floor";
+}
+fn _xmm_scan_expr(node, expect_f64, info) {
+    if not is_map(node) { return; }
+    let k = try node.kind catch nil;
+    if k == nil { return; }
+    if k == "try" or k == "throw" or k == "fn_lit" { info.leaf = false; return; }
+    if k == "ident" {
+        if not expect_f64 { info.bad[node.name] = true; }
+        return;
+    }
+    if k == "assign" {
+        info.bad[node.name] = true;
+        _xmm_scan_expr(node.value, false, info);
+        return;
+    }
+    if k == "assign_to" {
+        _xmm_scan_expr(node.target, false, info);
+        _xmm_scan_expr(node.value, false, info);
+        return;
+    }
+    if k == "binary" {
+        _xmm_scan_expr(node.left, false, info);
+        _xmm_scan_expr(node.right, false, info);
+        return;
+    }
+    if k == "unary" {
+        _xmm_scan_expr(node.operand, false, info);
+        return;
+    }
+    if k == "index" {
+        _xmm_scan_expr(node.obj, false, info);
+        _xmm_scan_expr(node.index, false, info);
+        return;
+    }
+    if k == "member" {
+        _xmm_scan_expr(node.obj, false, info);
+        return;
+    }
+    if k == "array" {
+        let i = 0; while i < len(node.items) { _xmm_scan_expr(node.items[i], false, info); i = i + 1; }
+        return;
+    }
+    if k == "map" {
+        let i = 0; while i < len(node.entries) { _xmm_scan_expr(node.entries[i].value, false, info); i = i + 1; }
+        return;
+    }
+    if k == "if_expr" {
+        _xmm_scan_expr(node.cond, false, info);
+        _xmm_scan_stmts(_stmts_of2(node.then), info);
+        let el = try node.else catch nil;
+        if el != nil { _xmm_scan_stmts(_stmts_of2(el), info); }
+        return;
+    }
+    if k == "call" {
+        let is_id = (try node.func.kind catch nil) == "ident";
+        if not is_id or not _is_xmm_leaf_safe_callee(node.func.name) {
+            info.leaf = false;
+            _xmm_scan_expr(node.func, false, info);
+            let i = 0; while i < len(node.args) { _xmm_scan_expr(node.args[i], false, info); i = i + 1; }
+            return;
+        }
+        let nm = node.func.name;
+        let a = node.args;
+        let na = len(a);
+        if nm == "f64_neg" and na == 1 { info.uses_neg = true; _xmm_scan_expr(a[0], true, info); return; }
+        if nm == "f64_abs" and na == 1 { info.uses_abs = true; _xmm_scan_expr(a[0], true, info); return; }
+        if (nm == "f64_sqrt" or nm == "f64_to_i64") and na == 1 { _xmm_scan_expr(a[0], true, info); return; }
+        if nm == "f64_from_i64" and na == 1 { _xmm_scan_expr(a[0], false, info); return; }
+        if (nm == "f64_add" or nm == "f64_sub" or nm == "f64_mul" or nm == "f64_div"
+            or nm == "f64_min" or nm == "f64_max"
+            or nm == "f64_lt" or nm == "f64_le" or nm == "f64_gt" or nm == "f64_ge" or nm == "f64_eq") and na == 2 {
+            _xmm_scan_expr(a[0], true, info);
+            _xmm_scan_expr(a[1], true, info);
+            return;
+        }
+        if nm == "f64_fma" and na == 3 {
+            _xmm_scan_expr(a[0], true, info);
+            _xmm_scan_expr(a[1], true, info);
+            _xmm_scan_expr(a[2], true, info);
+            return;
+        }
+        if nm == "s4_f64_set" and na == 3 {
+            _xmm_scan_expr(a[0], false, info);
+            _xmm_scan_expr(a[1], false, info);
+            _xmm_scan_expr(a[2], true, info);
+            return;
+        }
+        let i = 0; while i < na { _xmm_scan_expr(a[i], false, info); i = i + 1; }
+        return;
+    }
+}
+fn _xmm_scan_def(nm, val, info) {
+    if val == nil { info.bad[nm] = true; return; }
+    if _is_f64_value_call(val) {
+        info.has_f64_def[nm] = true;
+        _xmm_scan_expr(val, true, info);
+        return;
+    }
+    if val.kind == "ident" {
+        push(info.copy_deps, map{ dst: nm, src: val.name });
+        return;
+    }
+    info.bad[nm] = true;
+    _xmm_scan_expr(val, false, info);
+}
+fn _xmm_scan_stmts(stmts, info) {
+    let i = 0;
+    while i < len(stmts) {
+        let s = stmts[i]; let k = s.kind;
+        if k == "let" or k == "const" {
+            info.decls[s.name] = true;
+            _xmm_scan_def(s.name, try s.value catch nil, info);
+        } elif k == "assign" {
+            _xmm_scan_def(s.name, try s.value catch nil, info);
+        } elif k == "expr_stmt" {
+            let e = s.expr;
+            if e.kind == "assign" { _xmm_scan_def(e.name, try e.value catch nil, info); }
+            else { _xmm_scan_expr(e, false, info); }
+        } elif k == "return" {
+            let rv = try s.value catch nil;
+            if rv != nil and rv.kind != "ident" { _xmm_scan_expr(rv, false, info); }
+        } elif k == "print" {
+            _xmm_scan_expr(try s.value catch nil, false, info);
+        } elif k == "while" {
+            _xmm_scan_expr(s.cond, false, info);
+            _xmm_scan_stmts(_stmts_of2(s.body), info);
+        } elif k == "if" {
+            _xmm_scan_expr(s.cond, false, info);
+            _xmm_scan_stmts(_stmts_of2(s.then), info);
+            let el = try s.elifs catch nil;
+            if el != nil {
+                let z = 0;
+                while z < len(el) {
+                    _xmm_scan_expr(el[z].cond, false, info);
+                    _xmm_scan_stmts(_stmts_of2(el[z].body), info);
+                    z = z + 1;
+                }
+            }
+            let e = try s.else catch nil;
+            if e != nil { _xmm_scan_stmts(_stmts_of2(e), info); }
+        } elif k == "block" {
+            _xmm_scan_stmts(_stmts_of2(s), info);
+        } elif k == "for" or k == "for_range" or k == "for_in" or k == "for_map" {
+            let fnm = try s.name catch nil; if fnm != nil { info.bad[fnm] = true; }
+            let fky = try s.key catch nil; if fky != nil { info.bad[fky] = true; }
+            let fvl = try s.val catch nil; if fvl != nil { info.bad[fvl] = true; }
+            _xmm_scan_expr(try s.iter catch nil, false, info);
+            _xmm_scan_expr(try s.start catch nil, false, info);
+            _xmm_scan_expr(try s.end catch nil, false, info);
+            _xmm_scan_stmts(_stmts_of2(s.body), info);
+        }
+        i = i + 1;
+    }
+}
+// Analyze a function body for leaf-function XMM local pinning (`xmm8..xmm13` + `xmm14` sign mask + `xmm15` abs mask).
+fn _analyze_xmm_locals(params, stmts, skip_names) {
+    let info = map{ leaf: true, uses_neg: false, uses_abs: false, decls: map{}, has_f64_def: map{}, bad: map{}, copy_deps: [] };
+    let pi = 0;
+    while pi < len(params) { info.bad[_param_name(params[pi])] = true; pi = pi + 1; }
+    if skip_names != nil {
+        let sks = map_keys(skip_names); let si = 0;
+        while si < len(sks) { info.bad[sks[si]] = true; si = si + 1; }
+    }
+    _xmm_scan_stmts(stmts, info);
+    if not info.leaf {
+        return map{ xmmvars: map{}, sign_mask: false, abs_mask: false };
+    }
+    // Fixpoint propagation over `x = y` local copies
+    let changed = true;
+    while changed {
+        changed = false;
+        let di = 0;
+        while di < len(info.copy_deps) {
+            let dep = info.copy_deps[di];
+            let dst = dep.dst; let src = dep.src;
+            if (map_has(info.bad, src) or not map_has(info.decls, src)) and not map_has(info.bad, dst) {
+                info.bad[dst] = true; changed = true;
+            }
+            if map_has(info.bad, dst) and not map_has(info.bad, src) {
+                info.bad[src] = true; changed = true;
+            }
+            if map_has(info.has_f64_def, src) and not map_has(info.bad, dst) and not map_has(info.has_f64_def, dst) {
+                info.has_f64_def[dst] = true; changed = true;
+            }
+            di = di + 1;
+        }
+    }
+    // Rank eligible f64-only locals by hotness (loop-weighted) and pin top 6 to xmm8..xmm13.
+    let score = map{}; _score_stmts(stmts, 1, score);
+    let dks = map_keys(info.decls);
+    let cands = [];
+    let ci = 0;
+    while ci < len(dks) {
+        let nm = dks[ci];
+        if map_has(info.has_f64_def, nm) and not map_has(info.bad, nm) { push(cands, nm); }
+        ci = ci + 1;
+    }
+    let xmmvars = map{};
+    let picked = 0;
+    while picked < 6 and picked < len(cands) {
+        let best = 0 - 1; let bi = 0 - 1; let j = 0;
+        while j < len(cands) {
+            let nm = cands[j];
+            if not map_has(xmmvars, nm) {
+                let sc = try score[nm] catch 0;
+                if sc > best { best = sc; bi = j; }
+            }
+            j = j + 1;
+        }
+        if bi < 0 { break; }
+        xmmvars[cands[bi]] = 8 + picked;
+        picked = picked + 1;
+    }
+    return map{ xmmvars: xmmvars, sign_mask: info.uses_neg, abs_mask: info.uses_abs };
+}
 fn _is_cap_or_boxed(name, slots) {
     let cm = try slots.capmap catch nil;
     if cm != nil and map_has(cm, name) { return true; }
@@ -2887,12 +3275,13 @@ fn _is_cap_or_boxed(name, slots) {
     if bc != nil and map_has(bc, name) { return true; }
     return false;
 }
-// Negative rbp displacement if `node` is a plain unboxed, non-captured, non-register, non-global local stack slot; else 0.
+// Negative rbp displacement if `node` is a plain unboxed, non-captured, non-register, non-XMM, non-global local stack slot; else 0.
 fn _local_stack_slot_disp(node, slots) {
     if not is_map(node) or (try node.kind catch nil) != "ident" { return 0; }
     let nm = node.name;
     if _is_cap_or_boxed(nm, slots) { return 0; }
     if _reg_of(slots, nm) >= 0 { return 0; }
+    if _xmm_of(slots, nm) >= 0 { return 0; }
     let g = try slots.globals catch nil;
     if g != nil and map_has(g, nm) and not map_has(slots.names, nm) { return 0; }
     let idx = try slots.names[nm] catch nil;
@@ -2908,58 +3297,159 @@ fn _emit_disp_rbp_modrm(code, regfield, disp) {
         let at = len(code); _elf.le(code, 0, 4); _patch32(code, at, disp);
     }
 }
-fn _emit_movq_xmm_rax(code, d) { push(code, 102); push(code, 72); push(code, 15); push(code, 110); push(code, 192 + d * 8); }
-fn _emit_movq_rax_xmm(code, s) { push(code, 102); push(code, 72); push(code, 15); push(code, 126); push(code, 192 + s * 8); }
-fn _emit_movq_xmm_r12plus(code, d, ri) { push(code, 102); push(code, 73); push(code, 15); push(code, 110); push(code, 196 + d * 8 + ri); }
-fn _emit_movq_r12plus_xmm(code, ri, s) { push(code, 102); push(code, 73); push(code, 15); push(code, 126); push(code, 196 + s * 8 + ri); }
-fn _emit_xorps_self(code, d) { push(code, 15); push(code, 87); push(code, 192 + d * 9); }
-fn _emit_cvtsi2sd_xmm_rax(code, d) { _emit_xorps_self(code, d); push(code, 242); push(code, 72); push(code, 15); push(code, 42); push(code, 192 + d * 8); }
-fn _emit_cvtsi2sd_xmm_r12plus(code, d, ri) { _emit_xorps_self(code, d); push(code, 242); push(code, 73); push(code, 15); push(code, 42); push(code, 196 + d * 8 + ri); }
-fn _emit_cvtsi2sd_xmm_rbp(code, d, disp) { _emit_xorps_self(code, d); push(code, 242); push(code, 72); push(code, 15); push(code, 42); _emit_disp_rbp_modrm(code, d, disp); }
-fn _emit_movsd_xmm_rbp(code, d, disp) { push(code, 242); push(code, 15); push(code, 16); _emit_disp_rbp_modrm(code, d, disp); }
-fn _emit_movsd_rbp_xmm(code, disp, s) { push(code, 242); push(code, 15); push(code, 17); _emit_disp_rbp_modrm(code, s, disp); }
-fn _emit_sse2_rr(code, opc, d, s) { push(code, 242); push(code, 15); push(code, opc); push(code, 192 + d * 8 + s); }
-fn _emit_sse2_rm_rbp(code, opc, d, disp) { push(code, 242); push(code, 15); push(code, opc); _emit_disp_rbp_modrm(code, d, disp); }
-fn _emit_movapd_rr(code, d, s) { push(code, 102); push(code, 15); push(code, 40); push(code, 192 + d * 8 + s); }
+fn _xmm_lo(r) { if r >= 8 { return r - 8; } return r; }
+fn _emit_xmm_rex(code, r_hi, b_hi) {
+    let rex = 64;
+    if r_hi { rex = rex + 4; }
+    if b_hi { rex = rex + 1; }
+    if rex != 64 { push(code, rex); }
+}
+fn _emit_movq_xmm_rax(code, d) {
+    let rex = 72; if d >= 8 { rex = 76; }
+    push(code, 102); push(code, rex); push(code, 15); push(code, 110); push(code, 192 + _xmm_lo(d) * 8);
+}
+fn _emit_movq_rax_xmm(code, s) {
+    let rex = 72; if s >= 8 { rex = 76; }
+    push(code, 102); push(code, rex); push(code, 15); push(code, 126); push(code, 192 + _xmm_lo(s) * 8);
+}
+fn _emit_movq_xmm_r12plus(code, d, ri) {
+    let rex = 73; if d >= 8 { rex = 77; }
+    push(code, 102); push(code, rex); push(code, 15); push(code, 110); push(code, 196 + _xmm_lo(d) * 8 + ri);
+}
+fn _emit_movq_r12plus_xmm(code, ri, s) {
+    let rex = 73; if s >= 8 { rex = 77; }
+    push(code, 102); push(code, rex); push(code, 15); push(code, 126); push(code, 196 + _xmm_lo(s) * 8 + ri);
+}
+fn _emit_xorps_self(code, d) {
+    if d >= 8 { push(code, 69); }                                        // REX.RB (0x45)
+    push(code, 15); push(code, 87); push(code, 192 + _xmm_lo(d) * 9);
+}
+fn _emit_cvtsi2sd_xmm_rax(code, d) {
+    _emit_xorps_self(code, d);
+    let rex = 72; if d >= 8 { rex = 76; }
+    push(code, 242); push(code, rex); push(code, 15); push(code, 42); push(code, 192 + _xmm_lo(d) * 8);
+}
+fn _emit_cvtsi2sd_xmm_r12plus(code, d, ri) {
+    _emit_xorps_self(code, d);
+    let rex = 73; if d >= 8 { rex = 77; }
+    push(code, 242); push(code, rex); push(code, 15); push(code, 42); push(code, 196 + _xmm_lo(d) * 8 + ri);
+}
+fn _emit_cvtsi2sd_xmm_rbp(code, d, disp) {
+    _emit_xorps_self(code, d);
+    let rex = 72; if d >= 8 { rex = 76; }
+    push(code, 242); push(code, rex); push(code, 15); push(code, 42); _emit_disp_rbp_modrm(code, _xmm_lo(d), disp);
+}
+fn _emit_cvttsd2si_rax_xmm(code, s) {
+    let rex = 72; if s >= 8 { rex = 73; }                                // REX.W | (REX.B if s>=8)
+    push(code, 242); push(code, rex); push(code, 15); push(code, 44); push(code, 192 + _xmm_lo(s));
+}
+fn _emit_movsd_xmm_rbp(code, d, disp) {
+    push(code, 242); _emit_xmm_rex(code, d >= 8, false); push(code, 15); push(code, 16); _emit_disp_rbp_modrm(code, _xmm_lo(d), disp);
+}
+fn _emit_movsd_rbp_xmm(code, disp, s) {
+    push(code, 242); _emit_xmm_rex(code, s >= 8, false); push(code, 15); push(code, 17); _emit_disp_rbp_modrm(code, _xmm_lo(s), disp);
+}
+fn _emit_movsd_xmm_rcx_rax8(code, d) {
+    push(code, 242); _emit_xmm_rex(code, d >= 8, false); push(code, 15); push(code, 16); push(code, 4 + _xmm_lo(d) * 8); push(code, 193);
+}
+fn _emit_movsd_rcx_rdx8_xmm(code, s) {
+    push(code, 242); _emit_xmm_rex(code, s >= 8, false); push(code, 15); push(code, 17); push(code, 4 + _xmm_lo(s) * 8); push(code, 209);
+}
+fn _emit_sse2_rr(code, opc, d, s) {
+    push(code, 242); _emit_xmm_rex(code, d >= 8, s >= 8); push(code, 15); push(code, opc); push(code, 192 + _xmm_lo(d) * 8 + _xmm_lo(s));
+}
+fn _emit_sse2_rm_rbp(code, opc, d, disp) {
+    push(code, 242); _emit_xmm_rex(code, d >= 8, false); push(code, 15); push(code, opc); _emit_disp_rbp_modrm(code, _xmm_lo(d), disp);
+}
+fn _emit_movapd_rr(code, d, s) {
+    if d == s { return; }
+    push(code, 102); _emit_xmm_rex(code, d >= 8, s >= 8); push(code, 15); push(code, 40); push(code, 192 + _xmm_lo(d) * 8 + _xmm_lo(s));
+}
+fn _emit_xorpd_rr(code, d, s) {
+    push(code, 102); _emit_xmm_rex(code, d >= 8, s >= 8); push(code, 15); push(code, 87); push(code, 192 + _xmm_lo(d) * 8 + _xmm_lo(s));
+}
+fn _emit_andpd_rr(code, d, s) {
+    push(code, 102); _emit_xmm_rex(code, d >= 8, s >= 8); push(code, 15); push(code, 84); push(code, 192 + _xmm_lo(d) * 8 + _xmm_lo(s));
+}
+fn _emit_ucomisd_rr(code, a, b) {
+    push(code, 102); _emit_xmm_rex(code, a >= 8, b >= 8); push(code, 15); push(code, 46); push(code, 192 + _xmm_lo(a) * 8 + _xmm_lo(b));
+}
+fn _emit_ucomisd_rm_rbp(code, a, disp) {
+    push(code, 102); _emit_xmm_rex(code, a >= 8, false); push(code, 15); push(code, 46); _emit_disp_rbp_modrm(code, _xmm_lo(a), disp);
+}
 fn _emit_push_xmm(code, s) {
     push(code, 72); push(code, 131); push(code, 236); push(code, 8);     // sub rsp, 8
-    push(code, 242); push(code, 15); push(code, 17); push(code, 4 + s * 8); push(code, 36); // movsd [rsp], xmm<s>
+    push(code, 242); _emit_xmm_rex(code, s >= 8, false); push(code, 15); push(code, 17); push(code, 4 + _xmm_lo(s) * 8); push(code, 36);
 }
 fn _emit_pop_xmm(code, d) {
-    push(code, 242); push(code, 15); push(code, 16); push(code, 4 + d * 8); push(code, 36); // movsd xmm<d>, [rsp]
+    push(code, 242); _emit_xmm_rex(code, d >= 8, false); push(code, 15); push(code, 16); push(code, 4 + _xmm_lo(d) * 8); push(code, 36);
     push(code, 72); push(code, 131); push(code, 196); push(code, 8);     // add rsp, 8
 }
-// Apply `xmm<dst> = xmm<dst> <op> rhs` (with lhs already in xmm<dst>). Uses xmm<dst+1> when dst < 6 and rhs has no user calls;
-// uses direct memory operand `[rbp+disp]` for local stack slots; spills cleanly via stack + xmm7 scratch otherwise.
+fn _emit_xmm_masks_init(code, slots) {
+    if try slots.xmm_sign_mask catch false {
+        push(code, 72); push(code, 184);
+        push(code, 0); push(code, 0); push(code, 0); push(code, 0);
+        push(code, 0); push(code, 0); push(code, 0); push(code, 128);    // movabs rax, 0x8000000000000000
+        _emit_movq_xmm_rax(code, 14);                                    // movq xmm14, rax
+    }
+    if try slots.xmm_abs_mask catch false {
+        push(code, 72); push(code, 184);
+        push(code, 255); push(code, 255); push(code, 255); push(code, 255);
+        push(code, 255); push(code, 255); push(code, 255); push(code, 127); // movabs rax, 0x7FFFFFFFFFFFFFFF
+        _emit_movq_xmm_rax(code, 15);                                    // movq xmm15, rax
+    }
+}
+fn _f64_bin_opc(nm) {
+    if nm == "f64_add" { return 88; }
+    if nm == "f64_mul" { return 89; }
+    if nm == "f64_sub" { return 92; }
+    if nm == "f64_min" { return 93; }
+    if nm == "f64_div" { return 94; }
+    if nm == "f64_max" { return 95; }
+    return 0;
+}
+// Apply `xmm<dst> = xmm<dst> <op> rhs` (with lhs already in xmm<dst>). Direct register-to-register for pinned
+// xmm8..xmm13 locals; direct `[rbp+disp]` for stack locals; xmm0 scratch when dst>=8; xmm<dst+1> when dst<6.
 fn _emit_f64_rhs_apply(opc, rhs0, dst, code, slots, calls) {
     let rhs = _fold(rhs0);
+    if rhs.kind == "ident" {
+        let rx = _xmm_of(slots, rhs.name);
+        if rx >= 0 { _emit_sse2_rr(code, opc, dst, rx); return true; }
+    }
     let rdisp = _local_stack_slot_disp(rhs, slots);
     if rdisp < 0 {
         _emit_sse2_rm_rbp(code, opc, dst, rdisp);
         return true;
     }
     let rhs_call = _has_non_f64_call(rhs);
+    if dst >= 8 and not rhs_call {
+        _emit_f64_to_xmm(rhs, 0, code, slots, calls);
+        _emit_sse2_rr(code, opc, dst, 0);
+        return true;
+    }
     if dst < 6 and not rhs_call {
         _emit_f64_to_xmm(rhs, dst + 1, code, slots, calls);
         _emit_sse2_rr(code, opc, dst, dst + 1);
         return true;
     }
-    // Safe spill path: save lhs on stack, evaluate rhs (at dst=0 if call, else at dst), move rhs -> xmm7, restore lhs -> xmm<dst>.
+    // Safe spill path: save lhs on stack, evaluate rhs (at dst=0 if call/pinned, else at dst), move rhs -> xmm7, restore lhs -> xmm<dst>.
     _emit_push_xmm(code, dst);
     let eval_dst = dst;
-    if rhs_call { eval_dst = 0; }
+    if rhs_call or dst >= 8 { eval_dst = 0; }
     _emit_f64_to_xmm(rhs, eval_dst, code, slots, calls);
     _emit_movapd_rr(code, 7, eval_dst);                                  // movapd xmm7, xmm<eval_dst>
     _emit_pop_xmm(code, dst);
     _emit_sse2_rr(code, opc, dst, 7);
     return true;
 }
-// Emit IEEE-754 f64 expression directly into xmm<dst> (dst in 0..6; xmm7 reserved as spill scratch).
+// Emit IEEE-754 f64 expression directly into xmm<dst> (dst in 0..6 scratch or 8..13 pinned local; xmm7 spill scratch).
 fn _emit_f64_to_xmm(node0, dst, code, slots, calls) {
     let node = _fold(node0);
     let k = node.kind;
     if k == "ident" {
         if not _is_cap_or_boxed(node.name, slots) {
+            let rx = _xmm_of(slots, node.name);
+            if rx >= 0 { _emit_movapd_rr(code, dst, rx); return true; }
             let ri = _reg_of(slots, node.name);
             if ri >= 0 { _emit_movq_xmm_r12plus(code, dst, ri); return true; }
             let sdisp = _local_stack_slot_disp(node, slots);
@@ -2972,8 +3462,27 @@ fn _emit_f64_to_xmm(node0, dst, code, slots, calls) {
     if k == "call" and node.func.kind == "ident" {
         let nm = node.func.name;
         let na = len(node.args);
+        if nm == "s4_f64_get" and na == 2 {
+            let p0 = _fold(node.args[0]);
+            let idx0 = _fold(node.args[1]);
+            let pri = if p0.kind == "ident" and not _is_cap_or_boxed(p0.name, slots) { _reg_of(slots, p0.name) } else { 0 - 1 };
+            if pri >= 0 and not _deep_has_call(idx0) and idx0.kind != "assign" {
+                _ge_rax(idx0, code, slots, calls);
+                push(code, 76); push(code, 137); push(code, 225 + pri * 8); // mov rcx, r(12+pri)
+            } else {
+                _ge_rax(p0, code, slots, calls); push(code, 80);
+                _ge_rax(idx0, code, slots, calls);
+                push(code, 89);                                             // pop rcx
+            }
+            _emit_movsd_xmm_rcx_rax8(code, dst);                            // movsd xmm<dst>, [rcx+rax*8]
+            return true;
+        }
         if nm == "f64_from_i64" and na == 1 {
             let a0 = _fold(node.args[0]);
+            if a0.kind == "number" and parse_number(a0.value) == 0 {
+                _emit_xorps_self(code, dst);                                // +0.0 in 1 zero-latency op
+                return true;
+            }
             if a0.kind == "ident" and not _is_cap_or_boxed(a0.name, slots) {
                 let ri = _reg_of(slots, a0.name);
                 if ri >= 0 { _emit_cvtsi2sd_xmm_r12plus(code, dst, ri); return true; }
@@ -2986,19 +3495,20 @@ fn _emit_f64_to_xmm(node0, dst, code, slots, calls) {
         }
         if nm == "f64_sqrt" and na == 1 {
             let a0 = _fold(node.args[0]);
+            if a0.kind == "ident" {
+                let rx = _xmm_of(slots, a0.name);
+                if rx >= 0 { _emit_sse2_rr(code, 81, dst, rx); return true; }
+            }
             let sdisp = _local_stack_slot_disp(a0, slots);
             if sdisp < 0 { _emit_sse2_rm_rbp(code, 81, dst, sdisp); return true; }
             _emit_f64_to_xmm(a0, dst, code, slots, calls);
             _emit_sse2_rr(code, 81, dst, dst);
             return true;
         }
-        if (nm == "f64_add" or nm == "f64_sub" or nm == "f64_mul" or nm == "f64_div") and na == 2 {
-            let opc = 94;
-            if nm == "f64_add" { opc = 88; }
-            elif nm == "f64_sub" { opc = 92; }
-            elif nm == "f64_mul" { opc = 89; }
+        let bopc = _f64_bin_opc(nm);
+        if bopc != 0 and na == 2 {
             _emit_f64_to_xmm(node.args[0], dst, code, slots, calls);
-            _emit_f64_rhs_apply(opc, node.args[1], dst, code, slots, calls);
+            _emit_f64_rhs_apply(bopc, node.args[1], dst, code, slots, calls);
             return true;
         }
         if nm == "f64_fma" and na == 3 {
@@ -3008,6 +3518,11 @@ fn _emit_f64_to_xmm(node0, dst, code, slots, calls) {
             return true;
         }
         if nm == "f64_neg" and na == 1 {
+            if try slots.xmm_sign_mask catch false {
+                _emit_f64_to_xmm(node.args[0], dst, code, slots, calls);
+                _emit_xorpd_rr(code, dst, 14);                                // xorpd xmm<dst>, xmm14 (1 cycle!)
+                return true;
+            }
             if _is_f64_value_call(node.args[0]) {
                 _emit_f64_to_xmm(node.args[0], dst, code, slots, calls);
                 _emit_movq_rax_xmm(code, dst);
@@ -3022,6 +3537,11 @@ fn _emit_f64_to_xmm(node0, dst, code, slots, calls) {
             return true;
         }
         if nm == "f64_abs" and na == 1 {
+            if try slots.xmm_abs_mask catch false {
+                _emit_f64_to_xmm(node.args[0], dst, code, slots, calls);
+                _emit_andpd_rr(code, dst, 15);                                // andpd xmm<dst>, xmm15 (1 cycle!)
+                return true;
+            }
             if _is_f64_value_call(node.args[0]) {
                 _emit_f64_to_xmm(node.args[0], dst, code, slots, calls);
                 _emit_movq_rax_xmm(code, dst);
@@ -3040,30 +3560,110 @@ fn _emit_f64_to_xmm(node0, dst, code, slots, calls) {
     _emit_movq_xmm_rax(code, dst);
     return true;
 }
-// Emit direct XMM ucomisd flags for f64_lt/f64_le/f64_eq(a, b) with zero GPR round-trip.
+// Emit direct XMM ucomisd flags for f64_lt/f64_le/f64_gt/f64_ge/f64_eq(a, b) with zero GPR round-trip.
 fn _emit_f64_cmp_flags(nm, a_node, b_node, code, slots, calls) {
-    if not _has_non_f64_call(b_node) {
-        _emit_f64_to_xmm(a_node, 0, code, slots, calls);
-        _emit_f64_to_xmm(b_node, 1, code, slots, calls);
+    let a = _fold(a_node);
+    let b = _fold(b_node);
+    let swap = (nm == "f64_lt" or nm == "f64_le");
+    let ra = if a.kind == "ident" { _xmm_of(slots, a.name) } else { 0 - 1 };
+    let rb = if b.kind == "ident" { _xmm_of(slots, b.name) } else { 0 - 1 };
+    if ra >= 0 and rb >= 0 {
+        if swap { _emit_ucomisd_rr(code, rb, ra); } else { _emit_ucomisd_rr(code, ra, rb); }
+        return;
+    }
+    if ra >= 0 and not _has_non_f64_call(b) {
+        _emit_f64_to_xmm(b, 0, code, slots, calls);
+        if swap { _emit_ucomisd_rr(code, 0, ra); } else { _emit_ucomisd_rr(code, ra, 0); }
+        return;
+    }
+    if rb >= 0 and not _has_non_f64_call(a) {
+        _emit_f64_to_xmm(a, 0, code, slots, calls);
+        if swap { _emit_ucomisd_rr(code, rb, 0); } else { _emit_ucomisd_rr(code, 0, rb); }
+        return;
+    }
+    if not swap {
+        let bdisp = _local_stack_slot_disp(b, slots);
+        if bdisp < 0 and not _has_non_f64_call(a) {
+            _emit_f64_to_xmm(a, 0, code, slots, calls);
+            _emit_ucomisd_rm_rbp(code, 0, bdisp);
+            return;
+        }
+    }
+    if not _has_non_f64_call(b) {
+        _emit_f64_to_xmm(a, 0, code, slots, calls);
+        _emit_f64_to_xmm(b, 1, code, slots, calls);
     } else {
-        _emit_f64_to_xmm(a_node, 0, code, slots, calls);
+        _emit_f64_to_xmm(a, 0, code, slots, calls);
         _emit_push_xmm(code, 0);
-        _emit_f64_to_xmm(b_node, 0, code, slots, calls);
+        _emit_f64_to_xmm(b, 0, code, slots, calls);
         _emit_movapd_rr(code, 1, 0);
         _emit_pop_xmm(code, 0);
     }
-    if nm == "f64_eq" {
-        push(code, 102); push(code, 15); push(code, 46); push(code, 193);    // ucomisd xmm0, xmm1
-    } else {
-        push(code, 102); push(code, 15); push(code, 46); push(code, 200);    // ucomisd xmm1, xmm0
-    }
+    if swap { _emit_ucomisd_rr(code, 1, 0); }
+    else { _emit_ucomisd_rr(code, 0, 1); }
 }
 // Direct XMM store for `let v = f64_...` / `v = f64_...` in statement context (zero movq rax round-trip!).
 fn _try_emit_f64_store(code, slots, calls, name, valnode) {
-    if valnode == nil or not _is_f64_value_call(valnode) { return false; }
+    if valnode == nil { return false; }
     if _is_cap_or_boxed(name, slots) { return false; }
     let g = try slots.globals catch nil;
-    if g != nil and map_has(g, name) and not map_has(slots.names, name) { return false; }
+    if g != nil and map_has(g, name) and not map_has(slots.names, name) and _xmm_of(slots, name) < 0 { return false; }
+    let xr = _xmm_of(slots, name);
+    // Pinned leaf-function XMM local (`xmm8..xmm13`): evaluate directly in XMM with 0 memory & 0 GPRs!
+    if xr >= 0 {
+        let vn = _fold(valnode);
+        if vn.kind == "ident" {
+            let rx = _xmm_of(slots, vn.name);
+            if rx >= 0 { _emit_movapd_rr(code, xr, rx); return true; }
+        }
+        if _is_f64_value_call(vn) {
+            let fnm = vn.func.name;
+            let fna = len(vn.args);
+            // 1-cycle in-place `v = f64_neg(v)` / `v = f64_abs(v)` using preloaded xmm14/xmm15 masks!
+            if fnm == "f64_neg" and fna == 1 and (try slots.xmm_sign_mask catch false) {
+                let a0 = _fold(vn.args[0]);
+                if a0.kind == "ident" and a0.name == name { _emit_xorpd_rr(code, xr, 14); return true; }
+            }
+            if fnm == "f64_abs" and fna == 1 and (try slots.xmm_abs_mask catch false) {
+                let a0 = _fold(vn.args[0]);
+                if a0.kind == "ident" and a0.name == name { _emit_andpd_rr(code, xr, 15); return true; }
+            }
+            // In-place binary `v = f64_op(v, rhs)` or commutative `v = f64_op(lhs, v)`
+            let bopc = _f64_bin_opc(fnm);
+            if bopc != 0 and fna == 2 {
+                let a0 = _fold(vn.args[0]);
+                let a1 = _fold(vn.args[1]);
+                if a0.kind == "ident" and a0.name == name {
+                    _emit_f64_rhs_apply(bopc, a1, xr, code, slots, calls);
+                    return true;
+                }
+                if (bopc == 88 or bopc == 89 or bopc == 93 or bopc == 95) and a1.kind == "ident" and a1.name == name {
+                    _emit_f64_rhs_apply(bopc, a0, xr, code, slots, calls);
+                    return true;
+                }
+            }
+            // In-place FMA accumulate `v = f64_fma(a, b, v)` -> eval a*b into xmm0, then `addsd xmm<xr>, xmm0`!
+            if fnm == "f64_fma" and fna == 3 {
+                let a2 = _fold(vn.args[2]);
+                if a2.kind == "ident" and a2.name == name {
+                    _emit_f64_to_xmm(vn.args[0], 0, code, slots, calls);
+                    _emit_f64_rhs_apply(89, vn.args[1], 0, code, slots, calls);
+                    _emit_sse2_rr(code, 88, xr, 0);
+                    return true;
+                }
+            }
+            // If RHS does not read `name`, evaluate directly into `xmm<xr>` (zero temp moves!).
+            if not _expr_refs_ident(vn, name) {
+                _emit_f64_to_xmm(vn, xr, code, slots, calls);
+                return true;
+            }
+            _emit_f64_to_xmm(vn, 0, code, slots, calls);
+            _emit_movapd_rr(code, xr, 0);
+            return true;
+        }
+        return false;
+    }
+    if not _is_f64_value_call(valnode) { return false; }
     let ri = _reg_of(slots, name);
     // In-place sign flip / abs on register or stack variable (`sign = f64_neg(sign)` -> 1-2 instructions, zero XMM!)
     if (valnode.func.name == "f64_neg" or valnode.func.name == "f64_abs") and len(valnode.args) == 1 {
@@ -3266,6 +3866,8 @@ fn _try_inplace_assign(code, slots, calls, name, value, allow_expr) {
 fn _store_rax_slot(code, slots, name) {
     let ri = _reg_of(slots, name);
     if ri >= 0 { _reg_st(code, ri); return; }               // register-allocated local
+    let xr = _xmm_of(slots, name);
+    if xr >= 0 { _emit_movq_xmm_rax(code, xr); return; }    // leaf-pinned XMM f64 local
     let g = try slots.globals catch nil;                    // a top-level global (not shadowed by a local)
     if g != nil and map_has(g, name) and not map_has(slots.names, name) { _emit_global_store(code, g[name]); return; }
     let i = _slot_of(slots, name);
@@ -3597,8 +4199,11 @@ fn _is_builtin_callee(nm) {
         or nm == "dl_call_f64_1" or nm == "dl_call_f64_2"
         or nm == "f64_from_i64" or nm == "f64_to_i64"
         or nm == "f64_add" or nm == "f64_sub" or nm == "f64_mul" or nm == "f64_div"
-        or nm == "f64_sqrt" or nm == "f64_neg" or nm == "f64_abs"
-        or nm == "f64_lt" or nm == "f64_le" or nm == "f64_eq" or nm == "f64_fma";
+        or nm == "f64_sqrt" or nm == "f64_neg" or nm == "f64_abs" or nm == "f64_min" or nm == "f64_max"
+        or nm == "f64_lt" or nm == "f64_le" or nm == "f64_gt" or nm == "f64_ge" or nm == "f64_eq" or nm == "f64_fma"
+        or nm == "s4_bytes_alloc" or nm == "s4_bytes_get" or nm == "s4_bytes_set"
+        or nm == "s4_i64_alloc" or nm == "s4_i64_get" or nm == "s4_i64_set"
+        or nm == "s4_f64_alloc" or nm == "s4_f64_get" or nm == "s4_f64_set";
 }
 fn _closure_skip_set(slots) {
     let skip = map{};
@@ -4192,11 +4797,12 @@ fn _cond_skip_cc(op) {
 }
 fn _emit_cond_skip(cond0, code, slots, calls) {
     let cond = _fold(cond0);
-    // Direct hardware SSE2 branch for `if f64_lt(a, b)` / `if f64_le(a, b)` (100% NaN-safe: NaN sets CF=1,ZF=1 -> skips!)
-    if cond.kind == "call" and cond.func.kind == "ident" and len(cond.args) == 2 and (cond.func.name == "f64_lt" or cond.func.name == "f64_le") {
+    // Direct hardware SSE2 branch for `if f64_lt/le/gt/ge(a, b)` (100% NaN-safe: NaN sets CF=1,ZF=1 -> skips!)
+    if cond.kind == "call" and cond.func.kind == "ident" and len(cond.args) == 2
+        and (cond.func.name == "f64_lt" or cond.func.name == "f64_le" or cond.func.name == "f64_gt" or cond.func.name == "f64_ge") {
         _emit_f64_cmp_flags(cond.func.name, cond.args[0], cond.args[1], code, slots, calls);
-        let fcc = 134;                                              // jbe (CF=1 or ZF=1 -> !(b > a) or NaN)
-        if cond.func.name == "f64_le" { fcc = 130; }                // jb  (CF=1 -> !(b >= a) or NaN)
+        let fcc = 134;                                              // jbe (CF=1 or ZF=1 -> !(strict) or NaN)
+        if cond.func.name == "f64_le" or cond.func.name == "f64_ge" { fcc = 130; } // jb (CF=1 -> !(inclusive) or NaN)
         push(code, 15); push(code, fcc); let fat = len(code); _elf.le(code, 0, 4);
         return fat;
     }
@@ -4915,6 +5521,15 @@ fn _gsr(node, code, slots, calls, in_fn) {
 fn _build_fslots(params, body, ctx, strinfo, caps) {
     let boxed = _find_boxed_vars(params, body, nil);
     let has_gtry = _stmts_have_general_try(body);
+    let fxmmvars = map{};
+    let fxmm_sign = false;
+    let fxmm_abs = false;
+    if not has_gtry and len(caps) == 0 {
+        let xmi = _analyze_xmm_locals(params, body, boxed);
+        fxmmvars = xmi.xmmvars;
+        fxmm_sign = xmi.sign_mask;
+        fxmm_abs = xmi.abs_mask;
+    }
     let fregvars = map{};
     if not has_gtry {
         let rpi = 0;
@@ -4926,12 +5541,15 @@ fn _build_fslots(params, body, ctx, strinfo, caps) {
         let skip_reg = _copy_bmap(fregvars);
         let bks = map_keys(boxed); let bi = 0;
         while bi < len(bks) { skip_reg[bks[bi]] = true; bi = bi + 1; }
+        let xks = map_keys(fxmmvars); let xi = 0;
+        while xi < len(xks) { skip_reg[xks[xi]] = true; xi = xi + 1; }
         let ranked = _ranked_locals(body, skip_reg);
         let ri = 0;
         while len(fregvars) < 3 and ri < len(ranked) { fregvars[ranked[ri]] = len(fregvars); ri = ri + 1; }
     }
     let fslots = map{
         names: map{}, n: 0, inlines: ctx.inlines, strings: ctx.strings, regvars: fregvars,
+        xmmvars: fxmmvars, xmm_sign_mask: fxmm_sign, xmm_abs_mask: fxmm_abs,
         uses_tmp: _stmts_use_tmp(body), tmpd: 0, keyids: ctx.keyids, funlits: ctx.funlits,
         strvars: map{}, ranges: map{}, fnstr: try ctx.fnstr catch map{}, loops: [], try_stack: [],
         globals: try ctx.globals catch map{}, strfields: try ctx.strfields catch map{},
@@ -4989,6 +5607,7 @@ fn _emit_fn_inner(code, fslots, params, body, caps, ctx, fnname) {
         }
         pi = pi + 1;
     }
+    _emit_xmm_masks_init(code, fslots);
     if fnname != nil and len(caps) == 0 and len(bx) == 0 and not _stmts_have_general_try(body) {
         fslots.tco_name = fnname; fslots.tco_params = params; fslots.tco_target = len(code);
     }
@@ -6140,12 +6759,29 @@ fn compile_x64_raw(src, code_vaddr, dyn_plt) {
     ctx.strfields = strfields;
 
     let mboxed = _find_boxed_vars([], mainstmts, globals);
+    let mxmmvars = map{};
+    let mxmm_sign = false;
+    let mxmm_abs = false;
     let mregvars = map{};
     if not _stmts_have_general_try(mainstmts) {
         let fn_refs = map{}; let fri = 0;
         while fri < len(fns) { _ai_stmts(_stmts_of2(fns[fri].body), fn_refs); fri = fri + 1; }
         _funlit_idents_stmts(mainstmts, fn_refs);
-        let mranked = _ranked_locals(mainstmts, _copy_bmap(mboxed)); let mri = 0;
+        let mxskip = _copy_bmap(mboxed);
+        let gks = map_keys(globals); let gki = 0;
+        while gki < len(gks) {
+            let gnm = gks[gki];
+            if map_has(fn_refs, gnm) { mxskip[gnm] = true; }
+            gki = gki + 1;
+        }
+        let mxmi = _analyze_xmm_locals([], mainstmts, mxskip);
+        mxmmvars = mxmi.xmmvars;
+        mxmm_sign = mxmi.sign_mask;
+        mxmm_abs = mxmi.abs_mask;
+        let mrskip = _copy_bmap(mboxed);
+        let mxks = map_keys(mxmmvars); let mxi = 0;
+        while mxi < len(mxks) { mrskip[mxks[mxi]] = true; mxi = mxi + 1; }
+        let mranked = _ranked_locals(mainstmts, mrskip); let mri = 0;
         while mri < len(mranked) and len(mregvars) < 3 {
             let nm = mranked[mri];
             let promotable = (not map_has(globals, nm)) or (not map_has(fn_refs, nm));
@@ -6168,6 +6804,7 @@ fn compile_x64_raw(src, code_vaddr, dyn_plt) {
     }
     let mslots = map{
         names: map{}, n: 0, inlines: inlines, strings: strings, regvars: mregvars,
+        xmmvars: mxmmvars, xmm_sign_mask: mxmm_sign, xmm_abs_mask: mxmm_abs,
         uses_tmp: _stmts_use_tmp(mainstmts), tmpd: 0, keyids: keyids, funlits: funlits,
         strvars: map{}, ranges: map{}, fnstr: strtypes.fnstr, loops: [], try_stack: [],
         globals: globals, fnnames: fnnames, strfields: strfields, strlits: strlits,
@@ -6178,6 +6815,7 @@ fn compile_x64_raw(src, code_vaddr, dyn_plt) {
     mslots.n = _regsave_reserve(mslots);
     if uses_gc and mslots.n == 0 { mslots.n = 2; }                          // ensure >=16B when mzero loop present
     _reg_save_all(code, mslots);
+    _emit_xmm_masks_init(code, mslots);
     let i = 0;
     while i < len(ast.stmts) {
         let s = ast.stmts[i];
