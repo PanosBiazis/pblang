@@ -1,0 +1,1034 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/core/sovereign_multicore_resource_governor.sapp — PBLang v5.21.0
+// Adaptive Multi-Device & Multi-Core Resource Governor, Rate Limiters,
+// Bulkhead Concurrency Limiter, Singleflight Coalescer, and Plugin/Hook Engine.
+//
+// 100% Pure PBLang (.sapp). Zero external `stdlib:` imports.
+// Strict lint (0/0) and zero-stdlib check (0/0) verified.
+
+let GOV_VERSION = "5.21.0";
+
+let GOV_DEVICE_TIERS = [
+    "MCU_8_16",
+    "MCU_32",
+    "MOBILE_LOW_RAM",
+    "LAPTOP_BATTERY",
+    "DESKTOP_MULTICORE",
+    "SERVER_HPC",
+    "GPU_TPU_NODE"
+];
+
+// ============================================================================
+// Internal Zero-Dependency Helpers
+// ============================================================================
+
+fn _gov_mget(m, key, fallback) {
+    if is_map(m) and map_has(m, key) {
+        let v = m[key];
+        if v != nil {
+            return v;
+        }
+    }
+    return fallback;
+}
+
+fn _gov_num(m, key, fallback) {
+    let v = _gov_mget(m, key, fallback);
+    if is_number(v) and num_isfinite(v) {
+        return v;
+    }
+    return fallback;
+}
+
+fn _gov_bool(m, key, fallback) {
+    let v = _gov_mget(m, key, fallback);
+    if is_bool(v) {
+        return v;
+    }
+    return fallback;
+}
+
+fn _gov_str(m, key, fallback) {
+    let v = _gov_mget(m, key, fallback);
+    if is_string(v) {
+        return v;
+    }
+    return fallback;
+}
+
+fn _gov_clamp(x, lo, hi) {
+    if x < lo { return lo; }
+    if x > hi { return hi; }
+    return x;
+}
+
+fn _gov_now_ms(override_ms) {
+    if is_number(override_ms) and num_isfinite(override_ms) {
+        return override_ms * 1.0;
+    }
+    return clock() * 1000.0;
+}
+
+fn _gov_is_valid_tier(t) {
+    let i = 0;
+    while i < len(GOV_DEVICE_TIERS) {
+        if GOV_DEVICE_TIERS[i] == t {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn _gov_infer_tier(cpu_cores, ram_total_mb, has_gpu, has_tpu, on_battery, is_mobile, word_bits) {
+    if has_tpu or (has_gpu and ram_total_mb >= 65536 and cpu_cores >= 16) {
+        return "GPU_TPU_NODE";
+    }
+    if word_bits <= 16 or ram_total_mb <= 1.0 {
+        return "MCU_8_16";
+    }
+    if word_bits <= 32 and ram_total_mb <= 64.0 {
+        return "MCU_32";
+    }
+    if is_mobile or ram_total_mb <= 3072.0 {
+        return "MOBILE_LOW_RAM";
+    }
+    if on_battery {
+        return "LAPTOP_BATTERY";
+    }
+    if cpu_cores >= 16 or ram_total_mb >= 65536.0 {
+        return "SERVER_HPC";
+    }
+    return "DESKTOP_MULTICORE";
+}
+
+// ============================================================================
+// 1. Adaptive Single-Core / Multi-Core / Multi-Device Resource Planner
+// ============================================================================
+
+fn gov_plan_resources(profile_map = nil) {
+    let prof = if is_map(profile_map) { profile_map } else { map{} };
+
+    let explicit_tier = str_upper(str_trim(_gov_str(prof, "tier", _gov_str(prof, "device_tier", ""))));
+    let has_explicit_tier = _gov_is_valid_tier(explicit_tier);
+
+    // Tier-aware defaults when caller specifies a tier without every hardware field
+    let def_cores = 4;
+    let def_ram_mb = 8192.0;
+    let def_bits = 64;
+    let def_gpu = false;
+    let def_tpu = false;
+    let def_battery = false;
+    let def_mobile = false;
+
+    if explicit_tier == "MCU_8_16" {
+        def_cores = 1; def_ram_mb = 0.25; def_bits = 16;
+    } elif explicit_tier == "MCU_32" {
+        def_cores = 1; def_ram_mb = 4.0; def_bits = 32;
+    } elif explicit_tier == "MOBILE_LOW_RAM" {
+        def_cores = 4; def_ram_mb = 2048.0; def_bits = 64; def_mobile = true; def_battery = true;
+    } elif explicit_tier == "LAPTOP_BATTERY" {
+        def_cores = 8; def_ram_mb = 16384.0; def_bits = 64; def_battery = true;
+    } elif explicit_tier == "DESKTOP_MULTICORE" {
+        def_cores = 8; def_ram_mb = 16384.0; def_bits = 64; def_gpu = true;
+    } elif explicit_tier == "SERVER_HPC" {
+        def_cores = 32; def_ram_mb = 131072.0; def_bits = 64;
+    } elif explicit_tier == "GPU_TPU_NODE" {
+        def_cores = 64; def_ram_mb = 262144.0; def_bits = 64; def_gpu = true; def_tpu = true;
+    }
+
+    let cpu_cores = num_floor(_gov_num(prof, "cpu_cores", def_cores));
+    if cpu_cores < 1 { cpu_cores = 1; }
+    let ram_total_mb = _gov_num(prof, "ram_total_mb", def_ram_mb);
+    if ram_total_mb < 0.0625 { ram_total_mb = 0.0625; }
+    let ram_available_mb = _gov_num(prof, "ram_available_mb", ram_total_mb * 0.55);
+    if ram_available_mb > ram_total_mb { ram_available_mb = ram_total_mb; }
+    if ram_available_mb < 0.0 { ram_available_mb = 0.0; }
+
+    let word_bits = num_floor(_gov_num(prof, "word_bits", def_bits));
+    let has_gpu = _gov_bool(prof, "has_gpu", def_gpu);
+    let has_tpu = _gov_bool(prof, "has_tpu", def_tpu);
+    let on_battery = _gov_bool(prof, "on_battery", def_battery);
+    let is_mobile = _gov_bool(prof, "is_mobile", def_mobile);
+    let battery_pct = _gov_clamp(_gov_num(prof, "battery_pct", 100.0), 0.0, 100.0);
+    let thermal_c = _gov_num(prof, "thermal_c", 50.0);
+    let cpu_load_pct = _gov_clamp(_gov_num(prof, "cpu_load_pct", 20.0), 0.0, 100.0);
+    let starvation = _gov_bool(prof, "single_core_starvation", false);
+
+    let tier = if has_explicit_tier {
+        explicit_tier
+    } else {
+        _gov_infer_tier(cpu_cores, ram_total_mb, has_gpu, has_tpu, on_battery, is_mobile, word_bits)
+    };
+
+    // Baseline per-tier budgets
+    let workers = 1;
+    let gc_watermark_mb = 64.0;
+    let batch_size = 32;
+    let fuel_budget = 100000;
+
+    if tier == "MCU_8_16" {
+        workers = 1;
+        gc_watermark_mb = 0.0625;
+        batch_size = 1;
+        fuel_budget = 2048;
+    } elif tier == "MCU_32" {
+        workers = 1;
+        gc_watermark_mb = 1.0;
+        batch_size = 4;
+        fuel_budget = 16384;
+    } elif tier == "MOBILE_LOW_RAM" {
+        workers = _gov_clamp(num_floor(cpu_cores / 2), 1, 2);
+        gc_watermark_mb = 128.0;
+        batch_size = 16;
+        fuel_budget = 65536;
+    } elif tier == "LAPTOP_BATTERY" {
+        workers = _gov_clamp(num_floor(cpu_cores / 2), 1, 4);
+        gc_watermark_mb = 512.0;
+        batch_size = 32;
+        fuel_budget = 250000;
+    } elif tier == "DESKTOP_MULTICORE" {
+        workers = _gov_clamp(cpu_cores, 1, 16);
+        gc_watermark_mb = 1024.0;
+        batch_size = 64;
+        fuel_budget = 1000000;
+    } elif tier == "SERVER_HPC" {
+        workers = _gov_clamp(cpu_cores, 1, 64);
+        gc_watermark_mb = 4096.0;
+        batch_size = 256;
+        fuel_budget = 4000000;
+    } else {
+        // GPU_TPU_NODE
+        workers = _gov_clamp(cpu_cores, 1, 64);
+        gc_watermark_mb = 8192.0;
+        batch_size = 512;
+        fuel_budget = 8000000;
+    }
+
+    if workers > cpu_cores { workers = cpu_cores; }
+
+    // Pressure & Degradation Evaluation
+    let reasons = [];
+    let degrade_mode = "NONE";
+    let ram_free_ratio = if ram_total_mb > 0.0 { ram_available_mb / ram_total_mb } else { 0.0 };
+
+    let is_thermal_crit = thermal_c >= 90.0;
+    let is_thermal_warm = thermal_c >= 80.0 and not is_thermal_crit;
+    let is_bat_crit = on_battery and battery_pct <= 15.0;
+    let is_bat_low = on_battery and battery_pct <= 30.0 and not is_bat_crit;
+    let is_ram_crit = ram_free_ratio < 0.12 or (ram_total_mb >= 256.0 and ram_available_mb < 128.0);
+    let is_ram_press = (ram_free_ratio < 0.25 or (ram_total_mb >= 512.0 and ram_available_mb < 384.0)) and not is_ram_crit;
+    let is_single_core = cpu_cores <= 1 or starvation;
+    let is_high_load = cpu_load_pct >= 85.0;
+
+    if is_single_core {
+        push(reasons, "single_core_starvation");
+        workers = 1;
+        if batch_size > 16 { batch_size = num_floor(batch_size / 2); }
+        if fuel_budget > 32768 { fuel_budget = num_floor(fuel_budget / 2); }
+        degrade_mode = "SINGLE_CORE_SAFE";
+    }
+
+    if is_high_load {
+        push(reasons, "high_cpu_contention");
+        workers = _gov_clamp(num_floor(workers / 2), 1, workers);
+        if degrade_mode == "NONE" { degrade_mode = "CPU_CONTENTION"; }
+    }
+
+    if is_bat_low {
+        push(reasons, "low_battery");
+        workers = _gov_clamp(num_floor(workers / 2), 1, 2);
+        batch_size = _gov_clamp(num_floor(batch_size / 2), 1, batch_size);
+        fuel_budget = num_floor(fuel_budget * 0.6);
+        degrade_mode = "ECO_BATTERY";
+    }
+
+    if is_thermal_warm {
+        push(reasons, "thermal_warm");
+        workers = _gov_clamp(num_floor(workers / 2), 1, 2);
+        batch_size = _gov_clamp(num_floor(batch_size / 2), 1, batch_size);
+        fuel_budget = num_floor(fuel_budget * 0.5);
+        degrade_mode = "THERMAL_THROTTLE";
+    }
+
+    if is_ram_press {
+        push(reasons, "ram_pressure");
+        gc_watermark_mb = gc_watermark_mb * 0.5;
+        batch_size = _gov_clamp(num_floor(batch_size / 2), 1, batch_size);
+        degrade_mode = "RAM_PRESSURE";
+    }
+
+    if is_thermal_crit or is_bat_crit or is_ram_crit {
+        if is_thermal_crit { push(reasons, "thermal_critical"); }
+        if is_bat_crit { push(reasons, "battery_critical"); }
+        if is_ram_crit { push(reasons, "ram_critical"); }
+        workers = 1;
+        batch_size = _gov_clamp(num_floor(batch_size / 4), 1, 8);
+        fuel_budget = _gov_clamp(num_floor(fuel_budget * 0.25), 1024, fuel_budget);
+        gc_watermark_mb = gc_watermark_mb * 0.25;
+        degrade_mode = "CRITICAL_CONSERVE";
+    }
+
+    // Strict Zero-OOM Watermark Guard
+    let cap_by_avail = ram_available_mb * 0.5;
+    let cap_by_total = ram_total_mb * 0.25;
+    let hard_cap = if cap_by_avail < cap_by_total { cap_by_avail } else { cap_by_total };
+    if gc_watermark_mb > hard_cap {
+        gc_watermark_mb = hard_cap;
+    }
+    if gc_watermark_mb < 0.015625 {
+        gc_watermark_mb = if ram_available_mb >= 0.015625 { 0.015625 } else { ram_available_mb };
+    }
+    if batch_size < 1 { batch_size = 1; }
+    if workers < 1 { workers = 1; }
+    if fuel_budget < 256 { fuel_budget = 256; }
+
+    let os_threads_allowed = workers > 1
+        and tier != "MCU_8_16"
+        and tier != "MCU_32"
+        and degrade_mode != "CRITICAL_CONSERVE";
+
+    return map{
+        ok: true,
+        version: GOV_VERSION,
+        tier: tier,
+        workers: workers,
+        gc_watermark_mb: gc_watermark_mb,
+        batch_size: batch_size,
+        fuel_budget: fuel_budget,
+        degrade_mode: degrade_mode,
+        os_threads_allowed: os_threads_allowed,
+        reasons: reasons,
+        telemetry: map{
+            cpu_cores: cpu_cores,
+            ram_total_mb: ram_total_mb,
+            ram_available_mb: ram_available_mb,
+            ram_free_ratio: ram_free_ratio,
+            thermal_c: thermal_c,
+            on_battery: on_battery,
+            battery_pct: battery_pct,
+            cpu_load_pct: cpu_load_pct
+        }
+    };
+}
+
+// ============================================================================
+// 2. Token Bucket & Sliding-Window Rate Limiters
+// ============================================================================
+
+fn ratelimit_token_bucket_new(capacity, refill_per_sec, now_ms = nil) {
+    if not is_number(capacity) or not num_isfinite(capacity) or capacity <= 0 {
+        return map{ ok: false, error: "invalid_capacity" };
+    }
+    if not is_number(refill_per_sec) or not num_isfinite(refill_per_sec) or refill_per_sec <= 0 {
+        return map{ ok: false, error: "invalid_refill_per_sec" };
+    }
+    let t = _gov_now_ms(now_ms);
+    return map{
+        ok: true,
+        kind: "token_bucket",
+        capacity: capacity * 1.0,
+        tokens: capacity * 1.0,
+        refill_per_sec: refill_per_sec * 1.0,
+        last_ms: t,
+        allowed_total: 0,
+        denied_total: 0
+    };
+}
+
+fn ratelimit_allow(bucket, cost = 1, now_ms = nil) {
+    if not is_map(bucket) or map_get(bucket, "kind", "") != "token_bucket" {
+        return map{ ok: false, allowed: false, error: "invalid_token_bucket" };
+    }
+    if not is_number(cost) or not num_isfinite(cost) or cost <= 0 {
+        return map{ ok: false, allowed: false, error: "invalid_cost" };
+    }
+    let t = _gov_now_ms(now_ms);
+    let last_t = bucket["last_ms"];
+    let dt_ms = t - last_t;
+    if dt_ms < 0.0 {
+        dt_ms = 0.0;
+    }
+    let added = (dt_ms / 1000.0) * bucket["refill_per_sec"];
+    let cur = bucket["tokens"] + added;
+    if cur > bucket["capacity"] {
+        cur = bucket["capacity"];
+    }
+    bucket["tokens"] = cur;
+    if t > last_t {
+        bucket["last_ms"] = t;
+    }
+
+    let c = cost * 1.0;
+    if cur >= c {
+        bucket["tokens"] = cur - c;
+        bucket["allowed_total"] = bucket["allowed_total"] + 1;
+        return map{
+            ok: true,
+            allowed: true,
+            remaining: bucket["tokens"],
+            retry_after_ms: 0.0
+        };
+    }
+
+    bucket["denied_total"] = bucket["denied_total"] + 1;
+    let deficit = c - cur;
+    let retry_ms = (deficit / bucket["refill_per_sec"]) * 1000.0;
+    return map{
+        ok: true,
+        allowed: false,
+        remaining: bucket["tokens"],
+        retry_after_ms: retry_ms
+    };
+}
+
+fn ratelimit_sliding_new(limit, window_ms) {
+    if not is_number(limit) or not num_isfinite(limit) or limit < 1 {
+        return map{ ok: false, error: "invalid_limit" };
+    }
+    if not is_number(window_ms) or not num_isfinite(window_ms) or window_ms <= 0 {
+        return map{ ok: false, error: "invalid_window_ms" };
+    }
+    return map{
+        ok: true,
+        kind: "sliding_window",
+        limit: num_floor(limit),
+        window_ms: window_ms * 1.0,
+        timestamps: [],
+        allowed_total: 0,
+        denied_total: 0
+    };
+}
+
+fn ratelimit_sliding_allow(limiter, now_ms = nil, cost = 1) {
+    if not is_map(limiter) or map_get(limiter, "kind", "") != "sliding_window" {
+        return map{ ok: false, allowed: false, error: "invalid_sliding_limiter" };
+    }
+    if not is_number(cost) or not num_isfinite(cost) or cost < 1 {
+        return map{ ok: false, allowed: false, error: "invalid_cost" };
+    }
+    let req_cost = num_floor(cost);
+    let t = _gov_now_ms(now_ms);
+    let cutoff = t - limiter["window_ms"];
+
+    let old_ts = limiter["timestamps"];
+    let kept = [];
+    let i = 0;
+    while i < len(old_ts) {
+        if old_ts[i] > cutoff {
+            push(kept, old_ts[i]);
+        }
+        i = i + 1;
+    }
+    limiter["timestamps"] = kept;
+
+    let lim = limiter["limit"];
+    if len(kept) + req_cost <= lim {
+        let k = 0;
+        while k < req_cost {
+            push(kept, t);
+            k = k + 1;
+        }
+        limiter["timestamps"] = kept;
+        limiter["allowed_total"] = limiter["allowed_total"] + 1;
+        return map{
+            ok: true,
+            allowed: true,
+            count: len(kept),
+            remaining: lim - len(kept),
+            retry_after_ms: 0.0
+        };
+    }
+
+    limiter["denied_total"] = limiter["denied_total"] + 1;
+    let retry_ms = limiter["window_ms"];
+    if len(kept) > 0 {
+        let need_evict_idx = len(kept) + req_cost - lim - 1;
+        if need_evict_idx < 0 { need_evict_idx = 0; }
+        if need_evict_idx >= len(kept) { need_evict_idx = len(kept) - 1; }
+        retry_ms = (kept[need_evict_idx] + limiter["window_ms"]) - t;
+        if retry_ms < 0.0 { retry_ms = 0.0; }
+    }
+    let rem = lim - len(kept);
+    if rem < 0 { rem = 0; }
+    return map{
+        ok: true,
+        allowed: false,
+        count: len(kept),
+        remaining: rem,
+        retry_after_ms: retry_ms
+    };
+}
+
+// ============================================================================
+// 3. Bulkhead Concurrency Limiter & Singleflight Coalescer
+// ============================================================================
+
+fn bulkhead_new(max_concurrent, max_queue = 0) {
+    if not is_number(max_concurrent) or not num_isfinite(max_concurrent) or max_concurrent < 1 {
+        return map{ ok: false, error: "invalid_max_concurrent" };
+    }
+    let mq = if is_number(max_queue) and num_isfinite(max_queue) and max_queue >= 0 { num_floor(max_queue) } else { 0 };
+    return map{
+        ok: true,
+        kind: "bulkhead",
+        max_concurrent: num_floor(max_concurrent),
+        max_queue: mq,
+        in_flight: 0,
+        active_leases: map{},
+        next_lease_id: 1,
+        acquired_total: 0,
+        rejected_total: 0,
+        released_total: 0
+    };
+}
+
+fn bulkhead_acquire(bh, tag = "") {
+    if not is_map(bh) or map_get(bh, "kind", "") != "bulkhead" {
+        return map{ ok: false, acquired: false, error: "invalid_bulkhead" };
+    }
+    if bh["in_flight"] >= bh["max_concurrent"] {
+        bh["rejected_total"] = bh["rejected_total"] + 1;
+        return map{
+            ok: true,
+            acquired: false,
+            lease_id: nil,
+            reason: "bulkhead_full",
+            in_flight: bh["in_flight"],
+            available: 0
+        };
+    }
+    let seq = bh["next_lease_id"];
+    bh["next_lease_id"] = seq + 1;
+    let lease_id = "bh_" + str(seq);
+    bh["active_leases"][lease_id] = map{ tag: str(tag), seq: seq };
+    bh["in_flight"] = bh["in_flight"] + 1;
+    bh["acquired_total"] = bh["acquired_total"] + 1;
+    return map{
+        ok: true,
+        acquired: true,
+        lease_id: lease_id,
+        in_flight: bh["in_flight"],
+        available: bh["max_concurrent"] - bh["in_flight"]
+    };
+}
+
+fn bulkhead_release(bh, lease_id) {
+    if not is_map(bh) or map_get(bh, "kind", "") != "bulkhead" {
+        return map{ ok: false, released: false, error: "invalid_bulkhead" };
+    }
+    if not is_string(lease_id) or not map_has(bh["active_leases"], lease_id) {
+        return map{
+            ok: false,
+            released: false,
+            error: "invalid_or_released_lease",
+            in_flight: bh["in_flight"]
+        };
+    }
+    // Rebuild active_leases without lease_id (pure zero-import safe deletion)
+    let next_leases = map{};
+    let ks = map_keys(bh["active_leases"]);
+    let i = 0;
+    while i < len(ks) {
+        let k = ks[i];
+        if k != lease_id {
+            next_leases[k] = bh["active_leases"][k];
+        }
+        i = i + 1;
+    }
+    bh["active_leases"] = next_leases;
+    if bh["in_flight"] > 0 {
+        bh["in_flight"] = bh["in_flight"] - 1;
+    }
+    bh["released_total"] = bh["released_total"] + 1;
+    return map{
+        ok: true,
+        released: true,
+        in_flight: bh["in_flight"],
+        available: bh["max_concurrent"] - bh["in_flight"]
+    };
+}
+
+fn singleflight_new(ttl_ms = 0) {
+    let ttl = if is_number(ttl_ms) and num_isfinite(ttl_ms) and ttl_ms > 0 { ttl_ms * 1.0 } else { 0.0 };
+    return map{
+        ok: true,
+        kind: "singleflight",
+        ttl_ms: ttl,
+        inflight: map{},
+        cache: map{},
+        calls: 0,
+        coalesced: 0,
+        errors: 0
+    };
+}
+
+fn singleflight_do(sf, key, work_fn, now_ms = nil) {
+    if not is_map(sf) or map_get(sf, "kind", "") != "singleflight" {
+        return map{ ok: false, shared: false, error: "invalid_singleflight" };
+    }
+    if not is_string(key) or len(key) == 0 {
+        return map{ ok: false, shared: false, error: "invalid_key" };
+    }
+    if not is_fn(work_fn) {
+        return map{ ok: false, shared: false, error: "work_fn_must_be_function" };
+    }
+    let t = _gov_now_ms(now_ms);
+
+    // 1. Coalesce if key is currently in-flight or fresh in TTL cache
+    if map_has(sf["inflight"], key) and sf["inflight"][key] == true {
+        sf["coalesced"] = sf["coalesced"] + 1;
+        let cached_val = if map_has(sf["cache"], key) { sf["cache"][key]["value"] } else { nil };
+        return map{ ok: true, key: key, shared: true, inflight_hit: true, value: cached_val };
+    }
+    if sf["ttl_ms"] > 0.0 and map_has(sf["cache"], key) {
+        let entry = sf["cache"][key];
+        if (t - entry["ts"]) <= sf["ttl_ms"] {
+            sf["coalesced"] = sf["coalesced"] + 1;
+            return map{ ok: true, key: key, shared: true, inflight_hit: false, value: entry["value"] };
+        }
+    }
+
+    // 2. Leader execution
+    sf["inflight"][key] = true;
+    sf["calls"] = sf["calls"] + 1;
+    let exec_ok = false;
+    let exec_val = nil;
+    let exec_err = "";
+    try {
+        exec_val = work_fn();
+        exec_ok = true;
+    } catch e {
+        exec_ok = false;
+        exec_err = str(e);
+    }
+    sf["inflight"][key] = false;
+
+    if not exec_ok {
+        sf["errors"] = sf["errors"] + 1;
+        return map{ ok: false, key: key, shared: false, error: exec_err };
+    }
+
+    if sf["ttl_ms"] > 0.0 {
+        sf["cache"][key] = map{ value: exec_val, ts: t };
+    }
+    return map{ ok: true, key: key, shared: false, value: exec_val };
+}
+
+fn singleflight_forget(sf, key) {
+    if not is_map(sf) or map_get(sf, "kind", "") != "singleflight" {
+        return false;
+    }
+    let next_cache = map{};
+    let ks = map_keys(sf["cache"]);
+    let i = 0;
+    while i < len(ks) {
+        if ks[i] != key {
+            next_cache[ks[i]] = sf["cache"][ks[i]];
+        }
+        i = i + 1;
+    }
+    sf["cache"] = next_cache;
+    return true;
+}
+
+// ============================================================================
+// 4. Plugin Lifecycle Registry (Topological + SemVer) & Priority Waterfall Hooks
+// ============================================================================
+
+fn _gov_parse_uint(s) {
+    if not is_string(s) or len(s) == 0 { return -1; }
+    let i = 0;
+    let val = 0;
+    while i < len(s) {
+        let cc = strcharcodeat(s, i);
+        if cc < 48 or cc > 57 { return -1; }
+        val = val * 10 + (cc - 48);
+        i = i + 1;
+    }
+    return val;
+}
+
+fn _gov_parse_semver(ver_str) {
+    if not is_string(ver_str) { return map{ ok: false }; }
+    let clean = str_trim(ver_str);
+    if str_starts_with(clean, "v") or str_starts_with(clean, "V") {
+        clean = str_slice(clean, 1, len(clean));
+    }
+    let dash_idx = str_index_of(clean, "-");
+    if dash_idx >= 0 {
+        clean = str_slice(clean, 0, dash_idx);
+    }
+    let parts = str_split(clean, ".");
+    if len(parts) != 3 { return map{ ok: false }; }
+    let maj = _gov_parse_uint(parts[0]);
+    let min_v = _gov_parse_uint(parts[1]);
+    let pat = _gov_parse_uint(parts[2]);
+    if maj < 0 or min_v < 0 or pat < 0 { return map{ ok: false }; }
+    return map{ ok: true, major: maj, minor: min_v, patch: pat };
+}
+
+fn _gov_semver_cmp(a, b) {
+    if a["major"] != b["major"] { return if a["major"] > b["major"] { 1 } else { -1 }; }
+    if a["minor"] != b["minor"] { return if a["minor"] > b["minor"] { 1 } else { -1 }; }
+    if a["patch"] != b["patch"] { return if a["patch"] > b["patch"] { 1 } else { -1 }; }
+    return 0;
+}
+
+fn _gov_parse_dep_spec(raw_dep) {
+    if is_map(raw_dep) {
+        let nm = str_trim(_gov_str(raw_dep, "name", ""));
+        let min_v = str_trim(_gov_str(raw_dep, "min_version", ""));
+        let max_v = str_trim(_gov_str(raw_dep, "max_version", ""));
+        if len(nm) == 0 { return map{ ok: false }; }
+        return map{ ok: true, name: nm, min_version: min_v, max_version: max_v };
+    }
+    if is_string(raw_dep) {
+        let s = str_trim(raw_dep);
+        let ge_idx = str_index_of(s, ">=");
+        if ge_idx > 0 {
+            let nm2 = str_trim(str_slice(s, 0, ge_idx));
+            let mv2 = str_trim(str_slice(s, ge_idx + 2, len(s)));
+            return map{ ok: true, name: nm2, min_version: mv2, max_version: "" };
+        }
+        if len(s) == 0 { return map{ ok: false }; }
+        return map{ ok: true, name: s, min_version: "", max_version: "" };
+    }
+    return map{ ok: false };
+}
+
+fn plugin_reg_new() {
+    return map{
+        ok: true,
+        kind: "plugin_registry",
+        plugins: map{},
+        insertion_order: []
+    };
+}
+
+fn plugin_register(reg, name, version, deps = nil, meta = nil) {
+    if not is_map(reg) or map_get(reg, "kind", "") != "plugin_registry" {
+        return map{ ok: false, error: "invalid_registry" };
+    }
+    if not is_string(name) or len(str_trim(name)) == 0 {
+        return map{ ok: false, error: "invalid_plugin_name" };
+    }
+    let clean_name = str_trim(name);
+    if map_has(reg["plugins"], clean_name) {
+        return map{ ok: false, error: "duplicate_plugin", name: clean_name };
+    }
+    let sv = _gov_parse_semver(version);
+    if not sv["ok"] {
+        return map{ ok: false, error: "invalid_semver", version: str(version) };
+    }
+
+    let parsed_deps = [];
+    if is_array(deps) {
+        let di = 0;
+        while di < len(deps) {
+            let ds = _gov_parse_dep_spec(deps[di]);
+            if not ds["ok"] {
+                return map{ ok: false, error: "invalid_dependency_spec", index: di };
+            }
+            if len(ds["min_version"]) > 0 and not _gov_parse_semver(ds["min_version"])["ok"] {
+                return map{ ok: false, error: "invalid_dep_min_semver", dep: ds["name"] };
+            }
+            if len(ds["max_version"]) > 0 and not _gov_parse_semver(ds["max_version"])["ok"] {
+                return map{ ok: false, error: "invalid_dep_max_semver", dep: ds["name"] };
+            }
+            push(parsed_deps, ds);
+            di = di + 1;
+        }
+    }
+
+    reg["plugins"][clean_name] = map{
+        name: clean_name,
+        version: str_trim(version),
+        semver: sv,
+        deps: parsed_deps,
+        meta: if is_map(meta) { meta } else { map{} }
+    };
+    push(reg["insertion_order"], clean_name);
+    return map{ ok: true, name: clean_name, version: str_trim(version), deps_count: len(parsed_deps) };
+}
+
+fn plugin_boot_order(reg) {
+    if not is_map(reg) or map_get(reg, "kind", "") != "plugin_registry" {
+        return map{ ok: false, error: "invalid_registry", order: [] };
+    }
+    let names = reg["insertion_order"];
+    let plugins = reg["plugins"];
+    let n = len(names);
+
+    // 1. Validate dependency existence + SemVer constraints & build Kahn indegree/dependents
+    let indegree = map{};
+    let dependents = map{};
+    let ni = 0;
+    while ni < n {
+        let nm = names[ni];
+        indegree[nm] = 0;
+        dependents[nm] = [];
+        ni = ni + 1;
+    }
+
+    ni = 0;
+    while ni < n {
+        let nm = names[ni];
+        let p = plugins[nm];
+        let pdeps = p["deps"];
+        let di = 0;
+        while di < len(pdeps) {
+            let d = pdeps[di];
+            let dname = d["name"];
+            if not map_has(plugins, dname) {
+                return map{
+                    ok: false,
+                    error: "missing_dependency",
+                    plugin: nm,
+                    missing: dname,
+                    order: []
+                };
+            }
+            let target_sv = plugins[dname]["semver"];
+            if len(d["min_version"]) > 0 {
+                let req_min = _gov_parse_semver(d["min_version"]);
+                if _gov_semver_cmp(target_sv, req_min) < 0 {
+                    return map{
+                        ok: false,
+                        error: "semver_mismatch",
+                        plugin: nm,
+                        dependency: dname,
+                        found: plugins[dname]["version"],
+                        required_min: d["min_version"],
+                        order: []
+                    };
+                }
+            }
+            if len(d["max_version"]) > 0 {
+                let req_max = _gov_parse_semver(d["max_version"]);
+                if _gov_semver_cmp(target_sv, req_max) > 0 {
+                    return map{
+                        ok: false,
+                        error: "semver_mismatch",
+                        plugin: nm,
+                        dependency: dname,
+                        found: plugins[dname]["version"],
+                        required_max: d["max_version"],
+                        order: []
+                    };
+                }
+            }
+            indegree[nm] = indegree[nm] + 1;
+            push(dependents[dname], nm);
+            di = di + 1;
+        }
+        ni = ni + 1;
+    }
+
+    // 2. Deterministic Kahn topological sort (preserves registration order on zero-indegree ties)
+    let ready = [];
+    ni = 0;
+    while ni < n {
+        if indegree[names[ni]] == 0 {
+            push(ready, names[ni]);
+        }
+        ni = ni + 1;
+    }
+
+    let order = [];
+    let head = 0;
+    while head < len(ready) {
+        let cur = ready[head];
+        head = head + 1;
+        push(order, cur);
+        let dlist = dependents[cur];
+        let dj = 0;
+        while dj < len(dlist) {
+            let nxt = dlist[dj];
+            indegree[nxt] = indegree[nxt] - 1;
+            if indegree[nxt] == 0 {
+                push(ready, nxt);
+            }
+            dj = dj + 1;
+        }
+    }
+
+    if len(order) != n {
+        let cyc = [];
+        let ci = 0;
+        while ci < n {
+            if indegree[names[ci]] > 0 {
+                push(cyc, names[ci]);
+            }
+            ci = ci + 1;
+        }
+        return map{
+            ok: false,
+            error: "dependency_cycle",
+            cycle_nodes: cyc,
+            order: []
+        };
+    }
+
+    return map{
+        ok: true,
+        order: order,
+        count: len(order)
+    };
+}
+
+fn hook_bus_new() {
+    return map{
+        ok: true,
+        kind: "hook_bus",
+        hooks: map{},
+        next_seq: 1
+    };
+}
+
+fn hook_add(bus, event_name, handler_fn, priority = 100, tag = "") {
+    if not is_map(bus) or map_get(bus, "kind", "") != "hook_bus" {
+        return map{ ok: false, error: "invalid_hook_bus" };
+    }
+    if not is_string(event_name) or len(str_trim(event_name)) == 0 {
+        return map{ ok: false, error: "invalid_event_name" };
+    }
+    if not is_fn(handler_fn) {
+        return map{ ok: false, error: "handler_must_be_function" };
+    }
+    let ev = str_trim(event_name);
+    let prio = if is_number(priority) and num_isfinite(priority) { priority * 1.0 } else { 100.0 };
+    let seq = bus["next_seq"];
+    bus["next_seq"] = seq + 1;
+
+    if not map_has(bus["hooks"], ev) {
+        bus["hooks"][ev] = [];
+    }
+    let hook_id = "hk_" + str(seq);
+    push(bus["hooks"][ev], map{
+        id: hook_id,
+        seq: seq,
+        priority: prio,
+        tag: str(tag),
+        handler: handler_fn
+    });
+    return map{ ok: true, id: hook_id, event: ev, priority: prio };
+}
+
+fn _gov_sort_hooks(list) {
+    let out = [];
+    let i = 0;
+    while i < len(list) {
+        push(out, list[i]);
+        i = i + 1;
+    }
+    // Stable insertion sort by (priority ASC, seq ASC)
+    let j = 1;
+    while j < len(out) {
+        let cur = out[j];
+        let k = j - 1;
+        while k >= 0 {
+            let prev = out[k];
+            let swap_needed = prev["priority"] > cur["priority"]
+                or (prev["priority"] == cur["priority"] and prev["seq"] > cur["seq"]);
+            if swap_needed {
+                out[k + 1] = prev;
+                k = k - 1;
+            } else {
+                break;
+            }
+        }
+        out[k + 1] = cur;
+        j = j + 1;
+    }
+    return out;
+}
+
+fn hook_run_waterfall(bus, event_name, initial_payload) {
+    if not is_map(bus) or map_get(bus, "kind", "") != "hook_bus" {
+        return map{ ok: false, error: "invalid_hook_bus", value: initial_payload };
+    }
+    let ev = str_trim(str(event_name));
+    if not map_has(bus["hooks"], ev) {
+        return map{
+            ok: true,
+            event: ev,
+            value: initial_payload,
+            executed: 0,
+            halted: false,
+            trace: [],
+            errors: []
+        };
+    }
+
+    let ordered = _gov_sort_hooks(bus["hooks"][ev]);
+    let acc = initial_payload;
+    let executed = 0;
+    let halted = false;
+    let trace = [];
+    let errors = [];
+
+    let i = 0;
+    while i < len(ordered) {
+        let hk = ordered[i];
+        let h_ok = false;
+        let h_res = nil;
+        let h_err = "";
+        try {
+            h_res = hk["handler"](acc);
+            h_ok = true;
+        } catch e {
+            h_ok = false;
+            h_err = str(e);
+        }
+        executed = executed + 1;
+        push(trace, hk["id"]);
+        if not h_ok {
+            push(errors, map{ id: hk["id"], tag: hk["tag"], error: h_err });
+        } elif is_map(h_res) and map_get(h_res, "halt", false) == true {
+            if map_has(h_res, "value") {
+                acc = h_res["value"];
+            }
+            halted = true;
+            break;
+        } else {
+            acc = h_res;
+        }
+        i = i + 1;
+    }
+
+    return map{
+        ok: len(errors) == 0,
+        event: ev,
+        value: acc,
+        executed: executed,
+        halted: halted,
+        trace: trace,
+        errors: errors
+    };
+}
+
+// ============================================================================
+// Exports
+// ============================================================================
+
+export GOV_VERSION;
+export GOV_DEVICE_TIERS;
+export gov_plan_resources;
+export ratelimit_token_bucket_new;
+export ratelimit_allow;
+export ratelimit_sliding_new;
+export ratelimit_sliding_allow;
+export bulkhead_new;
+export bulkhead_acquire;
+export bulkhead_release;
+export singleflight_new;
+export singleflight_do;
+export singleflight_forget;
+export plugin_reg_new;
+export plugin_register;
+export plugin_boot_order;
+export hook_bus_new;
+export hook_add;
+export hook_run_waterfall;

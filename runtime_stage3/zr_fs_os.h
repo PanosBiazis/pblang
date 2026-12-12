@@ -1164,8 +1164,8 @@ static bool zr_stdout_is_tty(void) {
 }
 
 static const char *zr_detect_simd_isa(void) {
-#if defined(__AVX2__)
-    return "avx2";
+#if defined(__AVX512F__)
+    return "avx512f";
 #elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
     __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0), "c"(0));
@@ -1173,18 +1173,27 @@ static const char *zr_detect_simd_isa(void) {
         uint32_t a1 = 0, b1 = 0, c1 = 0, d1 = 0;
         __asm__ __volatile__("cpuid" : "=a"(a1), "=b"(b1), "=c"(c1), "=d"(d1) : "a"(1), "c"(0));
         bool has_osxsave = (c1 & (1u << 27)) != 0u;
-        bool has_avx = (c1 & (1u << 28)) != 0u;
+        bool has_avx     = (c1 & (1u << 28)) != 0u;
+        bool has_fma     = (c1 & (1u << 12)) != 0u;
         if (has_osxsave && has_avx) {
             uint32_t xcr0_lo = 0, xcr0_hi = 0;
-            __asm__ __volatile__("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
-            if ((xcr0_lo & 0x6u) == 0x6u) {
+            __asm__ __volatile__(".byte 0x0f, 0x01, 0xd0" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+            bool os_ymm = (xcr0_lo & 0x6u) == 0x6u;
+            bool os_zmm = (xcr0_lo & 0xe6u) == 0xe6u;
+            if (os_ymm) {
                 uint32_t a7 = 0, b7 = 0, c7 = 0, d7 = 0;
                 __asm__ __volatile__("cpuid" : "=a"(a7), "=b"(b7), "=c"(c7), "=d"(d7) : "a"(7), "c"(0));
-                if ((b7 & (1u << 5)) != 0u) return "avx2";
+                bool has_avx2     = (b7 & (1u << 5))  != 0u;
+                bool has_avx512f  = (b7 & (1u << 16)) != 0u;
+                bool has_avx512vl = (b7 & (1u << 31)) != 0u;
+                if (has_avx512f && has_avx512vl && has_avx2 && has_fma && os_zmm) return "avx512f";
+                if (has_avx2) return "avx2";
             }
         }
     }
     return "sse2";
+#elif defined(__AVX2__)
+    return "avx2";
 #elif defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
     return "sse2";
 #elif defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(__aarch64__) || defined(_M_ARM64)
@@ -1352,7 +1361,7 @@ static bool bi_hardware_probe(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     map_set(m, vm_const_str(vm, "pid"), val_num((double)pid));
     map_set(m, vm_const_str(vm, "is_tty"), val_bool(is_tty));
     map_set(m, vm_const_str(vm, "temp_dir"), val_obj(vm_new_cstr(vm, temp_dir)));
-    map_set(m, vm_const_str(vm, "runtime"), val_obj(vm_const_str(vm, "zero-rust-c99-v5.20.0")));
+    map_set(m, vm_const_str(vm, "runtime"), val_obj(vm_const_str(vm, "zero-rust-c99-v5.21.0")));
     vm_temp_pop(vm, 1);
     *out = val_obj(m);
     return true;

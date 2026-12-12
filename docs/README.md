@@ -1,6 +1,6 @@
-# PBLang Documentation Hub (`2.7.0`)
+# PBLang Documentation Hub (`5.21.0`)
 
-Welcome to the official documentation hub for **PBLang `2.7.0`**. Every guide below is organized by topic so you can quickly find language semantics, Sovereign Zero-Rust runtime & universal `64/32/16/8-bit` self-hosting compiler backends, security & supply-chain guarantees, hardware/embedded governance, and performance benchmarks.
+Welcome to the official documentation hub for **PBLang `5.21.0`**. Every guide below is organized by topic so you can quickly find language semantics, the hardened Sovereign Zero-Rust multi-core VM/JIT & Stage-4 Zero-C self-hosting compilers (`64/32/16/8-bit` + BSD/Mobile/WASI), security & supply-chain guarantees, real-time OS shield AV, DataFrames & SQL-Lite, Multi-Core Resource Governor, AI/BitNet/PBW, quantum computing, and performance benchmarks.
 
 ---
 
@@ -8,13 +8,13 @@ Welcome to the official documentation hub for **PBLang `2.7.0`**. Every guide be
 
 | Guide | Description |
 | :--- | :--- |
-| [Language Semantics](Language_Semantics.md) | Core syntax, lexical scoping, closures, error handling (`try`/`catch`), `defer`, modules, and type rules. |
-| [Execution Pipeline](Execution_pipeline.md) | End-to-end pipeline: Tokenizer $\rightarrow$ Parser $\rightarrow$ AST $\rightarrow$ Optimizing Bytecode / IR $\rightarrow$ Sovereign Zero-Rust Host VM (`runtime_stage3/`) or Pure-PBLang Native Compilers (`stdlib/native/`). |
-| [Executable Targets](Executable_targets.md) | Supported output targets: Zero-Rust `PBLZREXE` bundles, Pure-PBLang 3-stage self-hosting Linux `ELF64` (`--target x64`) & Dynamic `ELF64` (`--target x64-dyn`), Windows `PE32+` `.exe` (`--target pe64`), `ARM64 ELF64` (`--target arm64`), `WASM32` (`--target wasm`), `C99`, `.pbck`, and `ATmega328P AVR8` Intel HEX. |
-| [Memory Model & Lifetimes](memory.md) | Safe-point adaptive mark-and-sweep GC (`runtime_stage3/`), Cheney 2-space copying GC + `MADV_DONTNEED` (`codegen_x64.sapp`), and deterministic `defer` cleanup. |
-| [Threads & Concurrency](Threads.md) | Structured concurrency, worker pools, bounded channels, and hardware-governed scheduling. |
-| [Serialization](Serialization.md) | Deterministic JSON, `.pbck` v1 bytecode serialization, Parquet metadata, and schema validation. |
-| [PBLang Everywhere](PBLang_Everywhere.md) | Cross-platform deployment across Linux, Windows, WebAssembly, Android, and microcontrollers. |
+| [Language Semantics](Language_Semantics.md) | Core syntax, lexical scoping, closures, error handling (`try`/`catch`), `defer`, modules, contracts, and type rules. |
+| [Execution Pipeline](Execution_pipeline.md) | End-to-end pipeline: Tokenizer $\rightarrow$ Parser $\rightarrow$ AST $\rightarrow$ Optimizing Bytecode / IR $\rightarrow$ Hardened Sovereign Zero-Rust Host VM/JIT (`runtime_stage3/`, multi-core `PBLANG_WORKERS`, `f64buf` `hpc_gemm`) or Pure-PBLang Native Compilers (`stdlib/native/`, Stage-4 Zero-C `stdlib/devtools/sovereign_pure_runtime.sapp`). |
+| [Executable Targets](Executable_targets.md) | Supported output targets (`36` universal release artifacts): Zero-Rust `PBLZREXE` bundles, Pure-PBLang Stage-4 static Linux `ELF64` (`--target x64`), Dynamic `ELF64` (`--target x64-dyn`), BSD adapter, Windows `PE32+` `.exe` (`--target pe64`), macOS `Universal2`, `ARM64`, `RISC-V`, `WASM32` (`--target wasm`), Android `.apk`, iOS, `C99`, `.pbck`, `16-bit` DOS, and `8-bit` Z80/6502/AVR8. |
+| [Memory Model & Lifetimes](memory.md) | Safe-point adaptive mark-and-sweep GC (`runtime_stage3/`), 64 KiB OS-page slab/`@region` GC, Cheney 2-space copying GC + `MADV_DONTNEED` (`codegen_x64.sapp`), Micro-VM bounds hardening, and deterministic `defer` cleanup. |
+| [Threads & Concurrency](Threads.md) | Structured concurrency, `PBLANG_WORKERS` multi-core execution, deterministic parallel map-reduce (`stdlib/runtime/sovereign_parallel_stream_engine.sapp`), green fibers, bounded ring buffers, and Multi-Core Resource Governor (`stdlib/os/sovereign_multicore_resource_governor.sapp`). |
+| [Serialization](Serialization.md) | Deterministic JSON + recursive JSON Schema validator (`stdlib/devtools/sovereign_profiler_docgen_suite.sapp`), `.pbck` v1 bytecode, TOML/YAML/INI/Markdown/XML codecs (`stdlib/formats/sovereign_formats_codec.sapp`), DateTime/TZ/Base64/Hex/UUID codecs (`stdlib/core/sovereign_datetime_tz_codec_kit.sapp`), and `PBW1`/`PBW2`/`PBZ2` compressed tensor archives. |
+| [PBLang Everywhere](PBLang_Everywhere.md) | Cross-platform deployment across Linux, BSD, Windows, macOS, WebAssembly, Android, iOS, bare-metal Ring-0, and microcontrollers (`stdlib/os/universal_device_adapter.sapp`). |
 
 ---
 
@@ -22,15 +22,15 @@ Welcome to the official documentation hub for **PBLang `2.7.0`**. Every guide be
 
 | Guide | Description |
 | :--- | :--- |
-| [Safety & Memory Guarantees](Safety.md) | Spatial (`W^X`, bounds checking), Temporal (`0` UAF/Double-Free, deterministic `defer`), Initialization, and Arithmetic safety (`stdlib/safety_guard.sapp`). |
-| [Security Analysis](Security_Analysis.md) | Default-on static taint analysis, pattern auditing, and capability gating (`protect` / `strict` / `audit` modes). |
-| [Capability Model](Capability_model.md) | Fine-grained capability sandbox (`--sandbox`, `fs`, `net`, `http`, `exec`, `ffi`, `env`) with trusted canonicalized `stdlib:...` imports. |
-| [Lockfile & Supply-Chain Contract](Lockfile_contract.md) | Portable relative content-addressed `pblang.lock` (`pblang-package-tree-v2`), zero-install-hook hermetic manifests, Trojan Source (`CVE-2021-42574`) blocker, and `pblang update` verification. |
-| [Bootstrap Safety](Bootstrap_safety.md) | 3-stage native self-hosting fixed-point verification (`stage2_elf == stage3_elf`) and TOCTOU source-replacement protection. |
+| [Safety & Memory Guarantees](Safety.md) | Spatial (`W^X`, Micro-VM/JIT bounds checking), Temporal (`0` UAF/Double-Free, deterministic `defer`), Initialization, `comptime` budget caps, and Arithmetic safety (`stdlib/safety_guard.sapp`). |
+| [Security Analysis](Security_Analysis.md) | Default-on static taint analysis, Real-Time OS Shield AV (`stdlib/security/sovereign_realtime_shield_av.sapp`), 4 guardrail profiles + scoped TTL/SHA-256 audited lab overrides (`stdlib/security/sovereign_human_guardrails.sapp`), and SQLi/XXE/HTTP-CRLF/smuggling guards. |
+| [Capability Model](Capability_model.md) | Hardened multi-bit capability sandbox (`--sandbox`, locked CLI denials across `fs`, `net`, `http`, `exec`, `ffi`, `env`) with canonicalized `stdlib:...` imports and Linux Landlock/Seccomp-BPF isolation. |
+| [Lockfile & Supply-Chain Contract](Lockfile_contract.md) | Portable relative content-addressed `pblang.lock` (`pblang-package-tree-v2`), `Ed25519` manifest binding, zero-install-hook hermetic manifests, Trojan Source (`CVE-2021-42574`) blocker, Apache-2.0 release bundling, `CycloneDX 1.5` SBOM, and `tools/ci_docs_privacy_audit.sapp`. |
+| [Bootstrap Safety](Bootstrap_safety.md) | 3-stage & Stage-4 Zero-C native self-hosting fixed-point verification and TOCTOU source-replacement protection. |
 | [Crash Resistance](Crash_resistance.md) | Fail-closed VM and runtime recovery invariants without host panics. |
-| [Controlled Execution](Controlled_execution.md) | Resource quotas, instruction/tick budgets, memory ceilings, and `execve` child process supervision (`stdlib/linux_process.sapp`). |
-| [TLS & Post-Quantum Security](TLS_notes.md) | OpenSSL TLS 1.2/1.3 & Windows `WinHTTP` HTTPS, PEM inspection (`stdlib/tls.sapp`), and NIST FIPS 203 `ML-KEM-768` (`stdlib/pqc_mlkem768.sapp`). |
-| [Fuzzing](Fuzzing.md) | Compiler, parser, and bytecode VM fuzzing harnesses. |
+| [Controlled Execution](Controlled_execution.md) | Resource quotas, instruction/tick/`comptime` budgets, memory ceilings, and `execve` child process supervision (`stdlib/linux_process.sapp`). |
+| [TLS & Post-Quantum Security](TLS_notes.md) | Zero-OpenSSL `TLS 1.3` + `QUIC`, HTTP CRLF/redirect/smuggling guards, PEM inspection (`stdlib/tls.sapp`), NIST FIPS 203 `ML-KEM-768` (`stdlib/pqc_mlkem768.sapp`), `Ed25519`, and RFC-4231/5869/6962 HMAC/HKDF/Merkle. |
+| [Fuzzing](Fuzzing.md) | Compiler, parser, and bytecode VM coverage-guided shrinking fuzzing harnesses. |
 
 ---
 
@@ -38,14 +38,14 @@ Welcome to the official documentation hub for **PBLang `2.7.0`**. Every guide be
 
 | Guide | Description |
 | :--- | :--- |
-| [Data Storage](Data_Storage.md) | Native SQLite (`libsqlite3` / `winsqlite3.dll`), Redis helpers, bounded in-memory stores, and ACID persistence. |
+| [Data Storage](Data_Storage.md) | Columnar DataFrame + Fail-Closed Read-Only SQL-Lite engine (`stdlib/data/sovereign_dataframe_sql_engine.sapp`), Sovereign ACID `PBDB` (`stdlib/db/sovereign_unified_db.sapp`), native SQLite/PostgreSQL/MSSQL/MySQL drivers, and 16-shard BM25/HNSW-Lite search. |
 | [CDN & Edge Caching](CDN_Caching.md) | Provider-neutral regional/edge caching and deterministic cache invalidation. |
-| [Visual Designer, Sovereign Studio & Modern UI](Visual_Designer.md) | WCAG AAA Obsidian/Alabaster Sovereign Studio (`pblang studio`, `stdlib/sovereign_studio_ui.sapp`) and declarative desktop (`X11`/`Win32 GDI`), Web (`A+ CSP`), Android, and TUI interfaces (`stdlib/modern_ui.sapp`). |
-| [Tooling & CLI](Tooling.md) | `pblang run`, `check`, `test`, `doctor`, `update`, `studio`, `--ide`, `build --bundle-exe`, `fmt`, `lint`, `lsp`, and self-hosted `tools/pbc.sapp`. |
-| [Language Server Protocol (LSP)](lsp.md) | Diagnostics, completions, hover, go-to-definition, and semantic tokens. |
+| [Visual Designer, Sovereign Studio & Modern UI](Visual_Designer.md) | Sovereign Visual Design System (`stdlib/ui/sovereign_design_system.sapp`, 10 WCAG AAA themes, TUI/HTML5/Framebuffer DrawList, `NO_COLOR`/`COLUMNS`-aware CLI polish, `tools/pbdesign.sapp`), Sovereign Studio (`pblang studio`), and declarative desktop/web/mobile UI (`stdlib/modern_ui.sapp`). |
+| [Tooling & CLI](Tooling.md) | `pblang run`, `check`, `lint`, `test`, `doctor`, `fmt`, `build`, `lsp`, and `57` 100% Pure-PBLang CLI tools (`tools/pbc.sapp`, `pbdoctor.sapp`, `pblint.sapp`, `pbflow.sapp`, `pbdesign.sapp`, `pbperf.sapp`, `pbbench.sapp`, `verify_universal_release_emulated.sapp`). |
+| [Language Server Protocol (LSP)](lsp.md) | Multi-file Workspace LSP (`stdlib/devtools/workspace_lsp_v42.sapp`) and VS Code extension (`editors/vscode/` `v5.21.0`) with diagnostics, completions, hover, inlay hints, snippets, and go-to-definition. |
 | [FFI Contract](FFI_contract.md) | Capability-guarded Foreign Function Interface (`dlopen` / `LoadLibraryA` & `x64-dyn`) and LIFO unwind safety. |
 | [Embedding PBLang](Embedding.md) | Embedding the Zero-Rust C99 VM or optional legacy Rust workspace (`Embedding_lifecycle.md`). |
-| [Protocols](Protocols.md) | HTTP/1.1, HTTPS, WebSocket, and binary wire protocols. |
+| [Protocols](Protocols.md) | `HTTP/1.1`, `HTTP/2`, `HTTP/3` (`QUIC`), `DoH`/`DoQ`, WebSocket, IPv4/CIDR (`stdlib/net/sovereign_net_cidr_dns_kit.sapp`), and binary wire protocols. |
 
 ---
 
@@ -54,10 +54,10 @@ Welcome to the official documentation hub for **PBLang `2.7.0`**. Every guide be
 | Guide | Description |
 | :--- | :--- |
 | [Embedded Programming](Embedded_Programming.md) | Microcontroller descriptors (`Arduino Uno R4 WiFi`, `ESP32-D`, `ATmega328P AVR8`), deterministic emulators, and hardware bus discovery (`Embedded_GPIO.md`). |
-| [OS & Freestanding Development](OS_Development.md) | Direct Linux syscall native binaries (`codegen_x64.sapp`), Zero-Rust host runtime (`runtime_stage3/`), and freestanding primitives. |
-| [GPU & Hardware Governor Stack](GPU_Stack.md) | Multi-accelerator Hardware Governor (`stdlib/hardware_governor.sapp`: `CPU`, `RAM`, `GPU`, `NPU`, `TPU`), `hwinfo.sapp`, and CPU/opt-in tensor dispatch. |
-| [Standalone AI Ecosystem (`pbAI` & `noophyon`)](https://github.com/PanosBiazis/pbai) | De-embedded standalone [`pbai`](https://github.com/PanosBiazis/pbai) and [`noophyon`](https://github.com/PanosBiazis/noophyon) repositories, plus built-in CPU ONNX (`stdlib/onnx.sapp`) and `stdlib/algorithms_24.sapp`. |
-| [Quantum & Scientific Providers](Quantum_providers.md) | Exact `1..20`-qubit statevector simulator (`Grover`, `VQE`, `OpenQASM 3.0`, `Cirq`), IBM Quantum & Google Quantum Engine REST QPU clients (`stdlib/quantum_computing.sapp`), and DNA alignment/assembly (`stdlib/bioinformatics_dna.sapp`). |
+| [OS & Freestanding Development](OS_Development.md) | Direct Linux syscall native binaries (`codegen_x64.sapp`), Stage-4 Zero-C ELF64 (`stdlib/devtools/sovereign_pure_runtime.sapp`), Zero-Rust host runtime (`runtime_stage3/`), and freestanding Ring-0/UEFI primitives. |
+| [GPU & Hardware Governor Stack](GPU_Stack.md) | Multi-Core Resource Governor (`stdlib/os/sovereign_multicore_resource_governor.sapp`), Multi-Accelerator Hardware Governor (`stdlib/hardware_governor.sapp`), Multi-Sensor HW RAPL/Battery Power Probe (`stdlib/security/sovereign_realtime_shield_av.sapp`), and `f64buf_*` / `hpc_gemm` SIMD & `@gpu` SPIR-V dispatch. |
+| [Standalone AI Ecosystem (`pbAI` & `noophyon`)](https://github.com/PanosBiazis/pbai) | Standalone [`pbai`](https://github.com/PanosBiazis/pbai) and [`noophyon`](https://github.com/PanosBiazis/noophyon) repositories, plus Pure-PBLang `PBW2` BitNet `mul=0` loader (`stdlib/ai/sovereign_bitnet_checkpoint_loader.sapp`), `PBW1`/`PBW2` compression (`stdlib/ai/sovereign_noophyon_pbw_v8.sapp`, `stdlib/ai/sovereign_pbw_v2_nary_compress.sapp`), 64-lang synthetic data generator (`stdlib/data/sovereign_synthetic_data_generator.sapp`), and ONNX CPU inference. |
+| [Quantum & Scientific Providers](Quantum_providers.md) | Complete `MSC2020` symbolic CAS (`stdlib/mathematics.sapp`), CODATA Physics/SI/Chemistry (`stdlib/science/sovereign_physics_units_chem.sapp`), statevector/Clifford/QEC quantum simulator (`OpenQASM 3.0`, `Cirq`/`Qiskit` bridges, `stdlib/quantum_computing.sapp`), and DNA bioinformatics (`stdlib/bioinformatics_dna.sapp`). |
 
 ---
 

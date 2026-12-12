@@ -1,6 +1,6 @@
 /* ============================================================================
  * pblang_micro_vm.c — Sovereign Freestanding 8-bit / 16-bit / 32-bit Micro-VM
- * Version: 5.20.0
+ * Version: 5.21.0
  *
  * Zero-malloc, zero-FPU, in-place `.pbck` v1 bytecode interpreter engineered
  * for ultra-constrained 8-bit, 16-bit, and 32-bit microcontrollers & legacy OSes:
@@ -22,7 +22,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 
-#define PBMICRO_VERSION_STR "pblang-micro-vm 5.20.0 (8/16/32-bit freestanding PBCK v1 engine)"
+#define PBMICRO_VERSION_STR "pblang-micro-vm 5.21.0 (8/16/32-bit freestanding PBCK v1 engine)"
 
 #if defined(__AVR__)
 #include <avr/io.h>
@@ -253,7 +253,7 @@ static bool pbm_read_u8(const uint8_t *rom, uint32_t len, uint32_t *pos, uint8_t
 }
 
 static bool pbm_read_u32(const uint8_t *rom, uint32_t len, uint32_t *pos, uint32_t *out) {
-    if (*pos + 4u > len) return false;
+    if (*pos > len || 4u > len - *pos) return false;
     const uint8_t *p = rom + *pos;
     *out = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
     *pos += 4u;
@@ -275,7 +275,7 @@ static int32_t pbm_decode_f64_to_i32(const uint8_t b[8]) {
     return sign ? -(int32_t)mag : (int32_t)mag;
 }
 
-static uint8_t pbm_op_size(const uint8_t *rom, uint32_t len, uint32_t pos, uint32_t *out_arg) {
+static uint16_t pbm_op_size(const uint8_t *rom, uint32_t len, uint32_t pos, uint32_t *out_arg) {
     if (pos >= len) return 0;
     uint8_t op = rom[pos];
     *out_arg = 0;
@@ -302,17 +302,19 @@ static uint8_t pbm_op_size(const uint8_t *rom, uint32_t len, uint32_t pos, uint3
         case M_OP_SAFE_GET_ATTR: {
             uint32_t p = pos + 1u;
             if (!pbm_read_u32(rom, len, &p, out_arg)) return 0;
-            return 5;
+            return 5u;
         }
         case M_OP_CLOSURE: {
             uint32_t p = pos + 1u, n_caps = 0;
             if (!pbm_read_u32(rom, len, &p, out_arg)) return 0;
             if (!pbm_read_u32(rom, len, &p, &n_caps)) return 0;
-            if (p + n_caps * 5u > len) return 0;
-            return (uint8_t)(9u + n_caps * 5u);
+            if (n_caps > 4096u) return 0;
+            uint32_t cap_bytes = n_caps * 5u;
+            if (cap_bytes > len - p) return 0;
+            return (uint16_t)(9u + cap_bytes);
         }
         default:
-            return 1;
+            return 1u;
     }
 }
 
@@ -321,7 +323,7 @@ static uint32_t pbm_ins_index_to_byte(const PbMicroVM *vm, const PbMicroFunc *fn
     uint16_t i;
     for (i = 0; i < target_ins && i < fn->n_ins; i++) {
         uint32_t dummy = 0;
-        uint8_t sz = pbm_op_size(vm->rom, vm->rom_len, p, &dummy);
+        uint16_t sz = pbm_op_size(vm->rom, vm->rom_len, p, &dummy);
         if (sz == 0) break;
         p += sz;
     }
@@ -329,9 +331,10 @@ static uint32_t pbm_ins_index_to_byte(const PbMicroVM *vm, const PbMicroFunc *fn
 }
 
 /* ---- In-Place .pbck v1 Loader ---- */
-static bool pbm_parse_chunk(PbMicroVM *vm, uint32_t *pos, uint8_t arity, uint16_t *out_fid);
+static bool pbm_parse_chunk_ex(PbMicroVM *vm, uint32_t *pos, uint8_t arity, uint16_t *out_fid, uint8_t depth);
 
-static bool pbm_parse_const(PbMicroVM *vm, uint32_t *pos, PbMicroVal *out_val) {
+static bool pbm_parse_const(PbMicroVM *vm, uint32_t *pos, PbMicroVal *out_val, uint8_t depth) {
+    if (depth > 32u) { vm->err = "nest depth exceeded"; return false; }
     uint8_t tag = 0;
     if (!pbm_read_u8(vm->rom, vm->rom_len, pos, &tag)) return false;
     out_val->tag = MV_NIL;
@@ -339,7 +342,7 @@ static bool pbm_parse_const(PbMicroVM *vm, uint32_t *pos, PbMicroVal *out_val) {
     out_val->v = 0;
     switch (tag) {
         case 0: {
-            if (*pos + 8u > vm->rom_len) return false;
+            if (*pos > vm->rom_len || 8u > vm->rom_len - *pos) return false;
             out_val->tag = MV_INT;
             out_val->v = pbm_decode_f64_to_i32(vm->rom + *pos);
             *pos += 8u;
@@ -360,17 +363,18 @@ static bool pbm_parse_const(PbMicroVM *vm, uint32_t *pos, PbMicroVal *out_val) {
         case 6: {
             uint32_t slen = 0;
             if (!pbm_read_u32(vm->rom, vm->rom_len, pos, &slen)) return false;
-            if (*pos + slen > vm->rom_len) return false;
+            if (*pos > vm->rom_len || slen > vm->rom_len - *pos) return false;
             if (tag == 4) {
-                int32_t acc = 0, sgn = 1;
+                uint32_t acc = 0;
+                int sgn = 1;
                 uint32_t i = 0;
                 if (slen > 0 && vm->rom[*pos] == '-') { sgn = -1; i = 1; }
                 for (; i < slen; i++) {
                     uint8_t c = vm->rom[*pos + i];
-                    if (c >= '0' && c <= '9') acc = acc * 10 + (int32_t)(c - '0');
+                    if (c >= '0' && c <= '9') acc = acc * 10u + (uint32_t)(c - '0');
                 }
                 out_val->tag = MV_INT;
-                out_val->v = acc * sgn;
+                out_val->v = (sgn < 0) ? (int32_t)(0u - acc) : (int32_t)acc;
             } else {
                 out_val->tag = MV_STR_ROM;
                 out_val->v = (int32_t)(*pos);
@@ -387,15 +391,16 @@ static bool pbm_parse_const(PbMicroVM *vm, uint32_t *pos, PbMicroVal *out_val) {
             if (!pbm_read_u8(vm->rom, vm->rom_len, pos, &has_name)) return false;
             if (has_name) {
                 if (!pbm_read_u32(vm->rom, vm->rom_len, pos, &nlen)) return false;
-                if (*pos + nlen > vm->rom_len) return false;
+                if (*pos > vm->rom_len || nlen > vm->rom_len - *pos) return false;
                 *pos += nlen;
             }
             if (!pbm_read_u32(vm->rom, vm->rom_len, pos, &arity)) return false;
             if (!pbm_read_u32(vm->rom, vm->rom_len, pos, &min_arity)) return false;
             (void)min_arity;
             if (!pbm_read_u32(vm->rom, vm->rom_len, pos, &n_def)) return false;
+            if (n_def > 256u) return false;
             for (i = 0; i < n_def; i++) {
-                if (!pbm_parse_const(vm, pos, &dummy)) return false;
+                if (!pbm_parse_const(vm, pos, &dummy, (uint8_t)(depth + 1u))) return false;
             }
             if (!pbm_read_u8(vm->rom, vm->rom_len, pos, &is_vararg)) return false;
             (void)is_vararg;
@@ -403,10 +408,10 @@ static bool pbm_parse_const(PbMicroVM *vm, uint32_t *pos, PbMicroVal *out_val) {
             if (has_pt) {
                 uint32_t n_pt = 0;
                 if (!pbm_read_u32(vm->rom, vm->rom_len, pos, &n_pt)) return false;
-                if (*pos + n_pt > vm->rom_len) return false;
+                if (*pos > vm->rom_len || n_pt > vm->rom_len - *pos) return false;
                 *pos += n_pt;
             }
-            if (!pbm_parse_chunk(vm, pos, (uint8_t)arity, &child_fid)) return false;
+            if (!pbm_parse_chunk_ex(vm, pos, (uint8_t)arity, &child_fid, (uint8_t)(depth + 1u))) return false;
             out_val->tag = MV_FUNC;
             out_val->v = (int32_t)child_fid;
             return true;
@@ -416,51 +421,56 @@ static bool pbm_parse_const(PbMicroVM *vm, uint32_t *pos, PbMicroVal *out_val) {
     }
 }
 
-static bool pbm_parse_chunk(PbMicroVM *vm, uint32_t *pos, uint8_t arity, uint16_t *out_fid) {
+static bool pbm_parse_chunk_ex(PbMicroVM *vm, uint32_t *pos, uint8_t arity, uint16_t *out_fid, uint8_t depth) {
     uint32_t n_ins = 0, n_const = 0, n_spans = 0, i;
     uint8_t has_src = 0;
+    if (depth > 32u) { vm->err = "nest depth exceeded"; return false; }
     if (vm->n_funcs >= PBMICRO_MAX_FUNCS) { vm->err = "func table full"; return false; }
     uint16_t fid = vm->n_funcs++;
     PbMicroFunc *fn = &vm->funcs[fid];
 
     if (!pbm_read_u32(vm->rom, vm->rom_len, pos, &n_ins)) return false;
+    if (n_ins > 0xFFFFu) { vm->err = "too many instructions"; return false; }
     fn->code_off = *pos;
     fn->n_ins = (uint16_t)n_ins;
     fn->arity = arity;
     for (i = 0; i < n_ins; i++) {
         uint32_t arg = 0;
-        uint8_t sz = pbm_op_size(vm->rom, vm->rom_len, *pos, &arg);
+        uint16_t sz = pbm_op_size(vm->rom, vm->rom_len, *pos, &arg);
         if (sz == 0) { vm->err = "bad opcode"; return false; }
         *pos += sz;
     }
 
     if (!pbm_read_u32(vm->rom, vm->rom_len, pos, &n_const)) return false;
-    if (vm->n_consts + n_const > PBMICRO_MAX_CONSTS) { vm->err = "const table full"; return false; }
-    /* Temp parse into local or direct slot — note nested funcs also append to consts,
-     * so parse into temporary stack/buffer or reserve [const_base..const_base+n_const) FIRST! */
+    if (n_const > (uint32_t)(PBMICRO_MAX_CONSTS - vm->n_consts)) { vm->err = "const table full"; return false; }
+    /* Reserve [const_base..const_base+n_const) before nested functions append to consts */
     uint16_t cbase = vm->n_consts;
     vm->n_consts = (uint16_t)(vm->n_consts + n_const);
     fn->const_base = cbase;
     fn->n_const = (uint16_t)n_const;
     for (i = 0; i < n_const; i++) {
         PbMicroVal cv;
-        if (!pbm_parse_const(vm, pos, &cv)) return false;
+        if (!pbm_parse_const(vm, pos, &cv, (uint8_t)(depth + 1u))) return false;
         vm->consts[cbase + i] = cv;
     }
 
     if (!pbm_read_u32(vm->rom, vm->rom_len, pos, &n_spans)) return false;
-    if (*pos + n_spans * 8u > vm->rom_len) return false;
+    if (*pos > vm->rom_len || n_spans > (vm->rom_len - *pos) / 8u) return false;
     *pos += n_spans * 8u;
 
     if (!pbm_read_u8(vm->rom, vm->rom_len, pos, &has_src)) return false;
     if (has_src) {
         uint32_t slen = 0;
         if (!pbm_read_u32(vm->rom, vm->rom_len, pos, &slen)) return false;
-        if (*pos + slen > vm->rom_len) return false;
+        if (*pos > vm->rom_len || slen > vm->rom_len - *pos) return false;
         *pos += slen;
     }
     *out_fid = fid;
     return true;
+}
+
+static bool pbm_parse_chunk(PbMicroVM *vm, uint32_t *pos, uint8_t arity, uint16_t *out_fid) {
+    return pbm_parse_chunk_ex(vm, pos, arity, out_fid, 0u);
 }
 
 /* ---- String & Global Helpers ---- */
@@ -564,14 +574,17 @@ bool pbmicro_load_and_run(PbMicroVM *vm, const uint8_t *pbck, uint32_t pbck_len)
             vm->stack[vm->sp++] = nilv;
             continue;
         }
+        if (fr->ip_byte >= vm->rom_len) { vm->err = "ip out of bounds"; return false; }
         uint8_t op = vm->rom[fr->ip_byte];
         uint32_t arg = 0;
-        uint8_t sz = pbm_op_size(vm->rom, vm->rom_len, fr->ip_byte, &arg);
+        uint16_t sz = pbm_op_size(vm->rom, vm->rom_len, fr->ip_byte, &arg);
+        if (sz == 0) { vm->err = "truncated instruction"; return false; }
         fr->ip_byte += sz;
         fr->ip_ins++;
 
         switch (op) {
             case M_OP_CONSTANT:
+                if (arg >= fn->n_const) { vm->err = "const index out of bounds"; return false; }
                 if (vm->sp >= PBMICRO_STACK_MAX) { vm->err = "stack overflow"; return false; }
                 vm->stack[vm->sp++] = vm->consts[fn->const_base + (uint16_t)arg];
                 break;
@@ -584,28 +597,41 @@ bool pbmicro_load_and_run(PbMicroVM *vm, const uint8_t *pbck, uint32_t pbck_len)
                 vm->sp++;
                 break;
             case M_OP_PRINT: {
+                if (vm->sp == 0) { vm->err = "stack underflow"; return false; }
                 PbMicroVal v = vm->stack[--vm->sp];
                 pbm_print_val(vm, v);
                 pbm_putc('\n');
                 break;
             }
             case M_OP_GET_LOCAL: {
-                uint16_t slot = (uint16_t)(fr->base_slot + 1u + (uint16_t)arg);
                 if (vm->sp >= PBMICRO_STACK_MAX) { vm->err = "stack overflow"; return false; }
+                if (arg >= PBMICRO_STACK_MAX || (uint32_t)fr->base_slot + 1u + arg >= PBMICRO_STACK_MAX) {
+                    vm->err = "local slot out of bounds";
+                    return false;
+                }
+                uint16_t slot = (uint16_t)(fr->base_slot + 1u + (uint16_t)arg);
                 PbMicroVal lv = (slot < vm->sp) ? vm->stack[slot] : nilv;
                 vm->stack[vm->sp++] = lv;
                 break;
             }
             case M_OP_SET_LOCAL: {
+                if (vm->sp == 0) { vm->err = "stack underflow"; return false; }
+                if (arg >= PBMICRO_STACK_MAX || (uint32_t)fr->base_slot + 1u + arg >= PBMICRO_STACK_MAX) {
+                    vm->err = "local slot out of bounds";
+                    return false;
+                }
                 PbMicroVal lv = vm->stack[--vm->sp];
                 uint16_t slot = (uint16_t)(fr->base_slot + 1u + (uint16_t)arg);
-                while (vm->sp <= slot && vm->sp < PBMICRO_STACK_MAX) vm->stack[vm->sp++] = nilv;
+                while (vm->sp <= slot) vm->stack[vm->sp++] = nilv;
                 vm->stack[slot] = lv;
                 break;
             }
             case M_OP_DEFINE_GLOBAL:
             case M_OP_SET_GLOBAL: {
+                if (arg >= fn->n_const) { vm->err = "const index out of bounds"; return false; }
+                if (vm->sp == 0) { vm->err = "stack underflow"; return false; }
                 PbMicroVal name_c = vm->consts[fn->const_base + (uint16_t)arg];
+                if (name_c.tag != MV_STR_ROM) { vm->err = "global name not string"; return false; }
                 PbMicroVal val = vm->stack[--vm->sp];
                 const uint8_t *nm = vm->rom + (uint32_t)name_c.v;
                 uint16_t nl = name_c.aux;
@@ -628,7 +654,9 @@ bool pbmicro_load_and_run(PbMicroVM *vm, const uint8_t *pbck, uint32_t pbck_len)
                 break;
             }
             case M_OP_GET_GLOBAL: {
+                if (arg >= fn->n_const) { vm->err = "const index out of bounds"; return false; }
                 PbMicroVal name_c = vm->consts[fn->const_base + (uint16_t)arg];
+                if (name_c.tag != MV_STR_ROM) { vm->err = "global name not string"; return false; }
                 const uint8_t *nm = vm->rom + (uint32_t)name_c.v;
                 uint16_t nl = name_c.aux;
                 PbMicroVal out = nilv;
@@ -651,12 +679,14 @@ bool pbmicro_load_and_run(PbMicroVM *vm, const uint8_t *pbck, uint32_t pbck_len)
                 break;
             }
             case M_OP_CLOSURE: {
+                if (arg >= fn->n_const) { vm->err = "const index out of bounds"; return false; }
                 PbMicroVal fn_c = vm->consts[fn->const_base + (uint16_t)arg];
                 if (vm->sp >= PBMICRO_STACK_MAX) { vm->err = "stack overflow"; return false; }
                 vm->stack[vm->sp++] = fn_c;
                 break;
             }
             case M_OP_ADD: {
+                if (vm->sp < 2u) { vm->err = "stack underflow"; return false; }
                 PbMicroVal b = vm->stack[--vm->sp];
                 PbMicroVal a = vm->stack[--vm->sp];
                 if (a.tag == MV_INT && b.tag == MV_INT) {
@@ -683,12 +713,14 @@ bool pbmicro_load_and_run(PbMicroVM *vm, const uint8_t *pbck, uint32_t pbck_len)
             case M_OP_MUL:
             case M_OP_DIV:
             case M_OP_MOD: {
+                if (vm->sp < 2u) { vm->err = "stack underflow"; return false; }
                 PbMicroVal b = vm->stack[--vm->sp];
                 PbMicroVal a = vm->stack[--vm->sp];
                 int32_t rv = 0;
                 if (op == M_OP_SUB) rv = (int32_t)((uint32_t)a.v - (uint32_t)b.v);
                 else if (op == M_OP_MUL) rv = (int32_t)((uint32_t)a.v * (uint32_t)b.v);
                 else if (b.v == 0) { vm->err = "division by zero"; return false; }
+                else if (a.v == (-2147483647 - 1) && b.v == -1) rv = (op == M_OP_DIV) ? (-2147483647 - 1) : 0;
                 else if (op == M_OP_DIV) rv = a.v / b.v;
                 else rv = a.v % b.v;
                 PbMicroVal r = { MV_INT, 0, rv };
@@ -696,15 +728,18 @@ bool pbmicro_load_and_run(PbMicroVM *vm, const uint8_t *pbck, uint32_t pbck_len)
                 break;
             }
             case M_OP_NEGATE:
-                vm->stack[vm->sp - 1].v = -vm->stack[vm->sp - 1].v;
+                if (vm->sp == 0) { vm->err = "stack underflow"; return false; }
+                vm->stack[vm->sp - 1].v = (int32_t)(0u - (uint32_t)vm->stack[vm->sp - 1].v);
                 break;
             case M_OP_NOT: {
+                if (vm->sp == 0) { vm->err = "stack underflow"; return false; }
                 PbMicroVal v = vm->stack[vm->sp - 1];
                 PbMicroVal r = { MV_BOOL, 0, pbm_truthy(v) ? 0 : 1 };
                 vm->stack[vm->sp - 1] = r;
                 break;
             }
             case M_OP_IS_NIL: {
+                if (vm->sp == 0) { vm->err = "stack underflow"; return false; }
                 PbMicroVal v = vm->stack[vm->sp - 1];
                 PbMicroVal r = { MV_BOOL, 0, v.tag == MV_NIL ? 1 : 0 };
                 vm->stack[vm->sp - 1] = r;
@@ -712,6 +747,7 @@ bool pbmicro_load_and_run(PbMicroVM *vm, const uint8_t *pbck, uint32_t pbck_len)
             }
             case M_OP_EQ:
             case M_OP_NOT_EQ: {
+                if (vm->sp < 2u) { vm->err = "stack underflow"; return false; }
                 PbMicroVal b = vm->stack[--vm->sp];
                 PbMicroVal a = vm->stack[--vm->sp];
                 bool eq = false;
@@ -732,6 +768,7 @@ bool pbmicro_load_and_run(PbMicroVM *vm, const uint8_t *pbck, uint32_t pbck_len)
             case M_OP_LE:
             case M_OP_GT:
             case M_OP_GE: {
+                if (vm->sp < 2u) { vm->err = "stack underflow"; return false; }
                 PbMicroVal b = vm->stack[--vm->sp];
                 PbMicroVal a = vm->stack[--vm->sp];
                 bool cmp = false;
@@ -744,23 +781,32 @@ bool pbmicro_load_and_run(PbMicroVM *vm, const uint8_t *pbck, uint32_t pbck_len)
                 break;
             }
             case M_OP_JUMP:
+                if (arg > fn->n_ins) { vm->err = "jump out of bounds"; return false; }
                 fr->ip_ins = (uint16_t)arg;
                 fr->ip_byte = pbm_ins_index_to_byte(vm, fn, fr->ip_ins);
                 break;
             case M_OP_JUMP_IF_FALSE:
+                if (vm->sp == 0) { vm->err = "stack underflow"; return false; }
                 if (!pbm_truthy(vm->stack[vm->sp - 1])) {
+                    if (arg > fn->n_ins) { vm->err = "jump out of bounds"; return false; }
                     fr->ip_ins = (uint16_t)arg;
                     fr->ip_byte = pbm_ins_index_to_byte(vm, fn, fr->ip_ins);
                 }
                 break;
             case M_OP_JUMP_IF_TRUE:
+                if (vm->sp == 0) { vm->err = "stack underflow"; return false; }
                 if (pbm_truthy(vm->stack[vm->sp - 1])) {
+                    if (arg > fn->n_ins) { vm->err = "jump out of bounds"; return false; }
                     fr->ip_ins = (uint16_t)arg;
                     fr->ip_byte = pbm_ins_index_to_byte(vm, fn, fr->ip_ins);
                 }
                 break;
             case M_OP_CALL:
             case M_OP_TAIL_CALL: {
+                if (arg >= PBMICRO_STACK_MAX || (uint32_t)vm->sp < arg + 1u) {
+                    vm->err = "call stack underflow";
+                    return false;
+                }
                 uint16_t argc = (uint16_t)arg;
                 uint16_t callee_slot = (uint16_t)(vm->sp - argc - 1u);
                 PbMicroVal callee = vm->stack[callee_slot];
@@ -784,7 +830,7 @@ bool pbmicro_load_and_run(PbMicroVM *vm, const uint8_t *pbck, uint32_t pbck_len)
                             break;
                         case MBI_ABS:
                             res.tag = MV_INT;
-                            res.v = (argc >= 1 && av[0].v < 0) ? -av[0].v : (argc >= 1 ? av[0].v : 0);
+                            res.v = (argc >= 1 && av[0].v < 0) ? (int32_t)(0u - (uint32_t)av[0].v) : (argc >= 1 ? av[0].v : 0);
                             break;
                         case MBI_MIN:
                             res.tag = MV_INT;
@@ -808,6 +854,10 @@ bool pbmicro_load_and_run(PbMicroVM *vm, const uint8_t *pbck, uint32_t pbck_len)
                     vm->sp = callee_slot;
                     vm->stack[vm->sp++] = res;
                 } else if (callee.tag == MV_FUNC) {
+                    if (callee.v < 0 || (uint32_t)callee.v >= vm->n_funcs) {
+                        vm->err = "func index out of bounds";
+                        return false;
+                    }
                     uint16_t fid = (uint16_t)callee.v;
                     if (vm->fp >= PBMICRO_FRAMES_MAX) { vm->err = "call depth overflow"; return false; }
                     PbMicroFrame *nf = &vm->frames[vm->fp++];

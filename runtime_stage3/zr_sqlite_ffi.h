@@ -1194,7 +1194,17 @@ static bool bi_ffi_struct_pack(PbVM *vm, int argc, PbValue *argv, PbValue *out) 
         size_t count = 0;
         bool has_count = false;
         while (fmt[fi] >= '0' && fmt[fi] <= '9') {
+            if (count > (size_t)(16u * 1024u * 1024u)) {
+                zr_buf_free(&buf);
+                vm_raise(vm, "ffi_struct_pack(): repeat count exceeds maximum (16777216)");
+                return false;
+            }
             count = count * 10 + (size_t)(fmt[fi] - '0');
+            if (count > (size_t)(16u * 1024u * 1024u)) {
+                zr_buf_free(&buf);
+                vm_raise(vm, "ffi_struct_pack(): repeat count exceeds maximum (16777216)");
+                return false;
+            }
             has_count = true;
             fi++;
         }
@@ -1334,7 +1344,17 @@ static bool bi_ffi_struct_unpack(PbVM *vm, int argc, PbValue *argv, PbValue *out
         size_t count = 0;
         bool has_count = false;
         while (fmt[fi] >= '0' && fmt[fi] <= '9') {
+            if (count > (size_t)(16u * 1024u * 1024u)) {
+                free(owned); vm_temp_pop(vm, 1);
+                vm_raise(vm, "ffi_struct_unpack(): repeat count exceeds maximum (16777216)");
+                return false;
+            }
             count = count * 10 + (size_t)(fmt[fi] - '0');
+            if (count > (size_t)(16u * 1024u * 1024u)) {
+                free(owned); vm_temp_pop(vm, 1);
+                vm_raise(vm, "ffi_struct_unpack(): repeat count exceeds maximum (16777216)");
+                return false;
+            }
             has_count = true;
             fi++;
         }
@@ -1343,12 +1363,12 @@ static bool bi_ffi_struct_unpack(PbVM *vm, int argc, PbValue *argv, PbValue *out
         if (!code) break;
 
         if (code == 'x') {
-            if (pos + count > slen) { free(owned); vm_temp_pop(vm, 1); vm_raise(vm, "ffi_struct_unpack(): buffer too short"); return false; }
+            if (count > slen - pos) { free(owned); vm_temp_pop(vm, 1); vm_raise(vm, "ffi_struct_unpack(): buffer too short"); return false; }
             pos += count;
             continue;
         }
         if (code == 's') {
-            if (pos + count > slen) { free(owned); vm_temp_pop(vm, 1); vm_raise(vm, "ffi_struct_unpack(): buffer too short for '%zus'", count); return false; }
+            if (count > slen - pos) { free(owned); vm_temp_pop(vm, 1); vm_raise(vm, "ffi_struct_unpack(): buffer too short for '%zus'", count); return false; }
             size_t actual = count;
             while (actual > 0 && src[pos + actual - 1] == 0) actual--;
             PbValue sv = val_obj(vm_new_str(vm, (const char *)(src + pos), actual));
@@ -1375,9 +1395,17 @@ static bool bi_ffi_struct_unpack(PbVM *vm, int argc, PbValue *argv, PbValue *out
 
         for (size_t k = 0; k < count; k++) {
             if (natural_align && fsz > 1) {
-                while ((pos % fsz) != 0) pos++;
+                while ((pos % fsz) != 0) {
+                    if (pos >= slen) {
+                        free(owned);
+                        vm_temp_pop(vm, 1);
+                        vm_raise(vm, "ffi_struct_unpack(): buffer too short at alignment byte %zu", pos);
+                        return false;
+                    }
+                    pos++;
+                }
             }
-            if (pos + fsz > slen) {
+            if (fsz > slen - pos) {
                 free(owned);
                 vm_temp_pop(vm, 1);
                 vm_raise(vm, "ffi_struct_unpack(): buffer too short at byte %zu", pos);

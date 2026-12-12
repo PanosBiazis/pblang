@@ -1,8 +1,8 @@
-// PBLang VS Code Extension v4.2.0
-// Connects VS Code to the pure-PBLang v4.2.0 Multi-File Workspace LSP (JSON-RPC 2.0 LSP 3.17)
+// PBLang VS Code Extension v5.21.0
+// Connects VS Code to the pure-PBLang Multi-File Workspace LSP (JSON-RPC 2.0 LSP 3.17)
 // with cross-file go-to-definition, workspace rename & references, signatureHelp with
-// requires/ensures contracts, 9D SI/Currency & SQL/exhaustive inlayHints, coverage reporting,
-// and coverage-guided shrinking property fuzzing.
+// requires/ensures contracts, 9D SI/Currency & SQL/exhaustive inlayHints, strict linting,
+// hardware diagnostics, speed benchmarks, flow guide, coverage reporting, and fuzzing.
 
 import * as fs from 'fs';
 import * as path from 'path';
@@ -16,7 +16,21 @@ import {
 
 let client: LanguageClient | undefined;
 
-function resolveWorkspaceDevtoolsScript(scriptRelPath: string): string | undefined {
+/**
+ * Safely double-quote a path or executable string for terminal invocation,
+ * escaping backslashes, double quotes, dollar signs, and backticks to prevent
+ * shell injection or expansion hazards on user file paths or serverPath.
+ */
+function shellQuote(value: string): string {
+    const escaped = value
+        .replace(/\\/g, '\\\\')
+        .replace(/"/g, '\\"')
+        .replace(/\$/g, '\\$')
+        .replace(/`/g, '\\`');
+    return `"${escaped}"`;
+}
+
+function resolveWorkspaceScript(scriptRelPath: string): string | undefined {
     const folders = vscode.workspace.workspaceFolders;
     if (folders) {
         for (const folder of folders) {
@@ -39,7 +53,7 @@ export function activate(context: vscode.ExtensionContext): void {
     const useWorkspaceV42: boolean = config.get<boolean>('lsp.useWorkspaceServerV42', true);
 
     const workspaceLspScript = useWorkspaceV42
-        ? resolveWorkspaceDevtoolsScript(path.join('stdlib', 'devtools', 'workspace_lsp_v42.sapp'))
+        ? resolveWorkspaceScript(path.join('stdlib', 'devtools', 'workspace_lsp_v42.sapp'))
         : undefined;
 
     const lspArgs: string[] = workspaceLspScript
@@ -113,17 +127,20 @@ export function activate(context: vscode.ExtensionContext): void {
 
     client = new LanguageClient(
         'pblang',
-        'PBLang 4.2.0 Workspace Language Server',
+        'PBLang 5.21.0 Workspace Language Server',
         serverOptions,
         clientOptions
     );
 
     const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
-    statusBar.text = '$(verified) PBLang 4.2 LSP+SQL+SI';
-    statusBar.tooltip = 'PBLang 4.2.0 Workspace LSP: Multi-File Refactoring, Algebraic/Trait/SQL Verifier, 9D SI/EUR Units & CAD Contracts';
+    statusBar.text = '$(verified) PBLang 5.21 LSP+SQL+SI';
+    statusBar.tooltip =
+        'PBLang 5.21.0 Workspace LSP: Multi-File Refactoring, Algebraic/Trait/SQL Verifier, 9D SI/EUR Units & CAD Contracts';
     statusBar.command = 'pblang.check';
     statusBar.show();
     context.subscriptions.push(statusBar);
+
+    const quotedServer = shellQuote(serverPath);
 
     // Command: Run current file
     context.subscriptions.push(
@@ -136,7 +153,7 @@ export function activate(context: vscode.ExtensionContext): void {
             const filePath = editor.document.uri.fsPath;
             const terminal = vscode.window.createTerminal('PBLang Run');
             terminal.show();
-            terminal.sendText(`${serverPath} run "${filePath}"`);
+            terminal.sendText(`${quotedServer} run ${shellQuote(filePath)}`);
         })
     );
 
@@ -149,10 +166,25 @@ export function activate(context: vscode.ExtensionContext): void {
                 return;
             }
             const filePath = editor.document.uri.fsPath;
-            const strictFlag = strictMode ? '--strict' : '';
+            const strictFlag = strictMode ? '--strict ' : '';
             const terminal = vscode.window.createTerminal('PBLang Check');
             terminal.show();
-            terminal.sendText(`${serverPath} check ${strictFlag} "${filePath}"`);
+            terminal.sendText(`${quotedServer} check ${strictFlag}${shellQuote(filePath)}`);
+        })
+    );
+
+    // Command: Strict Pure-PBLang Linter (tools/pblint.sapp)
+    context.subscriptions.push(
+        vscode.commands.registerCommand('pblang.lint', () => {
+            const editor = vscode.window.activeTextEditor;
+            if (!editor) {
+                vscode.window.showErrorMessage('No active PBLang editor');
+                return;
+            }
+            const filePath = editor.document.uri.fsPath;
+            const terminal = vscode.window.createTerminal('PBLang Lint');
+            terminal.show();
+            terminal.sendText(`${quotedServer} lint ${shellQuote(filePath)}`);
         })
     );
 
@@ -179,16 +211,47 @@ export function activate(context: vscode.ExtensionContext): void {
             const filePath = editor.document.uri.fsPath;
             const terminal = vscode.window.createTerminal('PBLang Docgen');
             terminal.show();
-            terminal.sendText(`${serverPath} doc "${filePath}"`);
+            terminal.sendText(`${quotedServer} doc ${shellQuote(filePath)}`);
         })
     );
 
     // Command: Open Interactive PBLang REPL
     context.subscriptions.push(
         vscode.commands.registerCommand('pblang.repl', () => {
-            const terminal = vscode.window.createTerminal('PBLang 4.2 REPL');
+            const terminal = vscode.window.createTerminal('PBLang 5.21 REPL');
             terminal.show();
-            terminal.sendText(`${serverPath} repl`);
+            terminal.sendText(`${quotedServer} repl`);
+        })
+    );
+
+    // Command: Pure-PBLang Runtime & Hardware Diagnostics (pbdoctor)
+    context.subscriptions.push(
+        vscode.commands.registerCommand('pblang.doctor', () => {
+            const terminal = vscode.window.createTerminal('PBLang Doctor');
+            terminal.show();
+            terminal.sendText(`${quotedServer} doctor --json`);
+        })
+    );
+
+    // Command: Hardware-Near-Peak Speed Profiler (tools/pbperf.sapp)
+    context.subscriptions.push(
+        vscode.commands.registerCommand('pblang.perf', () => {
+            const perfScript =
+                resolveWorkspaceScript(path.join('tools', 'pbperf.sapp')) || 'tools/pbperf.sapp';
+            const terminal = vscode.window.createTerminal('PBLang Perf');
+            terminal.show();
+            terminal.sendText(`${quotedServer} run ${shellQuote(perfScript)} -- bench --quick`);
+        })
+    );
+
+    // Command: Human-First Flow Guide (tools/pbflow.sapp)
+    context.subscriptions.push(
+        vscode.commands.registerCommand('pblang.flow', () => {
+            const flowScript =
+                resolveWorkspaceScript(path.join('tools', 'pbflow.sapp')) || 'tools/pbflow.sapp';
+            const terminal = vscode.window.createTerminal('PBLang Flow');
+            terminal.show();
+            terminal.sendText(`${quotedServer} run ${shellQuote(flowScript)} -- guide`);
         })
     );
 
@@ -202,11 +265,13 @@ export function activate(context: vscode.ExtensionContext): void {
             }
             const filePath = editor.document.uri.fsPath;
             const covScript =
-                resolveWorkspaceDevtoolsScript(path.join('stdlib', 'devtools', 'coverage_and_fuzzer.sapp')) ||
+                resolveWorkspaceScript(path.join('stdlib', 'devtools', 'coverage_and_fuzzer.sapp')) ||
                 'stdlib/devtools/coverage_and_fuzzer.sapp';
             const terminal = vscode.window.createTerminal('PBLang Coverage');
             terminal.show();
-            terminal.sendText(`${serverPath} run "${covScript}" --allow-all -- --coverage-cli "${filePath}"`);
+            terminal.sendText(
+                `${quotedServer} run ${shellQuote(covScript)} --allow-all -- --coverage-cli ${shellQuote(filePath)}`
+            );
         })
     );
 
@@ -220,11 +285,13 @@ export function activate(context: vscode.ExtensionContext): void {
             }
             const filePath = editor.document.uri.fsPath;
             const fuzzScript =
-                resolveWorkspaceDevtoolsScript(path.join('stdlib', 'devtools', 'coverage_and_fuzzer.sapp')) ||
+                resolveWorkspaceScript(path.join('stdlib', 'devtools', 'coverage_and_fuzzer.sapp')) ||
                 'stdlib/devtools/coverage_and_fuzzer.sapp';
             const terminal = vscode.window.createTerminal('PBLang Fuzzer');
             terminal.show();
-            terminal.sendText(`${serverPath} run "${fuzzScript}" --allow-all -- --fuzz-cli "${filePath}"`);
+            terminal.sendText(
+                `${quotedServer} run ${shellQuote(fuzzScript)} --allow-all -- --fuzz-cli ${shellQuote(filePath)}`
+            );
         })
     );
 

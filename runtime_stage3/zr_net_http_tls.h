@@ -1223,6 +1223,14 @@ static void zr_http_pool_release(const char *host, uint16_t port, bool is_https,
     zr_mutex_unlock(&g_zr_net_mtx);
 }
 
+static inline bool zr_http_has_crlf(const char *s) {
+    if (!s) return false;
+    for (; *s; s++) {
+        if (*s == '\r' || *s == '\n') return true;
+    }
+    return false;
+}
+
 static inline bool zr_decode_chunked_body(const uint8_t *in, size_t in_len, ZrBuf *out) {
     size_t pos = 0;
     while (pos < in_len) {
@@ -1230,21 +1238,24 @@ static inline bool zr_decode_chunked_body(const uint8_t *in, size_t in_len, ZrBu
         while (line_end + 1 < in_len && !(in[line_end] == '\r' && in[line_end + 1] == '\n')) line_end++;
         if (line_end + 1 >= in_len) break;
         size_t chunk_sz = 0;
+        bool hex_overflow = false;
         for (size_t i = pos; i < line_end; i++) {
             if (in[i] == ';' || in[i] == ' ' || in[i] == '\t') break;
             int nib = zr_hex_nibble((char)in[i]);
             if (nib < 0) break;
+            if (chunk_sz > (SIZE_MAX >> 4)) { hex_overflow = true; break; }
             chunk_sz = (chunk_sz << 4) | (size_t)nib;
         }
+        if (hex_overflow) return false;
         pos = line_end + 2;
         if (chunk_sz == 0) break;
-        if (pos + chunk_sz > in_len) {
+        if (chunk_sz > in_len - pos) {
             zr_buf_append(out, in + pos, in_len - pos);
             break;
         }
         zr_buf_append(out, in + pos, chunk_sz);
         pos += chunk_sz;
-        if (pos + 2 <= in_len && in[pos] == '\r' && in[pos + 1] == '\n') pos += 2;
+        if (in_len - pos >= 2 && in[pos] == '\r' && in[pos + 1] == '\n') pos += 2;
     }
     return true;
 }
@@ -1474,6 +1485,7 @@ static bool zr_http_read_response_on_entry(PbVM *vm, ZrNetEntry *e, const char *
                 if (ch == ';' || ch == ' ' || ch == '\t') break;
                 int nib = zr_hex_nibble(ch);
                 if (nib < 0) { hex_ok = false; break; }
+                if (chunk_sz > (SIZE_MAX >> 4)) { hex_ok = false; break; }
                 hex_ok = true;
                 chunk_sz = (chunk_sz << 4) | (size_t)nib;
             }
@@ -1617,6 +1629,16 @@ static bool zr_http_exchange(PbVM *vm, const char *method, const char *url,
     if (!zr_parse_url(url, &is_https, host, &port, path)) {
         vm_raise(vm, "http request: invalid URL '%s'", url);
         return false;
+    }
+    if (zr_http_has_crlf(method) || zr_http_has_crlf(host) || zr_http_has_crlf(path)) {
+        vm_raise(vm, "http request: forbidden CR/LF in request method, host, or path");
+        return false;
+    }
+    for (size_t i = 0; i < nhdrs; i++) {
+        if (zr_http_has_crlf(hdr_keys[i]) || zr_http_has_crlf(hdr_vals[i])) {
+            vm_raise(vm, "http request: forbidden CR/LF in HTTP header");
+            return false;
+        }
     }
 
     ZrHttpStreamSink default_sink;
@@ -1829,7 +1851,7 @@ static bool zr_http_exchange(PbVM *vm, const char *method, const char *url,
 
         if (!sink->has_cb && redirect_loc[0] != '\0' &&
             (status_code == 301 || status_code == 302 || status_code == 303 || status_code == 307 || status_code == 308)) {
-            char next_url[2560];
+            char next_url[4096];
             if (strncmp(redirect_loc, "http://", 7) == 0 || strncmp(redirect_loc, "https://", 8) == 0) {
                 snprintf(next_url, sizeof(next_url), "%s", redirect_loc);
             } else {
@@ -1846,12 +1868,46 @@ static bool zr_http_exchange(PbVM *vm, const char *method, const char *url,
                     for (size_t bi = 0; bi < out_headers->bcap; bi++) out_headers->buckets[bi] = -1;
                 }
             }
-            return zr_http_exchange(vm, (status_code == 303) ? "GET" : method, next_url,
-                                    hdr_keys, hdr_vals, nhdrs,
-                                    (status_code == 303) ? NULL : body,
-                                    (status_code == 303) ? 0 : body_len,
-                                    resp_body, out_headers, opt_sink,
-                                    redirect_depth + 1, raise_on_http_error, out_status);
+            bool next_https = false;
+            char next_host[512], next_path[2048];
+            uint16_t next_port = 80;
+            bool same_origin = zr_parse_url(next_url, &next_https, next_host, &next_port, next_path) &&
+                               (next_https == is_https) &&
+                               (next_port == port) &&
+                               zr_ieq_str(next_host, host);
+            const char **redir_keys = hdr_keys;
+            const char **redir_vals = hdr_vals;
+            size_t redir_nhdrs = nhdrs;
+            const char **filt_keys = NULL;
+            const char **filt_vals = NULL;
+            if (!same_origin && nhdrs > 0) {
+                filt_keys = (const char **)zr_xmalloc(nhdrs * sizeof(const char *));
+                filt_vals = (const char **)zr_xmalloc(nhdrs * sizeof(const char *));
+                size_t fn = 0;
+                for (size_t hi = 0; hi < nhdrs; hi++) {
+                    if (hdr_keys[hi] &&
+                        (zr_ieq_str(hdr_keys[hi], "Authorization") ||
+                         zr_ieq_str(hdr_keys[hi], "Proxy-Authorization") ||
+                         zr_ieq_str(hdr_keys[hi], "Cookie"))) {
+                        continue;
+                    }
+                    filt_keys[fn] = hdr_keys[hi];
+                    filt_vals[fn] = hdr_vals[hi];
+                    fn++;
+                }
+                redir_keys = filt_keys;
+                redir_vals = filt_vals;
+                redir_nhdrs = fn;
+            }
+            bool r_ok = zr_http_exchange(vm, (status_code == 303) ? "GET" : method, next_url,
+                                         redir_keys, redir_vals, redir_nhdrs,
+                                         (status_code == 303) ? NULL : body,
+                                         (status_code == 303) ? 0 : body_len,
+                                         resp_body, out_headers, opt_sink,
+                                         redirect_depth + 1, raise_on_http_error, out_status);
+            free(filt_keys);
+            free(filt_vals);
+            return r_ok;
         }
 
         if (raise_on_http_error && status_code >= 400) {
@@ -2502,6 +2558,23 @@ static bool bi_http_upload_multipart(PbVM *vm, int argc, PbValue *argv, PbValue 
             for (size_t k = 0; k < nf; k++) { if (fspecs[k].fp) fclose(fspecs[k].fp); zr_buf_free(&fspecs[k].part_hdr); }
             free(fspecs); free(hk); free(hv); zr_buf_free(&fields_buf);
             vm_raise(vm, "http_upload_multipart(): %s", err);
+            return false;
+        }
+    }
+
+    if (zr_http_has_crlf(host) || zr_http_has_crlf(path)) {
+        for (size_t k = 0; k < nf; k++) { if (fspecs[k].fp) fclose(fspecs[k].fp); zr_buf_free(&fspecs[k].part_hdr); }
+        free(fspecs); free(hk); free(hv); zr_buf_free(&fields_buf);
+        zr_net_destroy_entry(&tmp_e);
+        vm_raise(vm, "http_upload_multipart(): forbidden CR/LF in host or path");
+        return false;
+    }
+    for (size_t i = 0; i < nh; i++) {
+        if (zr_http_has_crlf(hk[i]) || zr_http_has_crlf(hv[i])) {
+            for (size_t k = 0; k < nf; k++) { if (fspecs[k].fp) fclose(fspecs[k].fp); zr_buf_free(&fspecs[k].part_hdr); }
+            free(fspecs); free(hk); free(hv); zr_buf_free(&fields_buf);
+            zr_net_destroy_entry(&tmp_e);
+            vm_raise(vm, "http_upload_multipart(): forbidden CR/LF in HTTP header");
             return false;
         }
     }
@@ -3216,23 +3289,24 @@ static bool bi_ws_parse_frame(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     if (len_code <= 125) {
         payload_len = len_code;
     } else if (len_code == 126) {
-        if (ncodes < idx + 2) { free(codes); vm_raise(vm, "ws_parse_frame(): short 16-bit length"); return false; }
+        if (ncodes - idx < 2) { free(codes); vm_raise(vm, "ws_parse_frame(): short 16-bit length"); return false; }
         payload_len = ((size_t)codes[idx] << 8) | (size_t)codes[idx + 1];
         idx += 2;
     } else {
-        if (ncodes < idx + 8) { free(codes); vm_raise(vm, "ws_parse_frame(): short 64-bit length"); return false; }
+        if (ncodes - idx < 8) { free(codes); vm_raise(vm, "ws_parse_frame(): short 64-bit length"); return false; }
         uint64_t n64 = 0;
-        for (int i = 0; i < 8; i++) n64 = (n64 << 8) | (uint64_t)codes[idx + i];
+        for (int i = 0; i < 8; i++) n64 = (n64 << 8) | (uint64_t)(codes[idx + i] & 0xFFu);
         idx += 8;
+        if (n64 > (uint64_t)(ncodes - idx)) { free(codes); vm_raise(vm, "ws_parse_frame(): truncated payload"); return false; }
         payload_len = (size_t)n64;
     }
     uint8_t mask_key[4] = {0, 0, 0, 0};
     if (masked) {
-        if (ncodes < idx + 4) { free(codes); vm_raise(vm, "ws_parse_frame(): missing mask key"); return false; }
+        if (ncodes - idx < 4) { free(codes); vm_raise(vm, "ws_parse_frame(): missing mask key"); return false; }
         for (int i = 0; i < 4; i++) mask_key[i] = (uint8_t)codes[idx + i];
         idx += 4;
     }
-    if (ncodes < idx + payload_len) { free(codes); vm_raise(vm, "ws_parse_frame(): truncated payload"); return false; }
+    if (payload_len > ncodes - idx) { free(codes); vm_raise(vm, "ws_parse_frame(): truncated payload"); return false; }
 
     ZrBuf pb;
     zr_buf_init(&pb);

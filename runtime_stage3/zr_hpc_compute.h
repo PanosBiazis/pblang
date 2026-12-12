@@ -146,7 +146,20 @@ static int zr_hpc_detect_simd_level(const char **out_name) {
 
 #define ZR_HPC_MAX_THREADS 64
 
+#ifndef ZR_HPC_TASK_FN_DEFINED
+#define ZR_HPC_TASK_FN_DEFINED 1
 typedef void (*ZrHpcTaskFn)(int tid, int num_threads, void *ctx);
+#endif
+
+static int zr_hpc_env_workers_cap(void) {
+    const char *env = getenv("PBLANG_WORKERS");
+    if (!env || !env[0]) return 0;
+    char *endp = NULL;
+    long v = strtol(env, &endp, 10);
+    if (endp == env || v < 1) return 0;
+    if (v > ZR_HPC_MAX_THREADS) v = ZR_HPC_MAX_THREADS;
+    return (int)v;
+}
 
 typedef struct {
     bool        inited;
@@ -216,6 +229,8 @@ static void zr_hpc_pool_init_impl(void) {
     zr_cond_init(&p->done_cv);
 
     int hw = zr_hpc_detect_cpu_threads();
+    int env_w = zr_hpc_env_workers_cap();
+    if (env_w > 0) hw = env_w;
     if (hw < 1) hw = 1;
     if (hw > ZR_HPC_MAX_THREADS) hw = ZR_HPC_MAX_THREADS;
 
@@ -256,6 +271,8 @@ static int zr_hpc_team_acquire(int requested_threads, bool *out_owns_pool) {
     zr_hpc_pool_ensure();
     ZrHpcPool *p = &g_zr_hpc_pool;
     int max_t = p->pool_threads;
+    int env_w = zr_hpc_env_workers_cap();
+    if (env_w > 0 && env_w < max_t) max_t = env_w;
     if (requested_threads > 0 && requested_threads < max_t) max_t = requested_threads;
     if (max_t <= 1) {
         *out_owns_pool = false;
@@ -893,8 +910,19 @@ static bool bi_hpc_probe(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
 
 static bool zr_hpc_extract_f64_array(PbVM *vm, const char *fn_name, const char *arg_name,
                                      PbValue v, size_t expected_len, double **out_buf, size_t *out_len) {
+    if (is_obj_type(v, OBJ_F64BUF)) {
+        PbF64Buf *fb = AS_F64BUF(v);
+        if (expected_len > 0 && fb->len != expected_len) {
+            return vm_error(vm, "%s(): '%s' expected length %zu, got %zu", fn_name, arg_name, expected_len, fb->len);
+        }
+        double *buf = (double *)zr_xmalloc((fb->len ? fb->len : 1) * sizeof(double));
+        if (fb->len > 0) memcpy(buf, fb->data, fb->len * sizeof(double));
+        *out_buf = buf;
+        if (out_len) *out_len = fb->len;
+        return true;
+    }
     if (!is_obj_type(v, OBJ_ARRAY)) {
-        return vm_error(vm, "%s(): '%s' must be an array", fn_name, arg_name);
+        return vm_error(vm, "%s(): '%s' must be an array or f64buf", fn_name, arg_name);
     }
     PbArray *a = AS_ARRAY(v);
     if (expected_len > 0 && a->len != expected_len) {
@@ -912,6 +940,26 @@ static bool zr_hpc_extract_f64_array(PbVM *vm, const char *fn_name, const char *
     }
     *out_buf = buf;
     if (out_len) *out_len = a->len;
+    return true;
+}
+
+static bool zr_hpc_borrow_f64_data(PbVM *vm, const char *fn_name, const char *arg_name,
+                                   PbValue v, size_t expected_len, const double **out_ptr,
+                                   double **out_owned, size_t *out_len) {
+    if (is_obj_type(v, OBJ_F64BUF)) {
+        PbF64Buf *fb = AS_F64BUF(v);
+        if (expected_len > 0 && fb->len != expected_len) {
+            return vm_error(vm, "%s(): '%s' expected length %zu, got %zu", fn_name, arg_name, expected_len, fb->len);
+        }
+        *out_ptr = fb->data;
+        *out_owned = NULL;
+        if (out_len) *out_len = fb->len;
+        return true;
+    }
+    double *buf = NULL;
+    if (!zr_hpc_extract_f64_array(vm, fn_name, arg_name, v, expected_len, &buf, out_len)) return false;
+    *out_ptr = buf;
+    *out_owned = buf;
     return true;
 }
 
@@ -1226,6 +1274,7 @@ static bool bi_hpc_gemm(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     bool with_stats = false;
     bool fp32_fast  = false;
     int req_threads = 0;
+    bool want_f64buf_out = is_obj_type(argv[0], OBJ_F64BUF) && is_obj_type(argv[1], OBJ_F64BUF);
 
     if (argc == 6 && argv[5].tag != VAL_NIL) {
         if (!is_obj_type(argv[5], OBJ_MAP)) {
@@ -1245,15 +1294,39 @@ static bool bi_hpc_gemm(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
         if (pb_map_get_cstr(om, "threads", &bv) && bv.tag == VAL_NUM && bv.as.num >= 1.0) {
             req_threads = (int)bv.as.num;
         }
+        if (pb_map_get_cstr(om, "output", &bv) && is_obj_type(bv, OBJ_STR)) {
+            if (strcmp(AS_STR(bv)->chars, "f64buf") == 0) want_f64buf_out = true;
+            else if (strcmp(AS_STR(bv)->chars, "array") == 0) want_f64buf_out = false;
+        }
     }
 
-    double *A = NULL, *B = NULL;
-    if (!zr_hpc_extract_f64_array(vm, "hpc_gemm", "A_flat", argv[0], M * K, &A, NULL)) return false;
-    if (!zr_hpc_extract_f64_array(vm, "hpc_gemm", "B_flat", argv[1], K * N, &B, NULL)) {
-        free(A);
+    vm_push_root(vm, argv[0]);
+    vm_push_root(vm, argv[1]);
+    PbF64Buf *c_buf = NULL;
+    double *C_owned = NULL;
+    double *C = NULL;
+    if (want_f64buf_out) {
+        c_buf = pb_f64buf_new(vm, M * N, true);
+        C = c_buf->data;
+        vm_push_root(vm, val_obj(c_buf));
+    } else {
+        C_owned = (double *)zr_xcalloc(M * N, sizeof(double));
+        C = C_owned;
+    }
+
+    const double *A = NULL, *B = NULL;
+    double *A_owned = NULL, *B_owned = NULL;
+    if (!zr_hpc_borrow_f64_data(vm, "hpc_gemm", "A_flat", argv[0], M * K, &A, &A_owned, NULL)) {
+        free(C_owned);
+        vm_pop_roots(vm, want_f64buf_out ? 3 : 2);
         return false;
     }
-    double *C = (double *)zr_xcalloc(M * N, sizeof(double));
+    if (!zr_hpc_borrow_f64_data(vm, "hpc_gemm", "B_flat", argv[1], K * N, &B, &B_owned, NULL)) {
+        free(A_owned);
+        free(C_owned);
+        vm_pop_roots(vm, want_f64buf_out ? 3 : 2);
+        return false;
+    }
 
     bool want_gpu = (strcmp(req_backend, "gpu") == 0 ||
                      strcmp(req_backend, "opencl") == 0 ||
@@ -1294,20 +1367,28 @@ static bool bi_hpc_gemm(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     double elapsed_ms = elapsed_s * 1000.0;
     double gflops = (2.0 * (double)M * (double)K * (double)N) / (elapsed_s * 1.0e9);
 
-    free(A);
-    free(B);
-    PbArray *c_arr = zr_hpc_wrap_f64_array(vm, C, M * N);
-    free(C);
+    free(A_owned);
+    free(B_owned);
+    PbValue c_val = val_nil();
+    if (want_f64buf_out) {
+        c_val = val_obj(c_buf);
+        vm_pop_roots(vm, 3);
+    } else {
+        vm_pop_roots(vm, 2);
+        PbArray *c_arr = zr_hpc_wrap_f64_array(vm, C_owned, M * N);
+        free(C_owned);
+        c_val = val_obj(c_arr);
+    }
 
     if (!with_stats) {
-        *out = val_obj(c_arr);
+        *out = c_val;
         return true;
     }
 
-    vm_push_root(vm, val_obj(c_arr));
+    vm_push_root(vm, c_val);
     PbMap *res = pb_map_new_raw(vm, 8);
     vm_push_root(vm, val_obj(res));
-    pb_map_set_cstr(vm, res, "C", val_obj(c_arr));
+    pb_map_set_cstr(vm, res, "C", c_val);
     pb_map_set_cstr(vm, res, "elapsed_ms", val_num(elapsed_ms));
     pb_map_set_cstr(vm, res, "gflops", val_num(gflops));
     pb_map_set_cstr(vm, res, "backend", val_obj(pb_str_c(vm, used_backend)));

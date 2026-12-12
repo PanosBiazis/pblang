@@ -1,6 +1,6 @@
 # PBLang Cheat Sheet (for Humans & LLMs)
 
-> **Version:** `PBLang 5.18.0` · **File extension:** `.sapp` · **Zero external runtime dependencies**  
+> **Version:** `PBLang 5.21.0` · **File extension:** `.sapp` · **Zero external runtime dependencies**  
 > Designed as a single-page, high-signal reference so both **human developers** and **LLMs / AI coding agents** can write idiomatic, compile-clean `.sapp` code on the first try.
 
 ---
@@ -166,15 +166,17 @@ fn fast_dot(a, b, n) {
 
 | Domain | Import Path |
 | :--- | :--- |
-| **Unified Prelude & Universal Cross-OS Adapter** | `stdlib:prelude.sapp` · `stdlib:os/universal_device_adapter.sapp` |
-| **Math & Symbolic CAS (`MSC2020`)** | `stdlib:mathematics.sapp` · `stdlib:math.sapp` |
-| **AI Perception, Weights, Quantum & SynthData** | `stdlib:ai/multimodal_perception_nd.sapp` · `stdlib:ai/weights_programming_and_labeling.sapp` · `stdlib:ai/quantum_heterogeneous_perception.sapp` · `stdlib:ai/sovereign_synthetic_data_generator.sapp` |
-| **Quantum Computing & Q-MORPH** | `stdlib:quantum_computing.sapp` · `stdlib:quantum/reversible_qmorph_compiler.sapp` |
-| **Cryptography & PQC (`ML-KEM-768`)** | `stdlib:pqc_mlkem768.sapp` · `stdlib:crypto/physics_bound_3family_its.sapp` |
-| **Networking (`TLS 1.3`, `HTTP/2/3`, `QUIC`)** | `stdlib:tls.sapp` · `stdlib:net/http2_http3_adaptive.sapp` |
+| **Human-First Easy, Prelude & DateTime/TZ/Codecs** | `stdlib:easy.sapp` · `stdlib:prelude.sapp` · `stdlib:core/sovereign_datetime_tz_codec_kit.sapp` · `stdlib:core/sovereign_datetime_workflow.sapp` |
+| **OS, BSD/Device Adapter & Multi-Core Governor** | `stdlib:os/universal_device_adapter.sapp` · `stdlib:os/sovereign_multicore_resource_governor.sapp` · `stdlib:os/universal_resource_and_memory_governor.sapp` · `stdlib:os/morphboot_uefi_tpm2_ring0_aot.sapp` |
+| **Parallel Streams, HNSW ANN, Perf & Graph/DP** | `stdlib:runtime/sovereign_parallel_stream_engine.sapp` · `stdlib:perf/sovereign_hw_peak_engine.sapp` · `stdlib:algorithms/sovereign_graph_algo_kit.sapp` |
+| **DataFrames, SQL-Lite, Formats & SynthData** | `stdlib:data/sovereign_dataframe_sql_engine.sapp` · `stdlib:data/sovereign_synthetic_data_generator.sapp` · `stdlib:data/sovereign_dataset_pipeline.sapp` · `stdlib:formats/sovereign_formats_codec.sapp` |
+| **Search / Sharded BM25 & Visual Design UI** | `stdlib:search/sovereign_bm25_rag_index.sapp` · `stdlib:ui/sovereign_design_system.sapp` · `stdlib:ui/sovereign_icon_theme_kit.sapp` |
+| **AI, BitNet PBW v1/v2, Compression & Bayes** | `stdlib:ai/sovereign_bitnet_checkpoint_loader.sapp` · `stdlib:ai/sovereign_noophyon_pbw_v8.sapp` · `stdlib:ai/sovereign_pbw_v2_nary_compress.sapp` · `stdlib:ai/sovereign_probabilistic_bayes.sapp` · `stdlib:ai/multimodal_perception_nd.sapp` · `stdlib:ai/weights_programming_and_labeling.sapp` · `stdlib:ai/quantum_heterogeneous_perception.sapp` |
+| **Security, Shield AV, Guardrails & PQC** | `stdlib:security/sovereign_realtime_shield_av.sapp` · `stdlib:security/sovereign_human_guardrails.sapp` · `stdlib:security/sovereign_zero_trust_kit.sapp` · `stdlib:pqc_mlkem768.sapp` · `stdlib:crypto/physics_bound_3family_its.sapp` · `stdlib:safety_guard.sapp` · `stdlib:parseltongue.sapp` |
+| **Networking (`TLS 1.3`, `HTTP/2/3`, `CIDR`, `Web`)** | `stdlib:tls.sapp` · `stdlib:net/sovereign_net_cidr_dns_kit.sapp` · `stdlib:net/sovereign_web_api_kit.sapp` · `stdlib:net/http2_http3_adaptive.sapp` |
 | **Databases (`PBDB`, `Postgres`, `MSSQL`, `MySQL`)** | `stdlib:db/sovereign_unified_db.sapp` · `stdlib:db/postgres_wire_v3.sapp` |
-| **OS, Bare-Metal & Resource Governor** | `stdlib:os/universal_resource_and_memory_governor.sapp` · `stdlib:os/morphboot_uefi_tpm2_ring0_aot.sapp` |
-| **Security & Static Analysis** | `stdlib:safety_guard.sapp` · `stdlib:parseltongue.sapp` · `stdlib:static_checker.sapp` |
+| **Math, Physics/Chem & Quantum (`Q0 → Q3`)** | `stdlib:mathematics.sapp` · `stdlib:math.sapp` · `stdlib:science/sovereign_physics_units_chem.sapp` · `stdlib:quantum_computing.sapp` · `stdlib:quantum/reversible_qmorph_compiler.sapp` |
+| **Profiler, DocGen, JSON Schema, Testing & Static** | `stdlib:devtools/sovereign_profiler_docgen_suite.sapp` · `stdlib:testing/sovereign_test_suite.sapp` · `stdlib:static_checker.sapp` · `stdlib:polyglot_universal.sapp` |
 
 ---
 

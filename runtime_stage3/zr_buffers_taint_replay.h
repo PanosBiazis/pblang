@@ -9,6 +9,19 @@
 
 #include "zr_vm_core.h"
 
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32) && !defined(__wasm__) && !defined(__EMSCRIPTEN__)
+#include <immintrin.h>
+#define ZR_BUF_X86_64_AVX2 1
+#else
+#define ZR_BUF_X86_64_AVX2 0
+#endif
+
+#ifndef ZR_HPC_TASK_FN_DEFINED
+#define ZR_HPC_TASK_FN_DEFINED 1
+typedef void (*ZrHpcTaskFn)(int tid, int num_threads, void *ctx);
+#endif
+static int zr_hpc_parallel_exec(int requested_threads, ZrHpcTaskFn fn, void *ctx);
+
 /* ============================================================================
  * 1. Zero-Copy Typed Shared Buffers (`OBJ_BYTES`, `OBJ_F64BUF`)
  * ============================================================================ */
@@ -115,6 +128,7 @@ static bool bi_bytes_set(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     uint8_t byte_val = (uint8_t)(((int64_t)argv[2].as.num) & 0xFF);
     if (IS_BYTES(argv[0])) {
         PbBytes *b = AS_BYTES(argv[0]);
+        if (b->obj.frozen) return vm_error(vm, "bytes_set(): cannot mutate frozen bytes buffer");
         if (idx < 0 || (size_t)idx >= b->len) {
             return vm_error(vm, "bytes_set(): index %lld out of bounds (len %zu)", (long long)idx, b->len);
         }
@@ -124,6 +138,7 @@ static bool bi_bytes_set(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     }
     if (IS_ARRAY(argv[0])) {
         PbArray *a = AS_ARRAY(argv[0]);
+        if (a->obj.frozen) return vm_error(vm, "bytes_set(): cannot mutate frozen array");
         if (idx < 0 || (size_t)idx >= a->len) {
             return vm_error(vm, "bytes_set(): index %lld out of bounds (len %zu)", (long long)idx, a->len);
         }
@@ -210,6 +225,7 @@ static bool bi_f64buf_set(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
         return vm_error(vm, "f64buf_set(buf, idx, val) expects (f64buf, number, number)");
     }
     PbF64Buf *b = AS_F64BUF(argv[0]);
+    if (b->obj.frozen) return vm_error(vm, "f64buf_set(): cannot mutate frozen f64buf");
     int64_t idx = (int64_t)argv[1].as.num;
     if (idx < 0 || (size_t)idx >= b->len) {
         return vm_error(vm, "f64buf_set(): index %lld out of bounds (len %zu)", (long long)idx, b->len);
@@ -672,6 +688,137 @@ static bool bi_f64buf_argmax(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     return true;
 }
 
+#if ZR_BUF_X86_64_AVX2
+__attribute__((target("avx2,fma")))
+static inline double zr_matvec_hsum256_pd(__m256d v) {
+    __m128d lo = _mm256_castpd256_pd128(v);
+    __m128d hi = _mm256_extractf128_pd(v, 1);
+    lo = _mm_add_pd(lo, hi);
+    __m128d hi64 = _mm_unpackhi_pd(lo, lo);
+    return _mm_cvtsd_f64(_mm_add_sd(lo, hi64));
+}
+
+__attribute__((target("avx2,fma")))
+static void zr_matvec_rows_avx2_fma(const double *pm, const double *px, double *po,
+                                    size_t r0, size_t r1, size_t cols) {
+    size_t r = r0;
+    for (; r + 4 <= r1; r += 4) {
+        const double *p0 = pm + (r + 0) * cols;
+        const double *p1 = pm + (r + 1) * cols;
+        const double *p2 = pm + (r + 2) * cols;
+        const double *p3 = pm + (r + 3) * cols;
+        __m256d a0 = _mm256_setzero_pd(), b0 = _mm256_setzero_pd();
+        __m256d a1 = _mm256_setzero_pd(), b1 = _mm256_setzero_pd();
+        __m256d a2 = _mm256_setzero_pd(), b2 = _mm256_setzero_pd();
+        __m256d a3 = _mm256_setzero_pd(), b3 = _mm256_setzero_pd();
+        size_t c = 0;
+        for (; c + 8 <= cols; c += 8) {
+            __m256d xv0 = _mm256_loadu_pd(px + c);
+            __m256d xv1 = _mm256_loadu_pd(px + c + 4);
+            a0 = _mm256_fmadd_pd(_mm256_loadu_pd(p0 + c),     xv0, a0);
+            b0 = _mm256_fmadd_pd(_mm256_loadu_pd(p0 + c + 4), xv1, b0);
+            a1 = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + c),     xv0, a1);
+            b1 = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + c + 4), xv1, b1);
+            a2 = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + c),     xv0, a2);
+            b2 = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + c + 4), xv1, b2);
+            a3 = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + c),     xv0, a3);
+            b3 = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + c + 4), xv1, b3);
+        }
+        if (c + 4 <= cols) {
+            __m256d xv0 = _mm256_loadu_pd(px + c);
+            a0 = _mm256_fmadd_pd(_mm256_loadu_pd(p0 + c), xv0, a0);
+            a1 = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + c), xv0, a1);
+            a2 = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + c), xv0, a2);
+            a3 = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + c), xv0, a3);
+            c += 4;
+        }
+        double s0 = zr_matvec_hsum256_pd(_mm256_add_pd(a0, b0));
+        double s1 = zr_matvec_hsum256_pd(_mm256_add_pd(a1, b1));
+        double s2 = zr_matvec_hsum256_pd(_mm256_add_pd(a2, b2));
+        double s3 = zr_matvec_hsum256_pd(_mm256_add_pd(a3, b3));
+        for (; c < cols; c++) {
+            double xv = px[c];
+            s0 += p0[c] * xv;
+            s1 += p1[c] * xv;
+            s2 += p2[c] * xv;
+            s3 += p3[c] * xv;
+        }
+        po[r + 0] = s0;
+        po[r + 1] = s1;
+        po[r + 2] = s2;
+        po[r + 3] = s3;
+    }
+    for (; r < r1; r++) {
+        const double *rowp = pm + r * cols;
+        __m256d a0 = _mm256_setzero_pd(), b0 = _mm256_setzero_pd();
+        size_t c = 0;
+        for (; c + 8 <= cols; c += 8) {
+            a0 = _mm256_fmadd_pd(_mm256_loadu_pd(rowp + c),     _mm256_loadu_pd(px + c),     a0);
+            b0 = _mm256_fmadd_pd(_mm256_loadu_pd(rowp + c + 4), _mm256_loadu_pd(px + c + 4), b0);
+        }
+        if (c + 4 <= cols) {
+            a0 = _mm256_fmadd_pd(_mm256_loadu_pd(rowp + c), _mm256_loadu_pd(px + c), a0);
+            c += 4;
+        }
+        double acc = zr_matvec_hsum256_pd(_mm256_add_pd(a0, b0));
+        for (; c < cols; c++) acc += rowp[c] * px[c];
+        po[r] = acc;
+    }
+}
+#endif
+
+static void zr_matvec_rows_scalar(const double *pm, const double *px, double *po,
+                                  size_t r0, size_t r1, size_t cols) {
+    for (size_t r = r0; r < r1; r++) {
+        const double *rowp = pm + r * cols;
+        size_t c = 0;
+        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        for (; c + 4 <= cols; c += 4) {
+            s0 += rowp[c]     * px[c];
+            s1 += rowp[c + 1] * px[c + 1];
+            s2 += rowp[c + 2] * px[c + 2];
+            s3 += rowp[c + 3] * px[c + 3];
+        }
+        double acc = (s0 + s1) + (s2 + s3);
+        for (; c < cols; c++) acc += rowp[c] * px[c];
+        po[r] = acc;
+    }
+}
+
+static bool zr_matvec_use_avx2_fma(void) {
+    static int cached = -1;
+    if (cached >= 0) return cached != 0;
+#if ZR_BUF_X86_64_AVX2
+    cached = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) ? 1 : 0;
+#else
+    cached = 0;
+#endif
+    return cached != 0;
+}
+
+typedef struct {
+    const double *pm;
+    const double *px;
+    double       *po;
+    size_t        rows;
+    size_t        cols;
+    bool          use_avx2;
+} ZrMatVecCtx;
+
+static void zr_f64buf_matvec_worker(int tid, int nthreads, void *raw) {
+    ZrMatVecCtx *m = (ZrMatVecCtx *)raw;
+    size_t r0 = ((size_t)tid * m->rows) / (size_t)nthreads;
+    size_t r1 = ((size_t)(tid + 1) * m->rows) / (size_t)nthreads;
+    if (r0 >= r1) return;
+#if ZR_BUF_X86_64_AVX2
+    if (m->use_avx2) {
+        zr_matvec_rows_avx2_fma(m->pm, m->px, m->po, r0, r1, m->cols);
+        return;
+    }
+#endif
+    zr_matvec_rows_scalar(m->pm, m->px, m->po, r0, r1, m->cols);
+}
+
 static bool bi_f64buf_matvec(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     if (argc != 4 || !IS_F64BUF(argv[0]) || !IS_NUM(argv[1]) || !IS_NUM(argv[2]) || !IS_F64BUF(argv[3])) {
         return vm_error(vm, "f64buf_matvec(mat_buf, rows, cols, x_buf) expects (f64buf, number, number, f64buf)");
@@ -697,19 +844,19 @@ static bool bi_f64buf_matvec(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     const double *pm = mat->data;
     const double *px = x->data;
     double *po = res->data;
-    for (size_t r = 0; r < rows; r++) {
-        const double *rowp = pm + r * cols;
-        size_t c = 0;
-        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
-        for (; c + 4 <= cols; c += 4) {
-            s0 += rowp[c]     * px[c];
-            s1 += rowp[c + 1] * px[c + 1];
-            s2 += rowp[c + 2] * px[c + 2];
-            s3 += rowp[c + 3] * px[c + 3];
+    bool use_avx2 = zr_matvec_use_avx2_fma();
+    if (rows >= 32 && rows * cols >= 65536) {
+        ZrMatVecCtx mctx = { pm, px, po, rows, cols, use_avx2 };
+        (void)zr_hpc_parallel_exec(0, zr_f64buf_matvec_worker, &mctx);
+    } else {
+#if ZR_BUF_X86_64_AVX2
+        if (use_avx2) {
+            zr_matvec_rows_avx2_fma(pm, px, po, 0, rows, cols);
+        } else
+#endif
+        {
+            zr_matvec_rows_scalar(pm, px, po, 0, rows, cols);
         }
-        double acc = (s0 + s1) + (s2 + s3);
-        for (; c < cols; c++) acc += rowp[c] * px[c];
-        po[r] = acc;
     }
     vm_pop_roots(vm, 2);
     *out = val_obj(res);
@@ -860,6 +1007,9 @@ static bool bi_bitnet_matvec(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     int64_t c64 = (int64_t)v_cols.as.num;
     if (r64 < 0 || c64 < 0) return vm_error(vm, "bitnet_matvec(): invalid negative dimensions");
     size_t rows = (size_t)r64, cols = (size_t)c64;
+    if (cols > 0 && rows > (SIZE_MAX - 3u) / cols) {
+        return vm_error(vm, "bitnet_matvec(): dimensions overflow");
+    }
     double gamma = v_gamma.as.num;
     PbBytes *packed_obj = AS_BYTES(v_packed);
     size_t need_bytes = (rows * cols + 3u) / 4u;
@@ -1083,7 +1233,11 @@ static bool bi_redact_secret(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
 static bool bi_vm_set_taint_guard(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     if (argc != 1) return vm_error(vm, "vm_set_taint_guard(enabled) expects 1 boolean");
     bool prev = vm->taint_guard_enabled;
-    vm->taint_guard_enabled = val_truthy(argv[0]);
+    bool next = val_truthy(argv[0]);
+    if (vm->taint_guard_locked && !next) {
+        return vm_error(vm, "permission denied: taint guard is locked via --strict-taint and cannot be disabled");
+    }
+    vm->taint_guard_enabled = next;
     *out = val_bool(prev);
     return true;
 }

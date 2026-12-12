@@ -1,3 +1,23 @@
+## [5.21.0] - 2026-12-12
+
+### Security, Memory & Runtime Hardening
+- **Multi-Bit Capability Mask & CLI Sandbox Lock (`runtime_stage3/`)**: Fixed multi-bit capability mask checks so combined sandbox permissions (`fs`, `net`, `http`, `exec`, `ffi`, `env`) cannot bypass individual denials, and locked CLI `--sandbox` / `--deny-*` flag enforcement against override escalation.
+- **Ed25519 Manifest Binding**: Bound package/release manifest verification cryptographically with `Ed25519` signatures so tampered manifests or mismatched metadata fail closed.
+- **JIT `OP_NOT_EQ`, Micro-VM Bounds, HTTP CRLF/Redirect & `comptime` Budget**: Fixed JIT `OP_NOT_EQ` codegen semantics, hardened Micro-VM operand/frame bounds checking, blocked HTTP CRLF header injection and unsafe redirect chains, and enforced deterministic `comptime` execution budgets to prevent compile-time exhaustion.
+- **Multi-Core `PBLANG_WORKERS` & `f64buf` `hpc_gemm`**: Enabled core-aware worker scaling (`PBLANG_WORKERS`) and vectorized `f64buf` `hpc_gemm` matrix kernels for hardware-near-peak throughput.
+
+### Added (100% Pure `PBLang` `.sapp` — Zero New C Feature Logic)
+- **Multi-Core Resource Governor (`stdlib/os/sovereign_multicore_resource_governor.sapp`)**: Core-aware work partitioning, memory/CPU budget governance, thermal/RAM backpressure throttling, and deterministic multi-worker scheduling telemetry.
+- **DateTime, Timezone & Codec Kit (`stdlib/core/sovereign_datetime_tz_codec_kit.sapp`)**: ISO-8601/RFC-3339 civil calendar & timestamp arithmetic, timezone offset/IANA conversion helpers, duration formatting, and pure-PBLang Base64/Base64URL/Hex/Percent/UUID codecs.
+- **Cross-OS BSD Adapter (`stdlib/os/universal_device_adapter.sapp`)**: Extended universal OS/device detection and platform policies to cover `FreeBSD` / `OpenBSD` / `NetBSD` alongside Linux, Windows, macOS, Android, iOS, and Web/WASI.
+- **Apache-2.0 Release Bundling**: Standardized `LICENSE` and `NOTICE` inclusion across all `36` universal release artifacts and archives.
+
+### Fixed & Polished
+- **Stdlib & CLI Tool Hardening (`57/57` Pure-`PBLang` Tools Clean)**: Resolved edge-case bugs and hardened SQLi/input-validation guards across stdlib modules and all `57` pure-PBLang CLI tools.
+- **TUI UX & Appearance Polish**: Added `NO_COLOR` and `COLUMNS` environment support across CLI/TUI tools and fixed Unicode box-drawing border alignment at arbitrary terminal widths.
+- **VS Code Extension Overhaul (`editors/vscode/` `v5.21.0`)**: Expanded TextMate grammar to all `49` keywords, `@(...)` decorators, `/* ... */` block comments, hex/binary/scientific numeric literals, and flagship builtin scopes (`f64buf_*`, `bitnet_*`, `ffi_*`, `map_*`, `str_*`); added `snippets/pblang.json`; fixed shell-quoting hazards on `filePath`/`serverPath` in `src/extension.ts`; added `pblang.lint`, `pblang.doctor`, `pblang.perf`, and `pblang.flow` commands; fixed repository links and version metadata.
+- **Documentation, Manifests, `.gitignore` & OPSEC Hygiene**: Synchronized all manifests (`pblang.toml`, `Cargo.toml`, `CITATION.cff`, `editors/vscode/package.json`), refreshed `pblang.lock` (`manifest_sha256`, zero host paths), deduplicated `.gitignore`, synchronized all documentation indexes (`README.md`, `CHEATSHEET.md`, `SECURITY.md`, `docs/README.md`, `tools/README.md`, `tests/README.md`, `examples/README.md`), and scrubbed internal archive path references from historical reports.
+
 ## [5.20.0] - 2026-12-12
 
 ### Added (100% Pure `PBLang` `.sapp` — Zero New C Feature Logic)

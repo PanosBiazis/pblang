@@ -333,6 +333,7 @@ static bool bi_struct_buf_stride(PbVM *vm, int argc, PbValue *argv, PbValue *out
 }
 
 static bool bi_struct_buf_ptr(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (!vm_check_cap(vm, vm_effective_cap(vm, CAP_FFI), "ffi", "--allow-ffi")) return false;
     if (argc != 1 || !is_obj_type(argv[0], OBJ_STRUCT_BUF) || AS_STRUCT_BUF(argv[0])->is_schema) {
         return vm_error(vm, "struct_buf_ptr() expects a struct_buf");
     }

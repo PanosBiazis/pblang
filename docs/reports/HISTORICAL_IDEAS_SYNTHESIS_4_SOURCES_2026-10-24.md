@@ -9,13 +9,13 @@
 
 ## 1. Μεθοδολογία & Πηγές Δεδομένων
 
-Η ανάλυση πραγματοποιήθηκε με τοπικά εργαλεία ευρετηρίασης (`google-memory.py`, `google-history.py`, `catalog.json` και τοπικές βάσεις SQLite), χωρίς εξωτερική δικτυακή κλήση και χωρίς τροποποίηση των προστατευμένων βιβλιοθηκών stdlib (`stdlib/`, `/home/user/.local/share/pblang/`, `pblang.lock`).
+Η ανάλυση πραγματοποιήθηκε με τοπικά εργαλεία ευρετηρίασης (`local historical notes archive`, `catalog.json` και τοπικές βάσεις SQLite), χωρίς εξωτερική δικτυακή κλήση και χωρίς τροποποίηση των προστατευμένων βιβλιοθηκών stdlib (`stdlib/`, τοπική εγκατάσταση `pblang`, `pblang.lock`).
 
 ### Σύνοψη Ευρετηρίου Πηγών:
-1. **ChatGPT Direct Archive:** 598 συνομιλίες (`/home/user/Documents/Codex/2026-10-01-google-200/private-history/chatgpt-direct/`).
-2. **Codex Sessions & Rollouts:** 304 καταγεγραμμένες συνεδρίες (`CODEX-TEXT-HISTORY-2026-10-01.zip::sessions/`, `~/.codex/`).
-3. **Claude & Claude Code (Home Linux):** 360 συνεδρίες στο `CLAUDE-SECOND-FOLDER-TEXT-2026-10-01.zip`, 248 συνεδρίες στα `Local assistants` (`LOCAL-AI-HISTORY-2026-10-01.zip::claude-code/`), επίσημες μνήμες `claude-cloud-memories.json` και `CLAUDE-MEMORY-OFFICIAL.json`.
-4. **Claude & Claude Code (Corporate PC, Redacted):** 14 θεματικές ενότητες μνήμης και αναφορές ελέγχου στα `CLAUDE-CORPORATE-PASTED-MEMORIES-2026-10-02-REDACTED.md` και `CLAUDE-CORPORATE-SCREENSHOT-MEMORIES-REDACTED.md`.
+1. **ChatGPT Direct Archive:** 598 συνομιλίες (`local historical notes archive`).
+2. **Codex Sessions & Rollouts:** 304 καταγεγραμμένες συνεδρίες (`local historical notes archive`).
+3. **Claude & Claude Code (Home Linux):** 360 + 248 συνεδρίες και επίσημες μνήμες (`local historical notes archive`).
+4. **Claude & Claude Code (Corporate PC, Redacted):** 14 θεματικές ενότητες μνήμης και αναφορές ελέγχου (`local historical notes archive`, redacted).
 
 ---
 
@@ -25,14 +25,14 @@
 
 ### 2.1 Real-Time AI Streaming Pipeline & WebGL Visualizer
 - **Record ID:** `8cba1834e01a3c4470462771`
-- **Τίτλος / Πηγή:** *Real-time AI Graph* (`private-history/chatgpt-direct/conversations/009a0dbf-f8c5-430c-99eb-03bbfd0c3547.json`)
+- **Τίτλος / Πηγή:** *Real-time AI Graph* (`local historical notes archive`)
 - **Κεντρική Ιδέα:** Ο χρήστης σχεδίασε σύστημα πραγματικού χρόνου όπου δεδομένα παράγονται και αποθηκεύονται σε SQL βάση, τροφοδοτούνται σε real-time βρόχο εκπαίδευσης και αξιολόγησης AI μοντέλου, τα αποτελέσματα καταχωρούνται σε νέους πίνακες και ταυτόχρονα προβάλλονται σε 3D διαδραστικό γράφημα στον περιηγητή (browser).
 - **Αρχιτεκτονικός Διαχωρισμός:** Πλήρης διαχωρισμός σε ανεξάρτητες υπηρεσίες: `ConsoleApp` (background processing daemon / AI training loop), `WebApp` (browser visualization UI / real-time dashboard) και κοινή βιβλιοθήκη DTOs.
 - **Γενίκευση για PBLang/AAP:** Αυτό αποτελεί τον πυρήνα του **Smart Lazy-Idle Loading** και του **pbAI Continuous Learning**: ο compiler και τα visual apps (`pbplan`, `pbtile`, `pbtimeline`, `pbquote`) λειτουργούν ως decoupled modules που ανταλλάσσουν real-time streams με τον headless execution engine.
 
 ### 2.2 Αυτο-Παραγόμενος & Αυτο-Μεταγλωττιζόμενος Κώδικας (Self-Generating Systems)
 - **Record ID:** `a64d71eff102807d2f7ccc52`
-- **Τίτλος / Πηγή:** *Self-Generating C Program* (`private-history/chatgpt-direct/conversations/08e67a08-cb86-4f7f-aa8e-4a646c07ffae.json`)
+- **Τίτλος / Πηγή:** *Self-Generating C Program* (`local historical notes archive`)
 - **Κεντρική Ιδέα:** Δημιουργία προγράμματος σε C/C++ με GLFW/OpenGL το οποίο αναγεννά τον ίδιο του τον πηγαίο κώδικα, τον μεταγλωττίζει δυναμικά και τον εκτελεί σε διαδραστικό κύκλο (με διακοπή μέσω πλήκτρου ESC και live hot-reload).
 - **Γενίκευση για PBLang/AAP:** Απευθείας πρόδρομος του **self-hosted compiler** και της μεταγλώττισης χωρίς εξωτερικές εξαρτήσεις (pure PBLang bytecode / JIT / AOT).
 
@@ -64,11 +64,11 @@
 
 ## 3. Πηγή 2: Codex — Μηχανική Αυστηρότητα, Quality Gates & PB Cleanroom
 
-Το αρχείο συνεδριών του Codex (304 rollouts, `~/.codex/rules/default.rules`, `~/.codex/AGENTS.md`) καθιέρωσε τα υψηλότερα πρότυπα αξιοπιστίας, ασφάλειας και αναπαραγωγιμότητας στο οικοσύστημα AAP.
+Το αρχείο συνεδριών του Codex (304 rollouts, `local historical notes archive`) καθιέρωσε τα υψηλότερα πρότυπα αξιοπιστίας, ασφάλειας και αναπαραγωγιμότητας στο οικοσύστημα AAP.
 
 ### 3.1 Αυστηρά Quality Gates & Μηχανισμός Ελέγχου Αναφορών (Audit Engine v7)
 - **Record IDs:** `824257b002187196b6772464`, `f1324ed57d354b6f7584eaf6`, `c809da5816684d2441599f45`
-- **Πηγή:** `CODEX-TEXT-HISTORY-2026-10-01.zip::sessions/rollout-2026-09-09T14-11-24-01a085dd-8dc4-7fc1-b49b-81bc1333947b.json`
+- **Πηγή:** `local historical notes archive`
 - **Κεντρικοί Κανόνες:**
   - *Έλεγχος 19 Μετρητών Ασφαλείας:* Απαγόρευση διέλευσης quality gate όταν υπάρχουν αρνητικές τιμές, `NaN` ή ασυνέπειες μεταξύ κατηγοριών ευρημάτων.
   - *Ανίχνευση Παραποίησης Checkpoints:* Έλεγχος SHA-256 hash πριν από την επαναφόρτωση αποθηκευμένων αποτελεσμάτων σάρωσης· απόρριψη αλλοιωμένων checkpoints χωρίς αλλοίωση του αρχείου στο δίσκο.
@@ -80,30 +80,30 @@
 - **Γενίκευση για PBLang:** Επιβολή ρητών συναρτήσεων ελέγχου `is_nan()`, `is_finite()` και αυστηρή επικύρωση αριθμητικών εισόδων σε όλα τα quality gates και οικονομικούς υπολογισμούς.
 
 ### 3.3 Ιεραρχία Εργαλείων: PB-MCP Server & PB Cleanroom Fallback
-- **Πηγή:** `~/.codex/skills/pblang-mcp-tools/SKILL.md` & `~/.codex/skills/pb-cleanroom/SKILL.md`
+- **Πηγή:** `local historical notes archive` (`pblang-mcp-tools` & `pb-cleanroom` skills)
 - **Κεντρική Οδηγία:**
   1. Πρώτη επιλογή: Έλεγχος διαθέσιμων εργαλείων του ζωντανού server `pb-mcp-server`.
   2. Προτιμώμενο fallback: Όταν μια δυνατότητα απουσιάζει από το `pb-mcp-server`, επιλογή του **PB Cleanroom (`pbwatermarks-remover`)**.
   3. Πεδία Εφαρμογής Cleanroom: Καθαρισμός μεταδεδομένων PDF/PNG, αφαίρεση σημάτων στεγανογραφίας, εξάλειψη αόρατων Unicode χαρακτήρων (zero-width characters), inpainting μασκών και στατιστική επαναδιατύπωση κειμένου με διατήρηση νοήματος.
 
 ### 3.4 Αναπαραγώγιμα Native Binaries & Cross-Compilation Windows GNU
-- **Πηγή:** `~/.codex/rules/default.rules` (κανόνας 14)
+- **Πηγή:** `local historical notes archive`
 - **Εντολή-Πρότυπο:** `CARGO_TARGET_DIR=/tmp/pb-mcp-windows-allfeatures-target cargo build --release -p pb-mcp-server --all-features --bin pb-mcp-server --target x86_64-pc-windows-gnu`
 - **Γενίκευση:** Δυνατότητα παραγωγής πλήρως ανεξάρτητων, στατικά συνδεδεμένων εκτελέσιμων Windows x86_64 από περιβάλλον Linux Mint χωρίς ανάγκη Visual Studio runtime.
 
 ### 3.5 Αμυντική Δρομολόγηση Μοντέλων (Daybreak Routing) & Γνωσιακοί Γράφοι
-- **Πηγή:** `~/.codex/AGENTS.md`
+- **Πηγή:** `local historical notes archive`
 - **Κανόνας:** Εξειδικευμένη αμυντική ανάθεση ασφαλείας (Daybreak) ανάλογα με το γονικό μοντέλο, εξαγωγή γράφου γνώσης μέσω **Graphify** (`graphify update .` -> `graphify export obsidian`) με δεκάδες χιλιάδες κόμβους και ακμές για διατήρηση της αρχιτεκτονικής συνέχειας.
 
 ---
 
 ## 4. Πηγή 3: Claude & Claude Code (Home Linux) — Compiler Internals, pbAI & Έρευνα
 
-Το αρχείο συνεδριών του Claude Home Linux (360 + 248 καταγραφές, `CLAUDE-MEMORY-REVIEW.md`, `claude-cloud-memories.json`) περιέχει την πλήρη ανατομία της υλοποίησης της PBLang και του R&D στο Linux Mint περιβάλλον του χρήστη.
+Το αρχείο συνεδριών του Claude Home Linux (360 + 248 καταγραφές, `local historical notes archive`) περιέχει την πλήρη ανατομία της υλοποίησης της PBLang και του R&D στο Linux Mint περιβάλλον του χρήστη.
 
 ### 4.1 Η Αρχιτεκτονική του Self-Hosted Compiler της PBLang
 - **Record IDs:** `d6a8b254240fd4c0d8cf51d2`, `9c60eb88955c4635fac78753`, `05f60a3638fa3b5222db278b`
-- **Πηγή:** `LOCAL-AI-HISTORY-2026-10-01.zip::claude-code/03543d00ff27-agent-a7acf5b326121957e.json`
+- **Πηγή:** `local historical notes archive`
 - **Δομή 17 Crates του Rust Workspace:**
   1. `pblang-core`: Lexer, Parser (Chumsky 1.0), Abstract Syntax Tree (AST).
   2. `pblang-compiler`: AST lowering σε ενδιάμεση αναπαράσταση (IR), passes βελτιστοποίησης, διαγνωστικά (1.946 γραμμές).
@@ -122,14 +122,14 @@
 - **Βήματα K0–K6:** Freestanding Hello World -> Hardware Intrinsics (port in/out, MMIO, interrupts, control registers) -> CPU Tables (GDT/IDT) -> Paging/Memory Management -> Device Drivers -> Self-hosted Kernel Build.
 
 ### 4.3 Τοπικό AI Stack & Εξειδικευμένο Ελληνικό Μοντέλο
-- **Πηγή:** `CLAUDE-MEMORY-REVIEW.md` (`/areas/local-ai-stack.md`)
+- **Πηγή:** `local historical notes archive`
 - **Εξοπλισμός & Λογισμικό:**
   - Local AI: Ollama, Open WebUI, SearXNG.
   - Κορυφαίο Ελληνικό Μοντέλο: `ilsp/llama-krikri-8b-instruct` (ιδανικό για ακολουθία ελληνικών οδηγιών χωρίς ανάγκη εξωτερικών API keys).
   - VRAM/Context Tuning: Παράκαμψη του global context 256k με εξειδικευμένα per-model Modelfiles.
 
 ### 4.4 Χρηματοοικονομική Μεθοδολογία & Σουίτα Enterprise Financial Analytics
-- **Πηγή:** `CLAUDE-MEMORY-REVIEW.md` (`/areas/financial-analysis-system.md`, `/areas/financial-analytics-suite.md`)
+- **Πηγή:** `local historical notes archive`
 - **Μεθοδολογικός Πυρήνας:**
   - *Credit Scoring & Όρια Πίστωσης:* Μονάδα `CreditScoring.pas`, ταξινομία δεικτών και δέντρα αποφάσεων με παραμετροποιημένα κατώφλια ανά κλάδο.
   - *Σύνθετο Scoring Αφερεγγυότητας:* Υλοποίηση μοντέλων Altman Z′-Score / Z″-Score και Ohlson O-Score για πρόβλεψη πτώχευσης.
@@ -141,7 +141,7 @@
 
 ## 5. Πηγή 4: Claude Corporate PC (Redacted) — Εταιρική Αρχιτεκτονική & Κανόνες Delphi-to-Web
 
-Από την ανάλυση των `CLAUDE-CORPORATE-PASTED-MEMORIES-2026-10-02-REDACTED.md` και `CLAUDE-CORPORATE-SCREENSHOT-MEMORIES-REDACTED.md`, εξάγονται οι θεμελιώδεις αρχές για τον εκσυγχρονισμό legacy λογισμικού Delphi σε σύγχρονο C#/Blazor/Web περιβάλλον:
+Από την ανάλυση των redacted εταιρικών σημειώσεων (`local historical notes archive`), εξάγονται οι θεμελιώδεις αρχές για τον εκσυγχρονισμό legacy λογισμικού Delphi σε σύγχρονο C#/Blazor/Web περιβάλλον:
 
 ### 5.1 Η Βάση Δεδομένων ως Μοναδική Πηγή Αλήθειας (Single Source of Truth)
 - **Κανόνας:** Πλήρης απαγόρευση αναπαραγωγής των Delphi in-memory tables (`TFDMemTable`, `TClientDataSet`, `mORMot` in-memory tables) στο Web backend.
@@ -170,61 +170,61 @@
 
 ---
 
-### 4.5 Pure-PBLang Native IDE Web Browser με Opt-In Tor Onion Routing (`~/.claude/history.jsonl`)
-- **Πηγή:** `~/.claude/history.jsonl` (835 γραμμές εντολών Claude Code σε αυτόν τον υπολογιστή)
+### 4.5 Pure-PBLang Native IDE Web Browser με Opt-In Tor Onion Routing
+- **Πηγή:** `local historical notes archive` (835 καταγεγραμμένες εντολές)
 - **Κεντρική Ιδέα:** Ενσωματωμένος Web Browser μέσα στο `pbide`, γραμμένος **100% σε Pure PBLang** (χωρίς Node.js/JS/HTML εξωτερικές εξαρτήσεις για απόλυτη ασφάλεια), με υποστήριξη HTTP/HTTPS forms (`POST`), multi-layer protocol security guard, 4K HiDPI responsive scaling και **opt-in (όχι by-default) σύνδεση στο δίκτυο Tor** με επιπλέον επίπεδα απομόνωσης.
 
-### 4.6 Drag-and-Drop Προσομοιωτής Κλασικών & Κβαντικών Κυκλωμάτων στο IDE (`~/.claude/history.jsonl`)
-- **Πηγή:** `~/.claude/history.jsonl` (`"add also another category on ide for creating circuits either normal or quantum with drag and drop elements like a simulation"`)
+### 4.6 Drag-and-Drop Προσομοιωτής Κλασικών & Κβαντικών Κυκλωμάτων στο IDE
+- **Πηγή:** `local historical notes archive` (`"add also another category on ide for creating circuits either normal or quantum with drag and drop elements like a simulation"`)
 - **Κεντρική Ιδέα:** Οπτικός σχεδιαστής και προσομοιωτής στο `pbide` / `pblang` που επιτρέπει drag-and-drop σύνθεση τόσο κλασικών ηλεκτρονικών/λογικών κυκλωμάτων (`AND`, `OR`, `XOR`, `RC/RLC`) όσο και κβαντικών κυκλωμάτων (`Hadamard`, `Pauli-X/Y/Z`, `CNOT`, `Toffoli`, statevector/Bloch sphere).
 
-### 4.7 Combined Multi-Brain MLLM (`pbAI`), Parseltongue Detector & n8n Workflow Engine (`~/.claude/history.jsonl`)
-- **Πηγή:** `~/.claude/history.jsonl` (`"combine them into one MLLM"`, `"continue with Parseltongue detector and n8n workflow engine"`, `"add modes on polyglot something about safety/security about malicious libraries"`)
+### 4.7 Combined Multi-Brain MLLM (`pbAI`), Parseltongue Detector & n8n Workflow Engine
+- **Πηγή:** `local historical notes archive` (`"combine them into one MLLM"`, `"continue with Parseltongue detector and n8n workflow engine"`, `"add modes on polyglot something about safety/security about malicious libraries"`)
 - **Κεντρική Ιδέα:**
   - Ενοποίηση πολλαπλών εγκεφάλων/μοντέλων του `pbAI` σε ενιαίο Multi-Modal/Multi-Brain LLM (`combined_mllm.sapp`).
   - **Parseltongue Detector:** Σάρωση για στεγανογραφία, αόρατους χαρακτήρες Unicode, adversarial prompt injections και κακόβουλες polyglot βιβλιοθήκες πριν την εκτέλεση FFI.
   - **Pure-PBLang n8n Workflow Engine:** Εκτέλεση DAG αυτοματισμών, triggers και webhooks απευθείας από την PBLang.
 
-### 4.8 N-Dimensional (2D/3D/4D/ND) GPU Shape Renderer & Zero-Flag CLI (`~/.claude/history.jsonl`)
-- **Πηγή:** `~/.claude/history.jsonl` (`"do that on gpu for 2d shapes/elements, i want to do that for every dimention shape/element"`, `"expand the prefix of the files of the language to .pbx,.pb,.bp,.bpx"`, `"simplify things and make them easy to use, from beginner to expert"`)
+### 4.8 N-Dimensional (2D/3D/4D/ND) GPU Shape Renderer & Zero-Flag CLI
+- **Πηγή:** `local historical notes archive` (`"do that on gpu for 2d shapes/elements, i want to do that for every dimention shape/element"`, `"expand the prefix of the files of the language to .pbx,.pb,.bp,.bpx"`, `"simplify things and make them easy to use, from beginner to expert"`)
 - **Κεντρική Ιδέα:** Γενικευμένη προβολή και rasterization σχημάτων/τανυστών αυθαίρετης διάστασης $N \ge 2$ (`2D`, `3D`, `4D` polytopes / ND tensors), υποστήριξη καταλήξεων `.sapp`, `.pb`, `.pbx`, `.bp`, `.bpx`, εντολή `pblang test` (όπως `cargo test`) και `pblang --ide` χωρίς πολύπλοκα flags.
 
-### 4.9 Ενσωματωμένο Heuristic Antivirus στο `pbos` & Ποσοτικός Προσομοιωτής Κινδύνου Χαρτοφυλακίου (`~/.claude/history.jsonl`)
-- **Πηγή:** `~/.claude/history.jsonl` (`"on future OS pbos ... add in-built antivirus"`, IBKR paper/simulation workflows)
+### 4.9 Ενσωματωμένο Heuristic Antivirus στο `pbos` & Ποσοτικός Προσομοιωτής Κινδύνου Χαρτοφυλακίου
+- **Πηγή:** `local historical notes archive` (`"on future OS pbos ... add in-built antivirus"`, IBKR paper/simulation workflows)
 - **Κεντρική Ιδέα:**
   - **Pure-PBLang Antivirus / Malware Scanner (`pbos`):** Συνδυασμός SHA-256 υπογραφών, ανάλυσης εντροπίας Shannon και ευρετικών κανόνων για εντοπισμό κακόβουλων εκτελέσιμων/scripts.
   - **Quantitative Portfolio Risk Guard Simulator:** Αυστηρά offline προσομοιωτής χαρτοφυλακίου με κανόνα διατήρησης 5–10% αποθεματικού μετρητών (cash reserve buffer), δυναμικό trailing stop και Markowitz risk/return scoring.
 
 ---
 
-### 5.8 Multi-Pass OCR & Vision Αναγνώστης Ισολογισμών με Monotonic Step Refresher (`C--sw/memory/MEMORY.md`)
-- **Πηγή:** Εταιρικός υπολογιστής Claude Code (`C--sw/memory/MEMORY.md`: `gemi-statement-ocr.md`, `gemi-reader-step-refresh.md`, `gemi-vision-reading.md`, `trial-balance-pdf-and-smarter-reader.md`)
+### 5.8 Multi-Pass OCR & Vision Αναγνώστης Ισολογισμών με Monotonic Step Refresher
+- **Πηγή:** `local historical notes archive` (redacted enterprise notes)
 - **Κεντρική Ιδέα:** Πολυφασικός αναγνώστης οικονομικών καταστάσεων/ισολογισμών:
   - **Pass 1:** Άμεση εξαγωγή δομημένου κειμένου PDF/ισοζυγίων με αυτόματη ανίχνευση στηλών.
   - **Pass 2:** OCR υψηλής ανάλυσης (`200 -> 400 DPI`) με ανίχνευση γραμμών που δεν αντιστοιχούν στο τυπικό υπόδειγμα (`StrayRows`).
   - **Pass 3:** Vision AI fallback για δύσκολες σαρώσεις.
   - **Monotonic Quality Guarantee (`ReaderStep`):** Κάθε επαναληπτική ανάγνωση συγκρίνει την πληρότητα/ακρίβεια με την προηγούμενη και **ποτέ δεν αντικαθιστά μια καλύτερη ανάγνωση με χειρότερη**.
 
-### 5.9 Επεξηγήσιμη Ιχνηλασιμότητα Υπολογισμών («Πώς υπολογίζεται») & Κανονικοποίηση Νομίσματος (`C--sw/memory/MEMORY.md`)
-- **Πηγή:** Εταιρικός υπολογιστής Claude Code (`finan-overview-calculations.md`, `drachma-account-names.md`, `calc-review-2026-10-13.md`)
+### 5.9 Επεξηγήσιμη Ιχνηλασιμότητα Υπολογισμών («Πώς υπολογίζεται») & Κανονικοποίηση Νομίσματος
+- **Πηγή:** `local historical notes archive` (redacted enterprise notes)
 - **Κεντρική Ιδέα:**
   - Κάθε αριθμητικό μέγεθος ή χρηματοοικονομικός δείκτης συνοδεύεται από δομημένο trace **«Πώς υπολογίζεται»** (τύπος, τιμές εισόδου, λογαριασμοί προέλευσης, ενδιάμεσα βήματα).
   - Κανονικοποίηση παλαιών ονομασιών λογαριασμών κατά την ανάγνωση (`AccountNames.InEuro`, π.χ. μετατροπή ιστορικών αναφορών «Δραχμές» σε «Ευρώ» στο επίπεδο παρουσίασης χωρίς αλλοίωση των πρωτογενών εγγραφών της βάσης).
 
-### 5.10 Multi-Format Document Template Transpiler & 16-Γλωσσο Context-Aware i18n (`C--sw/memory/MEMORY.md`)
-- **Πηγή:** Εταιρικός υπολογιστής Claude Code (`platform-scl-import.md`, `platform-i18n.md`, `chinese-and-eshop-languages.md`, `platform-document-templates-i18n.md`)
+### 5.10 Multi-Format Document Template Transpiler & 16-Γλωσσο Context-Aware i18n
+- **Πηγή:** `local historical notes archive` (redacted enterprise notes)
 - **Κεντρική Ιδέα:**
   - Αυτόματος μετατροπέας προτύπων εγγράφων (`.scl`, `.scl.json`, `.rtf`, `.doc`, `.odt`, `.xls`, `.csv`, `.html`) σε ενιαίο AST εγγράφου με δυναμικές μεταβλητές (`meeting.*`, `kpi.*`, `capital.*`, `company.members`).
   - Context-aware πολυγλωσσία (`Tr.Ctx`) σε 16 γλώσσες (συμπεριλαμβανομένων `el`, `en`, `de`, `es`, `it`, `uk`, `tr`, `cs`, `zh`, `zh-tw`) με διαχωρισμό γλώσσας διεπαφής και γλώσσας παραγόμενης αναφοράς, και αυστηρή διατήρηση placeholders/whitespace.
 
-### 5.11 Πειθαρχία Guard Break-Test & Ισοδυναμία Προβολής–Εξαγωγής (`C--sw-WEB/memory/MEMORY.md`)
-- **Πηγή:** Εταιρικός υπολογιστής Claude Code (`guard-break-test-mtime-trap.md`, `sales-export-view-equivalence.md`, `sales-csv-import-integrity.md`)
+### 5.11 Πειθαρχία Guard Break-Test & Ισοδυναμία Προβολής–Εξαγωγής
+- **Πηγή:** `local historical notes archive` (redacted enterprise notes)
 - **Κεντρική Ιδέα:**
   - **Guard Break-Test Discipline:** Κάθε φύλακας ασφαλείας/ποιότητας (guard) επαληθεύεται με σκόπιμη έγχυση σφάλματος (synthetic fault injection) και ανανέωση `mtime` ώστε να αποδεικνύεται ότι δεν είναι τυφλός/ταυτολογικός.
   - **Export-View Equivalence (`Q-07/Q-09`):** Εγγύηση ότι κάθε εξαγωγή (`CSV`, `XLSX`, `PDF`, `DOCX`, `HTML`) εφαρμόζει ακριβώς το ίδιο AST φίλτρων/ταξινόμησης με την ορατή λίστα της οθόνης (`visible_rows == exported_rows`).
 
-### 5.12 Πολυ-Επίπεδη Θωράκιση Ασφαλείας Εφαρμογών & Υποδομών (`C--sw-WEB/memory/MEMORY.md`)
-- **Πηγή:** Εταιρικός υπολογιστής Claude Code (`SEC-01..16`, `sales-rls-superuser-bypass.md`, `sales-pdf-renderer-egress.md`, `sales-licensing-binding-replay.md`, `hetzner-container-hardening.md`)
+### 5.12 Πολυ-Επίπεδη Θωράκιση Ασφαλείας Εφαρμογών & Υποδομών
+- **Πηγή:** `local historical notes archive` (redacted enterprise notes)
 - **Κεντρική Ιδέα:**
   - **RLS Non-Superuser Enforcement:** Απαγόρευση σύνδεσης εφαρμογής ως database superuser ώστε οι πολιτικές Row-Level Security (RLS) να επιβάλλονται καθολικά.
   - **Fail-Closed Authz & AI Tool Rights:** Απαγόρευση `null -> allow` σε ελέγχους δικαιωμάτων· κάθε AI εργαλείο ελέγχει τα δικαιώματα του τρέχοντος χρήστη πριν ανακτήσει δεδομένα.

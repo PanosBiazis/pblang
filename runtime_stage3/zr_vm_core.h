@@ -92,6 +92,7 @@ enum {
     CAP_ENV     = (1u << 8)
 };
 #define CAP_ALL 0xFFFFFFFFu
+#define CAP_KNOWN_MASK (CAP_FS | CAP_NET | CAP_HTTP | CAP_SQLITE | CAP_FFI | CAP_EXEC | CAP_GFX | CAP_SPAWN | CAP_ENV)
 
 /* ---- Object & Value Model ---- */
 
@@ -598,7 +599,9 @@ struct PbVM {
     size_t       nursery_bytes;
     size_t       nursery_threshold;
     size_t       live_bytes;
+    size_t       gc_min_bytes;
     size_t       next_gc_bytes;
+    uint64_t     last_null_barrier_seen;
     size_t       obj_count;
     size_t       gc_collections;
     size_t       nursery_collections;
@@ -616,8 +619,11 @@ struct PbVM {
     size_t       jit_total_code_bytes;
     uint64_t     jit_invocations;
 
-    /* Taint-tracking guard */
+    /* Taint-tracking guard & step budget */
     bool         taint_guard_enabled;
+    bool         taint_guard_locked;
+    uint64_t     max_steps;
+    uint64_t     step_count;
 
     /* Flight-recorder & deterministic replay */
     bool           flight_recording;
@@ -839,15 +845,16 @@ static void zr_cov_hit_branch(PbVM *vm, const PbFunc *fn, uint32_t line, uint32_
 }
 
 static inline bool vm_root_cap_allowed(const PbVM *vm, uint32_t cap_bit) {
-    if (cap_bit == CAP_FS)     return vm->caps.allow_fs;
-    if (cap_bit == CAP_NET)    return vm->caps.allow_net;
-    if (cap_bit == CAP_HTTP)   return vm->caps.allow_http;
-    if (cap_bit == CAP_SQLITE) return vm->caps.allow_sqlite;
-    if (cap_bit == CAP_FFI)    return vm->caps.allow_ffi;
-    if (cap_bit == CAP_EXEC)   return vm->caps.allow_exec;
-    if (cap_bit == CAP_GFX)    return vm->caps.allow_gfx;
-    if (cap_bit == CAP_SPAWN)  return vm->caps.allow_spawn;
-    if (cap_bit == CAP_ENV)    return vm->caps.allow_env;
+    if (cap_bit == 0 || (cap_bit & ~CAP_KNOWN_MASK) != 0) return false;
+    if ((cap_bit & CAP_FS)     && !vm->caps.allow_fs)     return false;
+    if ((cap_bit & CAP_NET)    && !vm->caps.allow_net)    return false;
+    if ((cap_bit & CAP_HTTP)   && !vm->caps.allow_http)   return false;
+    if ((cap_bit & CAP_SQLITE) && !vm->caps.allow_sqlite) return false;
+    if ((cap_bit & CAP_FFI)    && !vm->caps.allow_ffi)    return false;
+    if ((cap_bit & CAP_EXEC)   && !vm->caps.allow_exec)   return false;
+    if ((cap_bit & CAP_GFX)    && !vm->caps.allow_gfx)    return false;
+    if ((cap_bit & CAP_SPAWN)  && !vm->caps.allow_spawn)  return false;
+    if ((cap_bit & CAP_ENV)    && !vm->caps.allow_env)    return false;
     return true;
 }
 
@@ -855,8 +862,8 @@ static inline bool vm_effective_cap(const PbVM *vm, uint32_t cap_bit) {
     if (!vm_root_cap_allowed(vm, cap_bit)) return false;
     for (size_t i = 0; i < vm->frame_count; i++) {
         const CallFrame *f = &vm->frames[i];
-        if ((f->cap_mask & cap_bit) == 0) return false;
-        if (f->closure && f->closure->module && (f->closure->module->cap_mask & cap_bit) == 0) {
+        if ((f->cap_mask & cap_bit) != cap_bit) return false;
+        if (f->closure && f->closure->module && (f->closure->module->cap_mask & cap_bit) != cap_bit) {
             return false;
         }
     }
@@ -884,12 +891,36 @@ static inline void vm_push(PbVM *vm, PbValue v) {
 }
 
 static inline PbValue vm_pop(PbVM *vm) {
+    if (ZR_UNLIKELY(vm->sp == 0)) {
+        vm_error(vm, "VM stack underflow");
+        return val_nil();
+    }
     return vm->stack[--vm->sp];
 }
 
 /* ---- GC Object Allocation & Generational Write Barriers ---- */
 
-static volatile int32_t g_zr_null_vm_barrier = 0;
+static volatile uint64_t g_zr_null_vm_barrier = 0;
+
+static inline void zr_null_barrier_bump(void) {
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_fetch_add(&g_zr_null_vm_barrier, 1ULL, __ATOMIC_RELEASE);
+#elif defined(_WIN32)
+    InterlockedIncrement64((volatile LONG64 *)&g_zr_null_vm_barrier);
+#else
+    g_zr_null_vm_barrier++;
+#endif
+}
+
+static inline uint64_t zr_null_barrier_load(void) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __atomic_load_n(&g_zr_null_vm_barrier, __ATOMIC_ACQUIRE);
+#elif defined(_WIN32)
+    return (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&g_zr_null_vm_barrier, 0, 0);
+#else
+    return g_zr_null_vm_barrier;
+#endif
+}
 
 static inline void vm_write_barrier_obj(PbVM *vm, PbObj *parent, PbObj *child_obj) {
     if (!parent || !child_obj) return;
@@ -903,7 +934,7 @@ static inline void vm_write_barrier_obj(PbVM *vm, PbObj *parent, PbObj *child_ob
             }
             vm->rem_set[vm->rem_len++] = parent;
         } else {
-            zr_atomic_inc32(&g_zr_null_vm_barrier);
+            zr_null_barrier_bump();
         }
     }
 }
@@ -1622,32 +1653,39 @@ static bool vm_lookup_map_dunder(PbValue val, const char *dunder, PbValue *out_f
 static bool vm_bignum_arith(PbVM *vm, uint8_t op, PbValue a, PbValue b, PbValue *out) {
     if (is_obj_type(a, OBJ_RATIONAL) || is_obj_type(b, OBJ_RATIONAL)) {
         if (op == OP_POW) {
-            ZrRational ra;
-            ZrBigInt exp_bi;
-            if (!zr_extract_rational(a, &ra) || !zr_extract_bigint(b, &exp_bi)) {
+            ZrRational ra = {{0}, {0}};
+            ZrBigInt exp_bi = {0};
+            if (!zr_extract_rational(a, &ra)) {
+                return vm_error(vm, "rational ** requires rational base");
+            }
+            if (!zr_extract_bigint(b, &exp_bi)) {
+                zr_rat_free(&ra);
                 return vm_error(vm, "rational ** requires integer exponent");
             }
             int esign = exp_bi.sign;
             exp_bi.sign = exp_bi.len ? 1 : 0;
             uint64_t exp_u = (uint64_t)zr_bi_to_f64(&exp_bi);
             zr_bi_free(&exp_bi);
-            ZrBigInt pn, pd;
-            zr_bi_pow(&pn, &ra.num, exp_u);
-            zr_bi_pow(&pd, &ra.den, exp_u);
+            ZrBigInt pn = {0}, pd = {0};
+            bool pow_ok = zr_bi_pow(&pn, &ra.num, exp_u) && zr_bi_pow(&pd, &ra.den, exp_u);
             zr_rat_free(&ra);
-            ZrRational rr;
+            if (!pow_ok) {
+                zr_bi_free(&pn); zr_bi_free(&pd);
+                return vm_error(vm, "rational exponent too large");
+            }
+            ZrRational rr = {{0}, {0}};
             bool ok = (esign < 0) ? zr_rat_init_norm(&rr, &pd, &pn) : zr_rat_init_norm(&rr, &pn, &pd);
             zr_bi_free(&pn); zr_bi_free(&pd);
             if (!ok) return vm_error(vm, "division by zero in rational power");
             *out = pb_rational_new_take(vm, &rr);
             return true;
         }
-        ZrRational ra, rb, rr;
+        ZrRational ra = {{0}, {0}}, rb = {{0}, {0}}, rr = {{0}, {0}};
         if (!zr_extract_rational(a, &ra)) return vm_error(vm, "invalid rational left operand");
         if (!zr_extract_rational(b, &rb)) { zr_rat_free(&ra); return vm_error(vm, "invalid rational right operand"); }
         bool ok = true;
         if (op == OP_ADD || op == OP_SUB) {
-            ZrBigInt t1, t2, num, den;
+            ZrBigInt t1 = {0}, t2 = {0}, num = {0}, den = {0};
             zr_bi_mul(&t1, &ra.num, &rb.den);
             zr_bi_mul(&t2, &rb.num, &ra.den);
             if (op == OP_ADD) zr_bi_add(&num, &t1, &t2);
@@ -1656,13 +1694,13 @@ static bool vm_bignum_arith(PbVM *vm, uint8_t op, PbValue a, PbValue b, PbValue 
             ok = zr_rat_init_norm(&rr, &num, &den);
             zr_bi_free(&t1); zr_bi_free(&t2); zr_bi_free(&num); zr_bi_free(&den);
         } else if (op == OP_MUL) {
-            ZrBigInt num, den;
+            ZrBigInt num = {0}, den = {0};
             zr_bi_mul(&num, &ra.num, &rb.num);
             zr_bi_mul(&den, &ra.den, &rb.den);
             ok = zr_rat_init_norm(&rr, &num, &den);
             zr_bi_free(&num); zr_bi_free(&den);
         } else if (op == OP_DIV) {
-            ZrBigInt num, den;
+            ZrBigInt num = {0}, den = {0};
             zr_bi_mul(&num, &ra.num, &rb.den);
             zr_bi_mul(&den, &ra.den, &rb.num);
             ok = zr_rat_init_norm(&rr, &num, &den);
@@ -1678,7 +1716,7 @@ static bool vm_bignum_arith(PbVM *vm, uint8_t op, PbValue a, PbValue b, PbValue 
     }
 
     if (is_obj_type(a, OBJ_DECIMAL) || is_obj_type(b, OBJ_DECIMAL)) {
-        ZrDecimal da, db, dr;
+        ZrDecimal da = {{0}, 0}, db = {{0}, 0}, dr = {{0}, 0};
         if (!zr_extract_decimal(a, &da)) return vm_error(vm, "invalid decimal left operand");
         if (!zr_extract_decimal(b, &db)) { zr_dec_free(&da); return vm_error(vm, "invalid decimal right operand"); }
         if (op == OP_ADD || op == OP_SUB) {
@@ -1696,7 +1734,7 @@ static bool vm_bignum_arith(PbVM *vm, uint8_t op, PbValue a, PbValue b, PbValue 
         } else if (op == OP_DIV) {
             if (db.coeff.sign == 0) { zr_dec_free(&da); zr_dec_free(&db); return vm_error(vm, "decimal division by zero"); }
             int32_t extra = 28;
-            ZrBigInt scaled, rem;
+            ZrBigInt scaled = {0}, rem = {0};
             zr_bi_copy(&scaled, &da.coeff);
             for (int32_t i = 0; i < extra; i++) zr_bi_mul_u32_ip(&scaled, 10);
             zr_bi_divmod(&dr.coeff, &rem, &scaled, &db.coeff);
@@ -1713,7 +1751,7 @@ static bool vm_bignum_arith(PbVM *vm, uint8_t op, PbValue a, PbValue b, PbValue 
         return true;
     }
 
-    ZrBigInt ba, bb, br, rem;
+    ZrBigInt ba = {0}, bb = {0}, br = {0}, rem = {0};
     if (!zr_extract_bigint(a, &ba)) return vm_error(vm, "bigint arithmetic requires integer operands");
     if (!zr_extract_bigint(b, &bb)) { zr_bi_free(&ba); return vm_error(vm, "bigint arithmetic requires integer operands"); }
     zr_bi_init(&br);
@@ -1731,7 +1769,7 @@ static bool vm_bignum_arith(PbVM *vm, uint8_t op, PbValue a, PbValue b, PbValue 
     } else if (op == OP_POW) {
         if (bb.sign < 0) { zr_bi_free(&ba); zr_bi_free(&bb); return vm_error(vm, "bigint ** negative exponent requires rational()"); }
         uint64_t exp_u = (uint64_t)zr_bi_to_f64(&bb);
-        if (!zr_bi_pow(&br, &ba, exp_u)) { zr_bi_free(&ba); zr_bi_free(&bb); return vm_error(vm, "bigint exponent too large"); }
+        if (!zr_bi_pow(&br, &ba, exp_u)) { zr_bi_free(&ba); zr_bi_free(&bb); zr_bi_free(&br); return vm_error(vm, "bigint exponent too large"); }
     }
     zr_bi_free(&ba); zr_bi_free(&bb);
     *out = pb_bigint_new_take(vm, &br);
@@ -1740,9 +1778,12 @@ static bool vm_bignum_arith(PbVM *vm, uint8_t op, PbValue a, PbValue b, PbValue 
 
 static bool vm_bignum_cmp(PbVM *vm, PbValue a, PbValue b, int *out_cmp) {
     if (is_obj_type(a, OBJ_RATIONAL) || is_obj_type(b, OBJ_RATIONAL)) {
-        ZrRational ra, rb;
-        if (!zr_extract_rational(a, &ra) || !zr_extract_rational(b, &rb)) return vm_error(vm, "cannot compare values");
-        ZrBigInt lhs, rhs;
+        ZrRational ra = {{0}, {0}}, rb = {{0}, {0}};
+        if (!zr_extract_rational(a, &ra) || !zr_extract_rational(b, &rb)) {
+            zr_rat_free(&ra); zr_rat_free(&rb);
+            return vm_error(vm, "cannot compare values");
+        }
+        ZrBigInt lhs = {0}, rhs = {0};
         zr_bi_mul(&lhs, &ra.num, &rb.den);
         zr_bi_mul(&rhs, &rb.num, &ra.den);
         *out_cmp = zr_bi_cmp(&lhs, &rhs);
@@ -1750,8 +1791,11 @@ static bool vm_bignum_cmp(PbVM *vm, PbValue a, PbValue b, int *out_cmp) {
         return true;
     }
     if (is_obj_type(a, OBJ_DECIMAL) || is_obj_type(b, OBJ_DECIMAL)) {
-        ZrDecimal da, db;
-        if (!zr_extract_decimal(a, &da) || !zr_extract_decimal(b, &db)) return vm_error(vm, "cannot compare values");
+        ZrDecimal da = {{0}, 0}, db = {{0}, 0};
+        if (!zr_extract_decimal(a, &da) || !zr_extract_decimal(b, &db)) {
+            zr_dec_free(&da); zr_dec_free(&db);
+            return vm_error(vm, "cannot compare values");
+        }
         int32_t sc = da.scale > db.scale ? da.scale : db.scale;
         while (da.scale < sc) { zr_bi_mul_u32_ip(&da.coeff, 10); da.scale++; }
         while (db.scale < sc) { zr_bi_mul_u32_ip(&db.coeff, 10); db.scale++; }
@@ -1767,7 +1811,7 @@ static bool vm_bignum_cmp(PbVM *vm, PbValue a, PbValue b, int *out_cmp) {
         double fa = is_obj_type(a, OBJ_BIGINT) ? zr_bi_to_f64(&AS_BIGINT(a)->v) : a.as.num;
         double fb = is_obj_type(b, OBJ_BIGINT) ? zr_bi_to_f64(&AS_BIGINT(b)->v) : b.as.num;
         if (floor(fa) == fa && floor(fb) == fb) {
-            ZrBigInt ba, bb;
+            ZrBigInt ba = {0}, bb = {0};
             if (zr_extract_bigint(a, &ba) && zr_extract_bigint(b, &bb)) {
                 *out_cmp = zr_bi_cmp(&ba, &bb);
                 zr_bi_free(&ba); zr_bi_free(&bb);
@@ -2064,14 +2108,15 @@ static void vm_collect_nursery(PbVM *vm) {
     }
     vm->rem_len = 0;
 
-    if (g_zr_null_vm_barrier != 0) {
+    uint64_t cur_null_bar = zr_null_barrier_load();
+    if (cur_null_bar != vm->last_null_barrier_seen) {
         for (PbObj *p = vm->objects; p != NULL; p = p->next) {
             if (p->gc_rem) {
                 gc_scan_children_nursery(p);
                 p->gc_rem = 0;
             }
         }
-        g_zr_null_vm_barrier = 0;
+        vm->last_null_barrier_seen = cur_null_bar;
     }
 
     PbObj *cur = vm->nursery_objects;
@@ -2156,7 +2201,7 @@ static void vm_collect_garbage(PbVM *vm, size_t *out_arr, size_t *out_map, size_
         }
     }
 
-    size_t min_thresh = (sizeof(void *) <= 4) ? (512u * 1024u) : (2u * 1024u * 1024u);
+    size_t min_thresh = vm->gc_min_bytes ? vm->gc_min_bytes : ((sizeof(void *) <= 4) ? (512u * 1024u) : (2u * 1024u * 1024u));
     size_t doubled = vm->live_bytes * 2;
     vm->next_gc_bytes = (doubled > min_thresh) ? doubled : min_thresh;
     vm->full_collections++;
@@ -2887,6 +2932,10 @@ static bool vm_execute_until(PbVM *vm, size_t stop_frame_depth, PbValue *out_ret
     };
 #define ZR_CASE(name) lbl_##name:
 #define ZR_DISPATCH() do { \
+    if (ZR_UNLIKELY(vm->max_steps != 0 && ++vm->step_count > vm->max_steps)) { \
+        vm_error(vm, "execution step budget exceeded (max_steps=%llu)", (unsigned long long)vm->max_steps); \
+        return false; \
+    } \
     if (__builtin_expect(frame->ip >= fn->code_len, 0)) goto frame_falloff; \
     ins = &fn->code[frame->ip++]; \
     if (ZR_UNLIKELY(vm->cov_enabled)) zr_cov_hit_line(vm, fn, ins->line); \
@@ -2915,6 +2964,10 @@ next_iter:;
     if (vm->exited || vm->frame_count <= stop_frame_depth) {
         if (out_ret) *out_ret = val_nil();
         return true;
+    }
+    if (ZR_UNLIKELY(vm->max_steps != 0 && ++vm->step_count > vm->max_steps)) {
+        vm_error(vm, "execution step budget exceeded (max_steps=%llu)", (unsigned long long)vm->max_steps);
+        return false;
     }
     if (frame->ip >= fn->code_len) goto frame_falloff;
     ins = &fn->code[frame->ip++];
@@ -3220,7 +3273,12 @@ next_iter:;
             vm_push_root(vm, val_obj(cl));
             for (uint32_t i = 0; i < ins->n_caps; i++) {
                 if (ins->caps[i].is_local) {
-                    cl->upvalues[i] = vm_capture_upvalue(vm, frame->base + 1 + (size_t)ins->caps[i].idx);
+                    size_t cap_slot = frame->base + 1 + (size_t)ins->caps[i].idx;
+                    if (cap_slot >= vm->sp) {
+                        vm_pop_roots(vm, 1);
+                        RUNTIME_ERR("closure local capture slot out of bounds");
+                    }
+                    cl->upvalues[i] = vm_capture_upvalue(vm, cap_slot);
                 } else {
                     if (ins->caps[i].idx >= frame->closure->upvalue_count) {
                         vm_pop_roots(vm, 1);
@@ -4121,12 +4179,27 @@ static void vm_register_builtin(PbVM *vm, const char *name, PbBuiltinFn fn) {
     pb_map_set_cstr(vm, vm->builtins, name, val_builtin(id));
 }
 
+static size_t zr_vm_gc_watermark_bytes(void) {
+    size_t def_bytes = (sizeof(void *) <= 4) ? (512u * 1024u) : (2u * 1024u * 1024u);
+    const char *env = getenv("PBLANG_GC_WATERMARK_MB");
+    if (!env || !env[0]) return def_bytes;
+    char *endp = NULL;
+    long mb = strtol(env, &endp, 10);
+    if (endp == env || mb <= 0) return def_bytes;
+    if (mb < 2) mb = 2;
+    long max_mb = (sizeof(void *) <= 4) ? 256 : 2048;
+    if (mb > max_mb) mb = max_mb;
+    return (size_t)mb * (size_t)(1024u * 1024u);
+}
+
 static void vm_init(PbVM *vm) {
     memset(vm, 0, sizeof(*vm));
     vm->gc_inhibit = 1;
     vm->nursery_enabled = false;
     vm->nursery_threshold = (sizeof(void *) <= 4) ? (256u * 1024u) : (512u * 1024u);
-    vm->next_gc_bytes = (sizeof(void *) <= 4) ? (512u * 1024u) : (2u * 1024u * 1024u);
+    vm->gc_min_bytes = zr_vm_gc_watermark_bytes();
+    vm->next_gc_bytes = vm->gc_min_bytes;
+    vm->last_null_barrier_seen = zr_null_barrier_load();
     vm->stack_cap = ZR_STACK_INIT;
     vm->stack = (PbValue *)zr_xcalloc(vm->stack_cap, sizeof(PbValue));
     zr_caps_init_default(&vm->caps);

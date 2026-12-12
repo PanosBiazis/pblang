@@ -666,14 +666,16 @@ static bool zr_arm64_emulate_words(PbVM *vm, const uint32_t *words, size_t nword
         } else if ((w & 0xFFC00000u) == 0xFD400000u) { /* LDR Dt, [Xn|SP, #(uimm12*8)] */
             uint32_t rt = w & 31u, rn = (w >> 5) & 31u;
             uint64_t base = (rn == 31u) ? sp : x[rn];
-            uint64_t addr = base + (uint64_t)((w >> 10) & 0xFFFu) * 8ULL;
-            if (addr + 8u > A64_MEM_TOTAL) { free(mem); return vm_error(vm, "jit_emulate_arm64: OOB LDR D"); }
+            uint64_t off  = (uint64_t)((w >> 10) & 0xFFFu) * 8ULL;
+            if (base > A64_MEM_TOTAL - 8u || off > A64_MEM_TOTAL - 8u - base) { free(mem); return vm_error(vm, "jit_emulate_arm64: OOB LDR D"); }
+            uint64_t addr = base + off;
             memcpy(&d[rt], mem + addr, 8u);
         } else if ((w & 0xFFC00000u) == 0xFD000000u) { /* STR Dt, [Xn|SP, #(uimm12*8)] */
             uint32_t rt = w & 31u, rn = (w >> 5) & 31u;
             uint64_t base = (rn == 31u) ? sp : x[rn];
-            uint64_t addr = base + (uint64_t)((w >> 10) & 0xFFFu) * 8ULL;
-            if (addr + 8u > A64_MEM_TOTAL) { free(mem); return vm_error(vm, "jit_emulate_arm64: OOB STR D"); }
+            uint64_t off  = (uint64_t)((w >> 10) & 0xFFFu) * 8ULL;
+            if (base > A64_MEM_TOTAL - 8u || off > A64_MEM_TOTAL - 8u - base) { free(mem); return vm_error(vm, "jit_emulate_arm64: OOB STR D"); }
+            uint64_t addr = base + off;
             memcpy(mem + addr, &d[rt], 8u);
         } else if ((w & 0xFF800000u) == 0xD2800000u) { /* MOVZ Xd, #imm16, LSL #(hw*16) */
             uint32_t rd = w & 31u, hw = (w >> 21) & 3u, imm16 = (w >> 5) & 0xFFFFu;
@@ -744,15 +746,17 @@ static bool zr_arm64_emulate_words(PbVM *vm, const uint32_t *words, size_t nword
         } else if ((w & 0xFFC00000u) == 0xB9000000u) { /* STR Wt, [Xn, #(uimm12*4)] */
             uint32_t rt = w & 31u, rn = (w >> 5) & 31u;
             uint64_t base = (rn == 31u) ? sp : x[rn];
-            uint64_t addr = base + (uint64_t)((w >> 10) & 0xFFFu) * 4ULL;
-            if (addr + 4u > A64_MEM_TOTAL) { free(mem); return vm_error(vm, "jit_emulate_arm64: OOB STR W"); }
+            uint64_t off  = (uint64_t)((w >> 10) & 0xFFFu) * 4ULL;
+            if (base > A64_MEM_TOTAL - 4u || off > A64_MEM_TOTAL - 4u - base) { free(mem); return vm_error(vm, "jit_emulate_arm64: OOB STR W"); }
+            uint64_t addr = base + off;
             uint32_t wv = (rt < 31u) ? (uint32_t)x[rt] : 0u;
             memcpy(mem + addr, &wv, 4u);
         } else if ((w & 0xFFC00000u) == 0xB9400000u) { /* LDR Wt, [Xn, #(uimm12*4)] */
             uint32_t rt = w & 31u, rn = (w >> 5) & 31u;
             uint64_t base = (rn == 31u) ? sp : x[rn];
-            uint64_t addr = base + (uint64_t)((w >> 10) & 0xFFFu) * 4ULL;
-            if (addr + 4u > A64_MEM_TOTAL) { free(mem); return vm_error(vm, "jit_emulate_arm64: OOB LDR W"); }
+            uint64_t off  = (uint64_t)((w >> 10) & 0xFFFu) * 4ULL;
+            if (base > A64_MEM_TOTAL - 4u || off > A64_MEM_TOTAL - 4u - base) { free(mem); return vm_error(vm, "jit_emulate_arm64: OOB LDR W"); }
+            uint64_t addr = base + off;
             uint32_t wv = 0u;
             memcpy(&wv, mem + addr, 4u);
             if (rt < 31u) x[rt] = (uint64_t)wv;

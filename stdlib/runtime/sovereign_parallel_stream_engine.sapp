@@ -176,7 +176,59 @@ fn par_chunk_plan(total_items, workers = 4, min_chunk = 16) {
     };
 }
 
-fn par_map_reduce(items, map_fn, reduce_fn, init_acc, workers = 4) {
+fn _ps_should_use_os_threads(tile_count, n, opts) {
+    if tile_count <= 1 or n < 256 {
+        return false;
+    }
+    if not is_map(opts) {
+        return false;
+    }
+    return map_get(opts, "os_threads", false) == true;
+}
+
+fn _ps_spawn_map_tile(items, s_idx, e_idx, map_fn) {
+    return spawn(fn() {
+        let bucket = [];
+        let i = s_idx;
+        while i < e_idx {
+            push(bucket, map_fn(items[i]));
+            i = i + 1;
+        }
+        return bucket;
+    });
+}
+
+fn _ps_spawn_score_tile(items, s_idx, e_idx, score_fn, k) {
+    return spawn(fn() {
+        let ltop = [];
+        let kept_local = 0;
+        let i = s_idx;
+        while i < e_idx {
+            let item = items[i];
+            let raw_sc = score_fn(item);
+            let keep = false;
+            let sc_val = 0.0;
+            if is_number(raw_sc) and num_isfinite(raw_sc) {
+                keep = true;
+                sc_val = raw_sc * 1.0;
+            } elif is_map(raw_sc) and map_get(raw_sc, "keep", true) == true {
+                let sv = map_get(raw_sc, "score", nil);
+                if is_number(sv) and num_isfinite(sv) {
+                    keep = true;
+                    sc_val = sv * 1.0;
+                }
+            }
+            if keep {
+                kept_local = kept_local + 1;
+                ltop = _ps_topk_insert(ltop, map{ index: i, score: sc_val, item: item }, k);
+            }
+            i = i + 1;
+        }
+        return map{ ltop: ltop, kept: kept_local };
+    });
+}
+
+fn par_map_reduce(items, map_fn, reduce_fn, init_acc, workers = 4, opts = nil) {
     if not is_array(items) {
         return map{ ok: false, error: "items_must_be_array" };
     }
@@ -190,35 +242,70 @@ fn par_map_reduce(items, map_fn, reduce_fn, init_acc, workers = 4) {
     let tiles = plan["tiles"];
     let tile_count = len(tiles);
 
-    // Phase 1: Partitioned independent tile mapping
+    // Phase 1: Partitioned independent tile mapping (real OS threads when requested & eligible,
+    // with automatic safe single-core fallback so drift == 0.0 everywhere)
     let mapped_tiles = [];
-    let ti = 0;
-    while ti < tile_count {
-        let tile = tiles[ti];
-        let s_idx = tile["start"];
-        let e_idx = tile["end"];
-        let bucket = [];
-        let i = s_idx;
-        while i < e_idx {
-            push(bucket, map_fn(items[i]));
-            i = i + 1;
+    let os_threads_used = false;
+    if _ps_should_use_os_threads(tile_count, n, opts) {
+        try {
+            let handles = [];
+            let hi = 0;
+            while hi < tile_count {
+                let tile = tiles[hi];
+                push(handles, _ps_spawn_map_tile(items, tile["start"], tile["end"], map_fn));
+                hi = hi + 1;
+            }
+            let joined = join_all(handles);
+            if is_array(joined) and len(joined) == tile_count {
+                let valid_join = true;
+                let vi = 0;
+                while vi < tile_count {
+                    if not is_array(joined[vi]) or len(joined[vi]) != tiles[vi]["count"] {
+                        valid_join = false;
+                        break;
+                    }
+                    vi = vi + 1;
+                }
+                if valid_join {
+                    mapped_tiles = joined;
+                    os_threads_used = true;
+                }
+            }
+        } catch _e {
+            mapped_tiles = [];
+            os_threads_used = false;
         }
-        push(mapped_tiles, bucket);
-        ti = ti + 1;
+    }
+
+    if not os_threads_used {
+        let ti = 0;
+        while ti < tile_count {
+            let tile = tiles[ti];
+            let s_idx = tile["start"];
+            let e_idx = tile["end"];
+            let bucket = [];
+            let i = s_idx;
+            while i < e_idx {
+                push(bucket, map_fn(items[i]));
+                i = i + 1;
+            }
+            push(mapped_tiles, bucket);
+            ti = ti + 1;
+        }
     }
 
     // Phase 2: Deterministic ordered reduction (bit-exact drift == 0.0 vs sequential)
     let acc = init_acc;
-    ti = 0;
-    while ti < tile_count {
-        let bucket = mapped_tiles[ti];
+    let rti = 0;
+    while rti < tile_count {
+        let bucket = mapped_tiles[rti];
         let bn = len(bucket);
         let bi = 0;
         while bi < bn {
             acc = reduce_fn(acc, bucket[bi]);
             bi = bi + 1;
         }
-        ti = ti + 1;
+        rti = rti + 1;
     }
 
     return map{
@@ -226,6 +313,7 @@ fn par_map_reduce(items, map_fn, reduce_fn, init_acc, workers = 4) {
         result: acc,
         chunks: tile_count,
         workers_used: tile_count,
+        os_threads_used: os_threads_used,
         items_processed: n,
         elapsed_ms: _ps_elapsed_ms(t0),
         tiles: tiles
@@ -268,7 +356,7 @@ fn _ps_topk_insert(arr, entry, max_k) {
     return arr;
 }
 
-fn par_batch_filter_rank(items, score_fn, top_k = 5, workers = 4) {
+fn par_batch_filter_rank(items, score_fn, top_k = 5, workers = 4, opts = nil) {
     if not is_array(items) {
         return map{ ok: false, error: "items_must_be_array" };
     }
@@ -289,6 +377,7 @@ fn par_batch_filter_rank(items, score_fn, top_k = 5, workers = 4) {
             items_scanned: n,
             candidates_kept: 0,
             chunks: 0,
+            os_threads_used: false,
             elapsed_ms: _ps_elapsed_ms(t0),
             ranked: []
         };
@@ -299,52 +388,94 @@ fn par_batch_filter_rank(items, score_fn, top_k = 5, workers = 4) {
     let tile_count = len(tiles);
     let local_tops = [];
     let kept_total = 0;
+    let os_threads_used = false;
 
     // Phase 1: Per-tile scoring, filtering, and local top-K maintenance
-    let ti = 0;
-    while ti < tile_count {
-        let tile = tiles[ti];
-        let s_idx = tile["start"];
-        let e_idx = tile["end"];
-        let ltop = [];
-        let i = s_idx;
-        while i < e_idx {
-            let item = items[i];
-            let raw_sc = score_fn(item);
-            let keep = false;
-            let sc_val = 0.0;
-            if is_number(raw_sc) and num_isfinite(raw_sc) {
-                keep = true;
-                sc_val = raw_sc * 1.0;
-            } elif is_map(raw_sc) and map_get(raw_sc, "keep", true) == true {
-                let sv = map_get(raw_sc, "score", nil);
-                if is_number(sv) and num_isfinite(sv) {
-                    keep = true;
-                    sc_val = sv * 1.0;
+    // (real multi-core OS threads when opts.os_threads == true and eligible, with safe fallback)
+    if _ps_should_use_os_threads(tile_count, n, opts) {
+        try {
+            let handles = [];
+            let hi = 0;
+            while hi < tile_count {
+                let tile = tiles[hi];
+                push(handles, _ps_spawn_score_tile(items, tile["start"], tile["end"], score_fn, k));
+                hi = hi + 1;
+            }
+            let joined = join_all(handles);
+            if is_array(joined) and len(joined) == tile_count {
+                let valid_join = true;
+                let tmp_tops = [];
+                let tmp_kept = 0;
+                let vi = 0;
+                while vi < tile_count {
+                    let row = joined[vi];
+                    if not is_map(row) or not map_has(row, "ltop") or not is_array(row["ltop"]) or not is_number(row["kept"]) {
+                        valid_join = false;
+                        break;
+                    }
+                    push(tmp_tops, row["ltop"]);
+                    tmp_kept = tmp_kept + row["kept"];
+                    vi = vi + 1;
+                }
+                if valid_join {
+                    local_tops = tmp_tops;
+                    kept_total = tmp_kept;
+                    os_threads_used = true;
                 }
             }
-            if keep {
-                kept_total = kept_total + 1;
-                ltop = _ps_topk_insert(ltop, map{ index: i, score: sc_val, item: item }, k);
-            }
-            i = i + 1;
+        } catch _e {
+            local_tops = [];
+            kept_total = 0;
+            os_threads_used = false;
         }
-        push(local_tops, ltop);
-        ti = ti + 1;
+    }
+
+    if not os_threads_used {
+        let ti = 0;
+        while ti < tile_count {
+            let tile = tiles[ti];
+            let s_idx = tile["start"];
+            let e_idx = tile["end"];
+            let ltop = [];
+            let i = s_idx;
+            while i < e_idx {
+                let item = items[i];
+                let raw_sc = score_fn(item);
+                let keep = false;
+                let sc_val = 0.0;
+                if is_number(raw_sc) and num_isfinite(raw_sc) {
+                    keep = true;
+                    sc_val = raw_sc * 1.0;
+                } elif is_map(raw_sc) and map_get(raw_sc, "keep", true) == true {
+                    let sv = map_get(raw_sc, "score", nil);
+                    if is_number(sv) and num_isfinite(sv) {
+                        keep = true;
+                        sc_val = sv * 1.0;
+                    }
+                }
+                if keep {
+                    kept_total = kept_total + 1;
+                    ltop = _ps_topk_insert(ltop, map{ index: i, score: sc_val, item: item }, k);
+                }
+                i = i + 1;
+            }
+            push(local_tops, ltop);
+            ti = ti + 1;
+        }
     }
 
     // Phase 2: Deterministic merge of tile-local top-K heaps
     let merged = [];
-    ti = 0;
-    while ti < tile_count {
-        let ltop = local_tops[ti];
+    let mti = 0;
+    while mti < tile_count {
+        let ltop = local_tops[mti];
         let ln = len(ltop);
         let li = 0;
         while li < ln {
             merged = _ps_topk_insert(merged, ltop[li], k);
             li = li + 1;
         }
-        ti = ti + 1;
+        mti = mti + 1;
     }
 
     return map{
@@ -353,6 +484,7 @@ fn par_batch_filter_rank(items, score_fn, top_k = 5, workers = 4) {
         items_scanned: n,
         candidates_kept: kept_total,
         chunks: tile_count,
+        os_threads_used: os_threads_used,
         elapsed_ms: _ps_elapsed_ms(t0),
         ranked: merged
     };

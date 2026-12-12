@@ -97,8 +97,8 @@ typedef int zr_sock_t;
 #include <string.h>
 #include <time.h>
 
-#define PBLANG_ZR_VERSION "5.20.0"
-#define PBLANG_ZR_BANNER  "pblang 5.20.0 (sovereign zero-rust runtime)"
+#define PBLANG_ZR_VERSION "5.21.0"
+#define PBLANG_ZR_BANNER  "pblang 5.21.0 (sovereign zero-rust runtime)"
 
 #if defined(__GNUC__) || defined(__clang__)
 #define ZR_LIKELY(x)   __builtin_expect(!!(x), 1)
@@ -1430,19 +1430,20 @@ static bool zr_rat_from_str(ZrRational *r, const char *s) {
             }
             p++;
         }
-        ZrBigInt n, ten, d;
+        ZrBigInt n = {0}, ten = {0}, d = {0};
         bool ok = zr_bi_from_str(&n, digits.data ? digits.data : "");
         zr_buf_free(&digits);
-        if (!ok) return false;
+        if (!ok) { zr_bi_free(&n); return false; }
         zr_bi_from_i64(&ten, 10);
-        zr_bi_pow(&d, &ten, frac_digits);
+        bool pow_ok = zr_bi_pow(&d, &ten, frac_digits);
         zr_bi_free(&ten);
+        if (!pow_ok) { zr_bi_free(&n); zr_bi_free(&d); return false; }
         bool r_ok = zr_rat_init_norm(r, &n, &d);
         zr_bi_free(&n); zr_bi_free(&d);
         return r_ok;
     }
-    ZrBigInt n, d;
-    if (!zr_bi_from_str(&n, s)) return false;
+    ZrBigInt n = {0}, d = {0};
+    if (!zr_bi_from_str(&n, s)) { zr_bi_free(&n); return false; }
     zr_bi_from_i64(&d, 1);
     bool r_ok = zr_rat_init_norm(r, &n, &d);
     zr_bi_free(&n); zr_bi_free(&d);
@@ -1461,10 +1462,10 @@ static void zr_dec_normalize(ZrDecimal *d) {
         d->scale = 0;
         return;
     }
-    ZrBigInt ten;
+    ZrBigInt ten = {0};
     zr_bi_from_i64(&ten, 10);
     while (d->scale > 0) {
-        ZrBigInt q, r;
+        ZrBigInt q = {0}, r = {0};
         zr_bi_divmod(&q, &r, &d->coeff, &ten);
         if (r.sign == 0) {
             zr_bi_free(&r);
@@ -1491,14 +1492,17 @@ static bool zr_dec_from_str(ZrDecimal *d, const char *s) {
     ZrBuf digits;
     zr_buf_init(&digits);
     bool seen_dot = false;
-    int32_t scale = 0;
+    int64_t scale64 = 0;
     while (*s && !isspace((unsigned char)*s) && *s != 'e' && *s != 'E') {
         if (*s == '.') {
             if (seen_dot) { zr_buf_free(&digits); return false; }
             seen_dot = true;
         } else if (*s >= '0' && *s <= '9') {
             zr_buf_push(&digits, *s);
-            if (seen_dot) scale++;
+            if (seen_dot) {
+                scale64++;
+                if (scale64 > 100000) { zr_buf_free(&digits); return false; }
+            }
         } else if (*s != '_') {
             zr_buf_free(&digits);
             return false;
@@ -1507,8 +1511,18 @@ static bool zr_dec_from_str(ZrDecimal *d, const char *s) {
     }
     if (*s == 'e' || *s == 'E') {
         s++;
-        int exp_val = atoi(s);
-        scale -= exp_val;
+        int exp_sign = 1;
+        if (*s == '-') { exp_sign = -1; s++; }
+        else if (*s == '+') { s++; }
+        if (!(*s >= '0' && *s <= '9')) { zr_buf_free(&digits); return false; }
+        int64_t exp_mag = 0;
+        while (*s >= '0' && *s <= '9') {
+            exp_mag = exp_mag * 10 + (int64_t)(*s - '0');
+            if (exp_mag > 100000) { zr_buf_free(&digits); return false; }
+            s++;
+        }
+        scale64 -= (exp_sign * exp_mag);
+        if (scale64 > 100000 || scale64 < -100000) { zr_buf_free(&digits); return false; }
     }
     if (digits.len == 0) {
         zr_buf_free(&digits);
@@ -1518,6 +1532,7 @@ static bool zr_dec_from_str(ZrDecimal *d, const char *s) {
     zr_buf_free(&digits);
     if (!ok) return false;
     if (d->coeff.sign != 0) d->coeff.sign = sign;
+    int32_t scale = (int32_t)scale64;
     while (scale < 0) {
         zr_bi_mul_u32_ip(&d->coeff, 10);
         scale++;

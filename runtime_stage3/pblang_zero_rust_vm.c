@@ -39,7 +39,7 @@
 #include <sys/resource.h>
 #endif
 
-#define PBLANG_ZR_VERSION_STR "pblang 5.20.0 (sovereign zero-rust runtime; compat 1.5.0)"
+#define PBLANG_ZR_VERSION_STR "pblang 5.21.0 (sovereign zero-rust runtime; compat 1.5.0)"
 
 static bool zr_stdin_is_tty(void) {
 #if defined(__wasi__)
@@ -247,6 +247,11 @@ static bool zr_is_cap_flag(const char *arg) {
            strcmp(arg, "--ffi-allow-all") == 0;
 }
 
+static bool zr_is_escalating_cap_flag(const char *arg) {
+    return strncmp(arg, "--allow-", 8) == 0 ||
+           strcmp(arg, "--ffi-allow-all") == 0;
+}
+
 typedef struct {
     bool        strict_taint;
     const char *record_path;
@@ -262,7 +267,10 @@ static int zr_cmd_eval_ex(const char *self_exe, const char *code_str, const ZrCa
     PbVM vm;
     vm_init(&vm);
     vm.caps = *caps;
-    if (opts && opts->strict_taint) vm.taint_guard_enabled = true;
+    if (opts && opts->strict_taint) {
+        vm.taint_guard_enabled = true;
+        vm.taint_guard_locked = true;
+    }
     if (opts && opts->prof_enabled) vm.prof_enabled = true;
     zr_configure_vm_paths(&vm, self_exe, "<eval>", stdlib_override);
     vm.cli_argc = script_argc;
@@ -354,7 +362,10 @@ static int zr_cmd_run_file_ex(const char *self_exe, const char *target_file, con
     PbVM *vmp = (PbVM *)zr_xcalloc(1, sizeof(PbVM));
     vm_init(vmp);
     vmp->caps = *caps;
-    if (opts && opts->strict_taint) vmp->taint_guard_enabled = true;
+    if (opts && opts->strict_taint) {
+        vmp->taint_guard_enabled = true;
+        vmp->taint_guard_locked = true;
+    }
     if (opts && opts->prof_enabled) vmp->prof_enabled = true;
     zr_configure_vm_paths(vmp, self_exe, target_file, stdlib_override);
     vmp->cli_argc = script_argc;
@@ -2235,7 +2246,10 @@ static int zr_cmd_test(const char *self_exe, int argc, char **argv) {
         PbVM vm;
         vm_init(&vm);
         vm.caps = caps;
-        if (strict_taint) vm.taint_guard_enabled = true;
+        if (strict_taint) {
+            vm.taint_guard_enabled = true;
+            vm.taint_guard_locked = true;
+        }
         zr_configure_vm_paths(&vm, self_exe, fpath, stdlib_override);
         if (discovered_stdlib[0] == '\0' && vm.stdlib_root && vm.stdlib_root[0]) {
             snprintf(discovered_stdlib, sizeof(discovered_stdlib), "%s", vm.stdlib_root);
@@ -3090,12 +3104,21 @@ int main(int argc, char **argv) {
         } else if ((strcmp(a, "-e") == 0 || strcmp(a, "eval") == 0) && i + 1 < argc) {
             eval_code = argv[++i];
             script_arg_start = i + 1;
+            bool sandbox_locked = sandbox_seen;
             for (int j = i + 1; j < argc; j++) {
                 if (strcmp(argv[j], "--") == 0) { script_arg_start = j + 1; break; }
-                if (zr_is_cap_flag(argv[j])) zr_apply_cap_flag(&caps, &sandbox_seen, argv[j]);
-                else if (strcmp(argv[j], "--strict-taint") == 0) ropts.strict_taint = true;
-                else if (strcmp(argv[j], "--record") == 0 && j + 1 < argc) ropts.record_path = argv[++j];
-                else if (strcmp(argv[j], "--stdlib") == 0 && j + 1 < argc) stdlib_override = argv[++j];
+                if (zr_is_cap_flag(argv[j])) {
+                    if ((sandbox_locked || sandbox_seen) && zr_is_escalating_cap_flag(argv[j])) {
+                        continue;
+                    }
+                    zr_apply_cap_flag(&caps, &sandbox_seen, argv[j]);
+                } else if (strcmp(argv[j], "--strict-taint") == 0) {
+                    ropts.strict_taint = true;
+                } else if (!sandbox_locked && strcmp(argv[j], "--record") == 0 && j + 1 < argc) {
+                    ropts.record_path = argv[++j];
+                } else if (!sandbox_locked && strcmp(argv[j], "--stdlib") == 0 && j + 1 < argc) {
+                    stdlib_override = argv[++j];
+                }
             }
             break;
         } else if (strcmp(a, "--check") == 0 && i + 1 < argc) {
@@ -3109,12 +3132,21 @@ int main(int argc, char **argv) {
         } else {
             target_file = a;
             script_arg_start = i;
+            bool sandbox_locked = sandbox_seen;
             for (int j = i + 1; j < argc; j++) {
                 if (strcmp(argv[j], "--") == 0) break;
-                if (zr_is_cap_flag(argv[j])) zr_apply_cap_flag(&caps, &sandbox_seen, argv[j]);
-                else if (strcmp(argv[j], "--strict-taint") == 0) ropts.strict_taint = true;
-                else if (strcmp(argv[j], "--record") == 0 && j + 1 < argc) ropts.record_path = argv[++j];
-                else if (strcmp(argv[j], "--stdlib") == 0 && j + 1 < argc) stdlib_override = argv[++j];
+                if (zr_is_cap_flag(argv[j])) {
+                    if ((sandbox_locked || sandbox_seen) && zr_is_escalating_cap_flag(argv[j])) {
+                        continue;
+                    }
+                    zr_apply_cap_flag(&caps, &sandbox_seen, argv[j]);
+                } else if (strcmp(argv[j], "--strict-taint") == 0) {
+                    ropts.strict_taint = true;
+                } else if (!sandbox_locked && strcmp(argv[j], "--record") == 0 && j + 1 < argc) {
+                    ropts.record_path = argv[++j];
+                } else if (!sandbox_locked && strcmp(argv[j], "--stdlib") == 0 && j + 1 < argc) {
+                    stdlib_override = argv[++j];
+                }
             }
             break;
         }

@@ -2285,9 +2285,25 @@ typedef struct {
     size_t      len;
     bool        case_insens;
     int         steps;
+    int         depth;
     ssize_t     g_start[ZR_RE_MAX_GROUPS];
     ssize_t     g_end[ZR_RE_MAX_GROUPS];
 } ZrReExec;
+
+typedef struct {
+    size_t  pos;
+    ssize_t gs[ZR_RE_MAX_GROUPS];
+    ssize_t ge[ZR_RE_MAX_GROUPS];
+} ZrReSnap;
+
+static bool zr_re_node_has_capture(const ZrReNode *n) {
+    if (!n) return false;
+    if (n->kind == RE_GROUP && n->group_idx >= 1) return true;
+    for (size_t i = 0; i < n->n_kids; i++) {
+        if (zr_re_node_has_capture(n->kids[i])) return true;
+    }
+    return false;
+}
 
 static bool zr_re_match_class(const ZrReNode *n, uint32_t cp, bool ci) {
     uint32_t tcp = ci ? zr_cp_to_lower(cp) : cp;
@@ -2328,50 +2344,158 @@ static bool zr_re_at_word_boundary(const char *s, size_t len, size_t pos) {
 static bool zr_re_eval_seq(ZrReExec *ex, ZrReNode **kids, size_t idx, size_t n_kids, size_t pos, size_t *out_end);
 static bool zr_re_eval_single(ZrReExec *ex, const ZrReNode *n, size_t pos, size_t *out_end);
 
-static bool zr_re_eval_node_cont(ZrReExec *ex, ZrReNode **kids, size_t idx, size_t n_kids, int rep, size_t pos, size_t *out_end) {
-    if (++ex->steps > ZR_RE_STEP_LIMIT) return false;
+static bool zr_re_eval_node_cont(ZrReExec *ex, ZrReNode **kids, size_t idx, size_t n_kids, int start_rep, size_t pos, size_t *out_end) {
+    if (++ex->steps > ZR_RE_STEP_LIMIT || ex->depth > 256) return false;
     const ZrReNode *n = kids[idx];
-    if (n->qmax != -1 && rep >= n->qmax) {
-        return zr_re_eval_seq(ex, kids, idx + 1, n_kids, pos, out_end);
-    }
-    if (rep < n->qmin) {
+
+    /* Fast path for unquantified atom (qmin == 1, qmax == 1) */
+    if (start_rep == 0 && n->qmin == 1 && n->qmax == 1) {
         size_t mid = pos;
         if (!zr_re_eval_single(ex, n, pos, &mid)) return false;
-        return zr_re_eval_node_cont(ex, kids, idx, n_kids, rep + 1, mid, out_end);
+        return zr_re_eval_seq(ex, kids, idx + 1, n_kids, mid, out_end);
     }
-    ssize_t save_gs[ZR_RE_MAX_GROUPS], save_ge[ZR_RE_MAX_GROUPS];
-    memcpy(save_gs, ex->g_start, sizeof(save_gs));
-    memcpy(save_ge, ex->g_end, sizeof(save_ge));
+
+    size_t cur = pos;
+    int rep = start_rep;
+    while (rep < n->qmin) {
+        if (++ex->steps > ZR_RE_STEP_LIMIT) return false;
+        size_t mid = cur;
+        if (!zr_re_eval_single(ex, n, cur, &mid)) return false;
+        cur = mid;
+        rep++;
+    }
+    if (n->qmax != -1 && rep >= n->qmax) {
+        return zr_re_eval_seq(ex, kids, idx + 1, n_kids, cur, out_end);
+    }
 
     if (n->lazy) {
-        if (zr_re_eval_seq(ex, kids, idx + 1, n_kids, pos, out_end)) return true;
-        memcpy(ex->g_start, save_gs, sizeof(save_gs));
-        memcpy(ex->g_end, save_ge, sizeof(save_ge));
-        size_t mid = pos;
-        if (zr_re_eval_single(ex, n, pos, &mid) && mid > pos) {
-            if (zr_re_eval_node_cont(ex, kids, idx, n_kids, rep + 1, mid, out_end)) return true;
+        ssize_t save_gs[ZR_RE_MAX_GROUPS], save_ge[ZR_RE_MAX_GROUPS];
+        for (;;) {
+            if (++ex->steps > ZR_RE_STEP_LIMIT) return false;
+            memcpy(save_gs, ex->g_start, sizeof(save_gs));
+            memcpy(save_ge, ex->g_end, sizeof(save_ge));
+            if (zr_re_eval_seq(ex, kids, idx + 1, n_kids, cur, out_end)) return true;
+            memcpy(ex->g_start, save_gs, sizeof(save_gs));
+            memcpy(ex->g_end, save_ge, sizeof(save_ge));
+            if (n->qmax != -1 && rep >= n->qmax) return false;
+            size_t mid = cur;
+            if (!zr_re_eval_single(ex, n, cur, &mid) || mid <= cur) {
+                memcpy(ex->g_start, save_gs, sizeof(save_gs));
+                memcpy(ex->g_end, save_ge, sizeof(save_ge));
+                return false;
+            }
+            cur = mid;
+            rep++;
         }
-        memcpy(ex->g_start, save_gs, sizeof(save_gs));
-        memcpy(ex->g_end, save_ge, sizeof(save_ge));
-        return false;
+    }
+
+    /* Greedy repetition: collect endpoints iteratively on stack/heap, then backtrack */
+    if (!zr_re_node_has_capture(n)) {
+        ssize_t base_gs[ZR_RE_MAX_GROUPS], base_ge[ZR_RE_MAX_GROUPS];
+        memcpy(base_gs, ex->g_start, sizeof(base_gs));
+        memcpy(base_ge, ex->g_end, sizeof(base_ge));
+
+        size_t stack_pos[64];
+        size_t *positions = stack_pos;
+        size_t cap = 64;
+        size_t count = 0;
+        positions[count++] = cur;
+
+        while (n->qmax == -1 || rep < n->qmax) {
+            if (++ex->steps > ZR_RE_STEP_LIMIT) break;
+            size_t mid = cur;
+            if (!zr_re_eval_single(ex, n, cur, &mid) || mid <= cur) break;
+            if (count >= cap) {
+                size_t ncap = cap * 2;
+                if (positions == stack_pos) {
+                    positions = (size_t *)zr_xmalloc(ncap * sizeof(size_t));
+                    memcpy(positions, stack_pos, count * sizeof(size_t));
+                } else {
+                    positions = (size_t *)zr_xrealloc(positions, ncap * sizeof(size_t));
+                }
+                cap = ncap;
+            }
+            positions[count++] = mid;
+            cur = mid;
+            rep++;
+        }
+
+        bool matched = false;
+        for (size_t k = count; k > 0; k--) {
+            memcpy(ex->g_start, base_gs, sizeof(base_gs));
+            memcpy(ex->g_end, base_ge, sizeof(base_ge));
+            if (zr_re_eval_seq(ex, kids, idx + 1, n_kids, positions[k - 1], out_end)) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            memcpy(ex->g_start, base_gs, sizeof(base_gs));
+            memcpy(ex->g_end, base_ge, sizeof(base_ge));
+        }
+        if (positions != stack_pos) free(positions);
+        return matched;
     } else {
-        size_t mid = pos;
-        if (zr_re_eval_single(ex, n, pos, &mid) && (mid > pos || rep < n->qmin)) {
-            if (zr_re_eval_node_cont(ex, kids, idx, n_kids, rep + 1, mid, out_end)) return true;
+        size_t cap = 16;
+        size_t count = 0;
+        ZrReSnap *snaps = (ZrReSnap *)zr_xmalloc(cap * sizeof(ZrReSnap));
+        snaps[0].pos = cur;
+        memcpy(snaps[0].gs, ex->g_start, sizeof(snaps[0].gs));
+        memcpy(snaps[0].ge, ex->g_end, sizeof(snaps[0].ge));
+        count = 1;
+
+        while (n->qmax == -1 || rep < n->qmax) {
+            if (++ex->steps > ZR_RE_STEP_LIMIT) break;
+            size_t mid = cur;
+            if (!zr_re_eval_single(ex, n, cur, &mid) || mid <= cur) break;
+            if (count >= cap) {
+                cap *= 2;
+                snaps = (ZrReSnap *)zr_xrealloc(snaps, cap * sizeof(ZrReSnap));
+            }
+            snaps[count].pos = mid;
+            memcpy(snaps[count].gs, ex->g_start, sizeof(snaps[count].gs));
+            memcpy(snaps[count].ge, ex->g_end, sizeof(snaps[count].ge));
+            count++;
+            cur = mid;
+            rep++;
         }
-        memcpy(ex->g_start, save_gs, sizeof(save_gs));
-        memcpy(ex->g_end, save_ge, sizeof(save_ge));
-        return zr_re_eval_seq(ex, kids, idx + 1, n_kids, pos, out_end);
+
+        bool matched = false;
+        for (size_t k = count; k > 0; k--) {
+            memcpy(ex->g_start, snaps[k - 1].gs, sizeof(snaps[0].gs));
+            memcpy(ex->g_end, snaps[k - 1].ge, sizeof(snaps[0].ge));
+            if (zr_re_eval_seq(ex, kids, idx + 1, n_kids, snaps[k - 1].pos, out_end)) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            memcpy(ex->g_start, snaps[0].gs, sizeof(snaps[0].gs));
+            memcpy(ex->g_end, snaps[0].ge, sizeof(snaps[0].ge));
+        }
+        free(snaps);
+        return matched;
     }
 }
 
 static bool zr_re_eval_seq(ZrReExec *ex, ZrReNode **kids, size_t idx, size_t n_kids, size_t pos, size_t *out_end) {
-    if (idx >= n_kids) { *out_end = pos; return true; }
-    return zr_re_eval_node_cont(ex, kids, idx, n_kids, 0, pos, out_end);
+    while (idx < n_kids) {
+        const ZrReNode *n = kids[idx];
+        if (n->qmin == 1 && n->qmax == 1) {
+            size_t mid = pos;
+            if (!zr_re_eval_single(ex, n, pos, &mid)) return false;
+            pos = mid;
+            idx++;
+            continue;
+        }
+        return zr_re_eval_node_cont(ex, kids, idx, n_kids, 0, pos, out_end);
+    }
+    *out_end = pos;
+    return true;
 }
 
 static bool zr_re_eval_single(ZrReExec *ex, const ZrReNode *n, size_t pos, size_t *out_end) {
-    if (++ex->steps > ZR_RE_STEP_LIMIT) return false;
+    if (++ex->steps > ZR_RE_STEP_LIMIT || ex->depth > 256) return false;
     switch (n->kind) {
         case RE_BOL:
             if (pos == 0) { *out_end = pos; return true; }
@@ -2410,24 +2534,36 @@ static bool zr_re_eval_single(ZrReExec *ex, const ZrReNode *n, size_t pos, size_
             *out_end = pos + (adv ? adv : 1);
             return true;
         }
-        case RE_SEQ:
-            return zr_re_eval_seq(ex, n->kids, 0, n->n_kids, pos, out_end);
+        case RE_SEQ: {
+            ex->depth++;
+            bool ok = zr_re_eval_seq(ex, n->kids, 0, n->n_kids, pos, out_end);
+            ex->depth--;
+            return ok;
+        }
         case RE_ALT: {
             ssize_t s_gs[ZR_RE_MAX_GROUPS], s_ge[ZR_RE_MAX_GROUPS];
             memcpy(s_gs, ex->g_start, sizeof(s_gs));
             memcpy(s_ge, ex->g_end, sizeof(s_ge));
+            ex->depth++;
             for (size_t i = 0; i < n->n_kids; i++) {
                 ZrReNode *one[1] = { n->kids[i] };
-                if (zr_re_eval_seq(ex, one, 0, 1, pos, out_end)) return true;
+                if (zr_re_eval_seq(ex, one, 0, 1, pos, out_end)) {
+                    ex->depth--;
+                    return true;
+                }
                 memcpy(ex->g_start, s_gs, sizeof(s_gs));
                 memcpy(ex->g_end, s_ge, sizeof(s_ge));
             }
+            ex->depth--;
             return false;
         }
         case RE_GROUP: {
             ZrReNode *one[1] = { n->kids[0] };
             size_t ge = pos;
-            if (!zr_re_eval_seq(ex, one, 0, 1, pos, &ge)) return false;
+            ex->depth++;
+            bool ok = zr_re_eval_seq(ex, one, 0, 1, pos, &ge);
+            ex->depth--;
+            if (!ok) return false;
             if (n->group_idx >= 1 && n->group_idx < ZR_RE_MAX_GROUPS) {
                 ex->g_start[n->group_idx] = (ssize_t)pos;
                 ex->g_end[n->group_idx] = (ssize_t)ge;

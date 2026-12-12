@@ -25,7 +25,8 @@
 #include <sys/stat.h>
 #endif
 
-#define ZR_SU_SEMVER "5.20.0"
+#define ZR_SU_SEMVER "5.21.0"
+static bool zr_su_json_extract_str(const char *json, const char *key, char *out, size_t cap);
 #define ZR_SU_MAX_ENTRIES 10000
 #define ZR_SU_MAX_BYTES   (256ULL * 1024ULL * 1024ULL)
 
@@ -1312,8 +1313,27 @@ static bool zr_su_load_source_tree_or_archive(const ZrSuOpts *opts, const char *
                 uint8_t *mb = zr_su_read_file(man_p, &mlen, err);
                 if (!mb) return false;
                 bool ok = zr_su_verify_ed25519(opts->self_exe, mb, mlen, opts->pubkey_hex, sig_p, err);
+                if (!ok) {
+                    free(mb);
+                    return false;
+                }
+                char man_digest[128] = {0};
+                bool has_tree = zr_su_json_extract_str((const char *)mb, "tree_sha256", man_digest, sizeof(man_digest));
                 free(mb);
-                if (!ok) return false;
+                if (!has_tree || strlen(man_digest) != 64 || strlen(out_digest) != 64) {
+                    snprintf(err, 256, "signed MANIFEST.sha256.json missing valid 64-hex tree_sha256");
+                    return false;
+                }
+                unsigned char diff = 0;
+                for (size_t di = 0; di < 64; di++) {
+                    unsigned char a = (unsigned char)tolower((unsigned char)man_digest[di]);
+                    unsigned char b = (unsigned char)tolower((unsigned char)out_digest[di]);
+                    diff |= (unsigned char)(a ^ b);
+                }
+                if (diff != 0) {
+                    snprintf(err, 256, "signed MANIFEST.sha256.json tree_sha256 mismatch with source tree");
+                    return false;
+                }
             } else {
                 snprintf(sig_p, sizeof(sig_p), "%s.sig", src_path);
                 if (!zr_su_verify_ed25519(opts->self_exe, (const uint8_t *)out_digest, 64, opts->pubkey_hex, sig_p, err))
@@ -1615,8 +1635,14 @@ static bool zr_su_update_pbck(const char *pbck_path, const ZrSuOpts *opts, ZrSuR
             zr_su_json_extract_str((const char *)mb, "source", srel, sizeof(srel));
             free(mb);
             if (srel[0]) {
+                char norm_rel[512] = {0};
+                char perr[256] = {0};
+                if (!zr_su_normalize_rel_path(srel, norm_rel, sizeof(norm_rel), perr)) {
+                    snprintf(err, 256, "unsafe 'source' path in .meta.json: %.190s", perr);
+                    return false;
+                }
                 char cand[4700];
-                snprintf(cand, sizeof(cand), "%s/%s", parent, srel);
+                snprintf(cand, sizeof(cand), "%s/%s", parent, norm_rel);
                 if (zr_file_exists_reg(cand))
                     return zr_su_update_sapp(cand, pbck_path, "pbck_artifact", opts, rec, err);
             }

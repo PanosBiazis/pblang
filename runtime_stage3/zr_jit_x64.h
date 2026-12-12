@@ -1037,8 +1037,9 @@ static bool zr_jit_compile_func(PbVM *vm, PbFunc *fn) {
                 jemit_load_slot_xmm_ex(&em, 0, sp - 2, use_reg_slots);
                 jemit_load_slot_xmm_ex(&em, 1, sp - 1, use_reg_slots);
                 if (op == OP_EQ) {
-                    static const uint8_t eq_seq[22] = {
+                    static const uint8_t eq_seq[24] = {
                         0x31, 0xC0,
+                        0x31, 0xC9,
                         0x66, 0x0F, 0x2E, 0xC1,
                         0x0F, 0x94, 0xC0,
                         0x0F, 0x9B, 0xC1,
@@ -1048,8 +1049,9 @@ static bool zr_jit_compile_func(PbVM *vm, PbFunc *fn) {
                     };
                     jemit_bytes(&em, eq_seq, sizeof(eq_seq));
                 } else {
-                    static const uint8_t ne_seq[22] = {
+                    static const uint8_t ne_seq[24] = {
                         0x31, 0xC0,
+                        0x31, 0xC9,
                         0x66, 0x0F, 0x2E, 0xC1,
                         0x0F, 0x95, 0xC0,
                         0x0F, 0x9A, 0xC1,

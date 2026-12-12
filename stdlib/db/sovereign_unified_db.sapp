@@ -1716,15 +1716,61 @@ fn _run_memory_sql(conn, sql, params = nil) {
 
 // ── Public Secondary Index & Explain Helpers ─────────────────────────────────
 
+fn _su_safe_ident(raw) {
+    let s = str(raw);
+    let n = len(s);
+    if n == 0 or n > 64 {
+        throw "sovereign_unified_db: SQL identifier length must be 1..64";
+    }
+    let i = 0;
+    while i < n {
+        let code = strcharcodeat(s, i);
+        let is_alpha = (code >= 65 and code <= 90) or (code >= 97 and code <= 122) or code == 95;
+        let is_digit = code >= 48 and code <= 57;
+        if i == 0 and not is_alpha {
+            throw "sovereign_unified_db: invalid SQL identifier start";
+        }
+        if i > 0 and not (is_alpha or is_digit) {
+            throw "sovereign_unified_db: invalid SQL identifier character";
+        }
+        i = i + 1;
+    }
+    return s;
+}
+
+fn _su_safe_savepoint_ident(name) {
+    let s = str(name);
+    let n = len(s);
+    if n >= 1 and n <= 48 {
+        let ok = true;
+        let i = 0;
+        while i < n {
+            let code = strcharcodeat(s, i);
+            let is_alpha = (code >= 65 and code <= 90) or (code >= 97 and code <= 122) or code == 95;
+            let is_digit = code >= 48 and code <= 57;
+            if i == 0 and not is_alpha { ok = false; break; }
+            if i > 0 and not (is_alpha or is_digit) { ok = false; break; }
+            i = i + 1;
+        }
+        if ok { return s; }
+    }
+    return "sp_" + str_slice(sha256(s), 0, 24);
+}
+
+fn _su_build_sql(parts) {
+    return str_join(parts, "");
+}
+
 fn create_index(db_conn, table_name, col_name, opts = nil) {
     let unique = _opt(opts, "unique", false) == true;
-    let idx_name = str(_opt(opts, "name", "idx_" + str(table_name) + "_" + str(col_name)));
+    let raw_idx = str(_opt(opts, "name", "idx_" + str(table_name) + "_" + str(col_name)));
+    let safe_idx = _su_safe_ident(raw_idx);
+    let safe_tbl = _su_safe_ident(table_name);
+    let safe_col = _su_safe_ident(col_name);
     let uq_sql = if unique { "UNIQUE " } else { "" };
-    let q_idx = "\"" + str_replace_all(idx_name, "\"", "\"\"") + "\"";
-    let q_tbl = "\"" + str_replace_all(str(table_name), "\"", "\"\"") + "\"";
-    let q_col = "\"" + str_replace_all(str(col_name), "\"", "\"\"") + "\"";
-    db_conn.exec("CREATE " + uq_sql + "INDEX IF NOT EXISTS " + q_idx + " ON " + q_tbl + "(" + q_col + ")", []);
-    return map{ ok: true, index: idx_name, table: table_name, column: col_name, unique: unique };
+    let ddl = _su_build_sql(["CREATE ", uq_sql, "INDEX IF NOT EXISTS \"", safe_idx, "\" ON \"", safe_tbl, "\"(\"", safe_col, "\")"]);
+    db_conn.exec(ddl, []);
+    return map{ ok: true, index: safe_idx, table: safe_tbl, column: safe_col, unique: unique };
 }
 
 fn explain(db_conn, sql) {
@@ -2071,7 +2117,13 @@ fn open_memory(namespace = "default", opts = nil) {
         _run_memory_sql(conn, "BEGIN", []);
         let r = try map{ ok: true, value: body_fn(conn) } catch map{ ok: false };
         if r.ok {
-            let cok = try { _run_memory_sql(conn, "COMMIT", []); true } catch false;
+            let cok = false;
+            try {
+                _run_memory_sql(conn, "COMMIT", []);
+                cok = true;
+            } catch _e {
+                cok = false;
+            }
             if not cok { return map{ ok: false }; }
         } else {
             try _run_memory_sql(conn, "ROLLBACK", []) catch nil;
@@ -2080,13 +2132,16 @@ fn open_memory(namespace = "default", opts = nil) {
     };
 
     conn.savepoint = fn(name, body_fn) {
-        let q = "\"" + str_replace_all(str(name), "\"", "\"\"") + "\"";
-        _run_memory_sql(conn, "SAVEPOINT " + q, []);
+        let sp_id = _su_safe_savepoint_ident(name);
+        let sql_sp = _su_build_sql(["SAVEPOINT ", sp_id]);
+        let sql_rb = _su_build_sql(["ROLLBACK TO SAVEPOINT ", sp_id]);
+        let sql_rel = _su_build_sql(["RELEASE SAVEPOINT ", sp_id]);
+        _run_memory_sql(conn, sql_sp, []);
         let r = try map{ ok: true, value: body_fn(conn) } catch map{ ok: false };
         if not r.ok {
-            try _run_memory_sql(conn, "ROLLBACK TO SAVEPOINT " + q, []) catch nil;
+            try _run_memory_sql(conn, sql_rb, []) catch nil;
         }
-        _run_memory_sql(conn, "RELEASE SAVEPOINT " + q, []);
+        _run_memory_sql(conn, sql_rel, []);
         return r;
     };
 
@@ -2155,15 +2210,25 @@ fn _open_sqlite_wrapped(path, opts = nil) {
         return r;
     };
     c.savepoint = fn(name, body_fn) {
-        let q = "\"" + str_replace_all(str(name), "\"", "\"\"") + "\"";
-        c.exec("SAVEPOINT " + q, []);
+        let sp_id = _su_safe_savepoint_ident(name);
+        let sql_sp = _su_build_sql(["SAVEPOINT ", sp_id]);
+        let sql_rb = _su_build_sql(["ROLLBACK TO SAVEPOINT ", sp_id]);
+        let sql_rel = _su_build_sql(["RELEASE SAVEPOINT ", sp_id]);
+        c.exec(sql_sp, []);
         let r = try map{ ok: true, value: body_fn(c) } catch map{ ok: false };
-        if not r.ok { c.exec("ROLLBACK TO SAVEPOINT " + q, []); }
-        c.exec("RELEASE SAVEPOINT " + q, []);
+        if not r.ok { c.exec(sql_rb, []); }
+        c.exec(sql_rel, []);
         return r;
     };
     c.ping = fn() {
-        return try { sqlite_query(c.handle, "SELECT 1 AS ok", []); true } catch false;
+        let ok = false;
+        try {
+            sqlite_query(c.handle, "SELECT 1 AS ok", []);
+            ok = true;
+        } catch _e {
+            ok = false;
+        }
+        return ok;
     };
     c.close = fn() {
         if not c.open { return false; }

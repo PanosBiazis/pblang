@@ -1375,6 +1375,13 @@ static ZrExpr *zp_parse_fstring(ZrParser *p, const char *raw, size_t rlen, uint3
             sub_p.len = sub_lx.tok_len;
             sub_p.arena = p->arena;
             sub_p.gensym = p->gensym;
+            sub_p.depth = p->depth + 1;
+            if (sub_p.depth > 256) {
+                zr_buf_free(&lit);
+                free(sub_lx.tokens);
+                snprintf(p->err, sizeof(p->err), "line %u: f-string expression nesting depth exceeds maximum (256)", line);
+                return NULL;
+            }
             ZrExpr *inner_e = zp_parse_expr(&sub_p);
             p->gensym = sub_p.gensym;
             free(sub_lx.tokens);
@@ -4493,6 +4500,7 @@ static bool zc_compile_comptime_expr(ZrCompiler *c, const ZrExpr *e, uint32_t ln
     PbVM *ct_vm = (PbVM *)zr_xcalloc(1, sizeof(PbVM));
     vm_init(ct_vm);
     memset(&ct_vm->caps, 0, sizeof(ct_vm->caps)); /* strictly sandboxed: zero host I/O */
+    ct_vm->max_steps = 5000000ULL;
     ct_vm->gc_inhibit++;
 
     PbFunc *ct_fn = pb_func_new(ct_vm);
