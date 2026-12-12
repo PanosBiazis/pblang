@@ -1,19 +1,19 @@
 # PBLang Self-Hosted Compiler & Pure-PBLang CLI Toolchain (`tools/`)
 
-This directory contains **`60` 100% Pure-PBLang (`.sapp`)** compiler drivers, `PBMathlib 132+` Lean-4.36-class automated theorem provers, smart isolated test runners, reuse/dependency auditors, developer workflows, diagnostic/lint/benchmark/design/performance tools, security & OPSEC privacy auditors, universal cross-device release bundlers, and emulated release verifiers for **PBLang `5.27.0`** — with **zero Python or Node.js scripts**.
+This directory contains **`60` 100% Pure-PBLang (`.sapp`)** compiler drivers, `PBMathlib 167+` Lean-4.36-class automated theorem provers, smart isolated test runners, reuse/dependency auditors, developer workflows, diagnostic/lint/benchmark/design/performance tools, security & OPSEC privacy auditors, universal cross-device release bundlers, and emulated release verifiers for **PBLang `5.28.0`** — with **zero Python or Node.js scripts**.
 
 All pure-PBLang tools support clean `NO_COLOR` / `COLUMNS`-responsive TUI output and pass strict static/security verification.
 
 ---
 
-## Flagship Pure-PBLang CLI Tools (`5.27.0`)
+## Flagship Pure-PBLang CLI Tools (`5.28.0`)
 
 | File | Description |
 | :--- | :--- |
-| [pbprove.sapp](pbprove.sapp) | `PBMathlib 132+` Lean-4.36-Class Automated Theorem Prover CLI powered by the 0-import `stdlib/math/sovereign_lean_auto_tactics.sapp` engine & `stdlib/math/lean_cic_prover.sapp` — runs `calc` (equational/inequality chains), `by_cases` (arithmetic & propositional case splits), `induct` (polynomial mathematical induction), `grind`/`#grind_lint`, `ring`, `field_simp`, `omega`, `linarith` (Farkas certificates), `nlinarith` (SOS), `simp`/`simp?`, `norm_num` (`bigint`), `tauto`, `decide`, `verify_termination`, `verify_algebraic_laws`, combined `mathlib --json` (`132+` verified CIC + auto theorems, `0 sorry`), and `bench --json`. |
+| [pbprove.sapp](pbprove.sapp) | `PBMathlib 167+` Lean-4.36-Class Automated Theorem Prover CLI powered by the 0-import `stdlib/math/sovereign_lean_auto_tactics.sapp` engine & `stdlib/math/lean_cic_prover.sapp` — runs `contrapose` (propositional & arithmetic contraposition), `exfalso` (contradictory hypotheses), `congr` (multi-arg structural congruence), `calc` (equational/inequality chains), `by_cases` (arithmetic & propositional case splits), `induct` (polynomial mathematical induction), `grind`/`#grind_lint`, `ring`, `field_simp`, `omega`, `linarith` (Farkas certificates), `nlinarith` (SOS), `simp`/`simp?`, `norm_num` (`bigint`), `tauto`, `decide`, `verify_termination`, `verify_algebraic_laws`, combined `mathlib --json` (`167+` verified CIC + auto theorems, `0 sorry`), and `bench --json`. |
 | [pbtest_isolated.sapp](pbtest_isolated.sapp) | Universal Smart & Isolated Test Runner CLI powered by the 0-import `stdlib/testing/sovereign_isolated_test_runner.sapp` engine — runs ANY project's `.sapp` tests with least-privilege auto-sandbox classification (`sandbox_pure` -> `--sandbox`, `sandbox_stdlib`, `sandbox_fs`, `sandbox_fs_exec`, `allow_all`, `// @test-caps:` overrides), headless `DISPLAY`/`XAUTHORITY`/`WAYLAND_DISPLAY` unset isolation, auto-cleaned per-test `TMPDIR`, `--changed` git filtering, `--workers N` parallelism, `--timeout <sec>`, `--strict-sandbox`, `--json`, and post-run workspace hygiene checks. |
 | [pbreuse_audit.sapp](pbreuse_audit.sapp) | Pure-PBLang static import DAG & decoupled reuse auditor verifying zero circular imports, zero fragile `"stdlib/..."` or `"../..."` paths, zero dynamic stdlib imports, and zero broken `stdlib:` references in `CHEATSHEET.md` (`--json --strict`). |
-| [pbc.sapp](pbc.sapp) | Self-hosted PBLang compiler driver supporting `.pbck` v1 bytecode (`--target pbck`), hosted `C99` (`--target c`), Stage-4 256-bit AVX2+FMA (`s4_f64_dot/sum/axpy/gemm`), 8–9 GPR Allocator, Branchless Predication, TCO & Leaf XMM-Pinned (`xmm8..xmm15`) IEEE-754 `f64`/SSE2 + 0-libc native heap buffer static Linux `x86-64 ELF64` (`--target x64`), dynamic OS-FFI `ELF64` (`--target x64-dyn`), Windows `PE32+` `.exe` (`--target pe64`), `ARM64 ELF64` (`--target arm64`), `RISC-V 64` (`rv64`), `WASM32` (`--target wasm`), and `<= 32-bit` targets (`--target x86`, `pe32`, `rv32`, `dos16`, `cpm80`, `c64`, `avr8`). |
+| [pbc.sapp](pbc.sapp) | Self-hosted PBLang compiler driver supporting `.pbck` v1 bytecode (`--target pbck`), hosted `C99` (`--target c`), Stage-4 Automatic Leaf Inlining, Branchless `CMOV`, Loop-Invariant 64-bit Constant Hoisting, Frame-Pointer-Free Recursive Prologues, 256-bit AVX2+FMA & Bit-Op Intrinsics (`s4_f64_dot/sum/axpy/gemm/transpose/matvec`, `s4_bytes_count/xor`, `s4_i64_popcnt/ctz/clz`), 8–9 GPR Allocator, TCO & Leaf XMM-Pinned (`xmm8..xmm15`) IEEE-754 `f64`/SSE2 + 0-libc native heap buffer static Linux `x86-64 ELF64` (`--target x64`), dynamic OS-FFI `ELF64` (`--target x64-dyn`), Windows `PE32+` `.exe` (`--target pe64`), `ARM64 ELF64` (`--target arm64`), `RISC-V 64` (`rv64`), `WASM32` (`--target wasm`), and `<= 32-bit` targets (`--target x86`, `pe32`, `rv32`, `dos16`, `cpm80`, `c64`, `avr8`). |
 | [pbdoctor.sapp](pbdoctor.sapp) | Pure-PBLang runtime, hardware, CPU/SIMD, multi-core `PBLANG_WORKERS`, OS/BSD, and toolchain diagnostics (`pblang doctor --json`). |
 | [pblint.sapp](pblint.sapp) | Strict Pure-PBLang static linter with Levenshtein identifier hints, unused/pitfall checks, non-blocking SSOT duplication advisor (`--strict-ssot`, `--no-ssot`), and security hygiene rules (`pblang lint <file.sapp>`). |
 | [pbflow.sapp](pbflow.sapp) | Human-first developer flow CLI (`guide`, `test` [delegates to smart isolated test runner], `new <cli\|web\|ai\|data\|script\|test\|lab_audit> <name>`, `override-demo`, `explain <file.sapp>`, `privacy <file.sapp>`, `doctor`). |
@@ -40,11 +40,11 @@ All pure-PBLang tools support clean `NO_COLOR` / `COLUMNS`-responsive TUI output
 ## Quick Verification
 
 ```bash
-# Run PBMathlib 132+ prover, isolated smart tests, reuse audit, hardware/runtime diagnostics, flow guide, and docs/privacy audit
+# Run PBMathlib 167+ prover, isolated smart tests, reuse audit, hardware/runtime diagnostics, flow guide, and docs/privacy audit
 pblang run tools/pbprove.sapp -- mathlib --json
 pblang run tools/pbtest_isolated.sapp --allow-all -- --workers 4 --json
 pblang run tools/pbreuse_audit.sapp --allow-all -- --json --strict
 pblang doctor --json
 pblang run tools/pbflow.sapp -- guide
-pblang run tools/ci_docs_privacy_audit.sapp --allow-all -- --expected-version 5.27.0
+pblang run tools/ci_docs_privacy_audit.sapp --allow-all -- --expected-version 5.28.0
 ```

@@ -1,3 +1,27 @@
+## [5.28.0] - 2026-12-13
+
+### Added (100% Pure `PBLang` `.sapp` — `0` C LOC Changed: Stage-4 Leaf Auto-Inlining, Branchless `CMOV`, Loop-Invariant Constant Hoisting, Frame-Free Recursion, AVX2+FMA Transpose/MatVec/ByteScan & BitOps + `PBMathlib 167+`)
+- **Stage-4 Native x86-64 Optimizer & 256-bit AVX2+FMA / Bit-Op 0-Libc Intrinsics (`stdlib/native/codegen_x64.sapp`, `stdlib/devtools/sovereign_pure_runtime.sapp` `5.28.0-stage4-pure`)**:
+  - **Automatic Leaf Function Inlining**: Inlines small side-effect-free leaf helpers directly at call sites (verified with Spectral-Norm `N=100` exact parity `1274219`, `N=500` `1274224`, and multi-arg helpers) while safely excluding recursive and loop-containing helpers.
+  - **Branchless `CMOV` Lowering & Power-of-2 Multiply Strength Reduction**: Lowers dual-var (`if a < k { lo = mid + 1; } else { hi = mid; }`) and same-var (`if x < y { m = x; } else { m = y; }`) conditional assignments to branchless x86-64 `cmovcc` (verified on Binary Search across 10k hits + misses + boundary indices `0` and `N-1`), reduces power-of-2 multiplications (`x * 2`, `x * 8`, `x * 2048`, including negatives `-7 * 8 == -56`) to shifts, and preserves strict overflow trapping under `set_overflow_check(true)` without CMOV/shift bypass.
+  - **Loop-Invariant 64-bit Constant Hoisting & Frame-Pointer-Free Recursive Prologues**: Hoists large 64-bit loop-invariant immediates out of hot inner loops (verified on FNV-1a 1 MiB exact hash parity and ChaCha ARX quarter-round) and eliminates redundant frame-pointer setup overhead in recursive functions (`ack(3, 6) == 509`, `tak(18, 12, 6) == 7`, `fib(28) == 317811`).
+  - **7 New 256-bit AVX2+FMA & Hardware Bit-Op 0-Libc Intrinsics**:
+    - `s4_f64_transpose(dst, src, rows, cols)` — cache-blocked 256-bit AVX2 matrix transpose (exact parity on unaligned `13×17`, `33×65`, and `128×128`),
+    - `s4_f64_matvec(a, x, y, rows, cols)` — 256-bit AVX2+FMA matrix-vector product (exact parity on unaligned `13×17` and `128×128`),
+    - `s4_bytes_count(buf, n, byte_val)` & `s4_bytes_xor(dst, src, n)` — 2× unrolled 256-bit AVX2 byte scanning (`vpcmpeqb`/`vpmovmskb`/`popcnt`, verified on `[0, 1, 31, 32, 33, 1027]` + DNA GC-count) and in-place vectorized XOR (`vpxor`, round-trip parity on `[0, 1, 31, 32, 65, 1027]`),
+    - `s4_i64_popcnt(x)`, `s4_i64_ctz(x)`, `s4_i64_clz(x)` — direct CPUID-guarded `popcnt` (+ SWAR fallback) and `bsf`/`bsr`+`cmovz` 64-bit bit operations (exact edge-case parity on `0, 1, -1, 0x5555555555555555, 1<<62` + N-Queens `N=10` `724` solutions, 100% static 0-libc ELF64!).
+  - **Stage-4 Pure Runtime (`5.28.0-stage4-pure`)**: Synchronized static zero-libc ELF64 runtime (`version --json`, `doctor --json`, `bench-f64 --json`).
+- **0-Import `PBMathlib 167+` Lean-4.36-Class Automated Theorem Prover (`stdlib/math/sovereign_lean_auto_tactics.sapp`, `tools/pbprove.sapp`, `0` External Imports, strict lint `0/0`)**:
+  - **`tac_contrapose`**: Proves propositional & arithmetic implications via contraposition (`P -> Q` via `not Q -> not P`) and rejects invalid implications fail-closed.
+  - **`tac_exfalso`**: Proves arbitrary goals from contradictory hypotheses and rejects consistent hypothesis sets fail-closed.
+  - **`tac_congr`**: Proves multi-argument structural congruence (`f(a+b, c*1) = f(b+a, c)`) and rejects arity mismatches or unproven arguments fail-closed.
+  - **Expanded `PBMathlib 167+` Classical Canon (`>= 130` Auto + `37` CIC = `167+` Verified Theorems, `0 sorry`)**: Adds Sophie Germain identity, Chebyshev $T_4 = 2 T_2^2 - 1$, Heron's formula identity, Vieta cubic, 3-var Jensen, AM-GM-QM `calc` chain, Diffie-Hellman `mod_pow` commutativity, Mersenne prime `is_prime(8191)=1`, `Z/11Z` Field, and `Z/8Z` Ring non-Field, plus `tools/pbprove.sapp` subcommands `contrapose`, `exfalso`, `congr`, `mathlib --json`, and `bench --json`.
+- **Comprehensive `v5.28.0` Verification Suite (`tests/v5280_stage4_inline_cmov_avx2_transpose_and_pbmathlib167_test.sapp`, `46/46 PASS`)**:
+  - Verifies Stage-4 automatic leaf inlining (Spectral-Norm `N=100` `1274219` & `N=500` `1274224`, multi-arg helpers, non-inlining of recursive/loop helpers), branchless `CMOV` dual-var & same-var (Binary Search 10k hits/misses/boundaries), loop-invariant 64-bit constant hoisting (FNV-1a 1 MiB & ChaCha ARX), power-of-2 multiply strength reduction (including negatives), frame-pointer-free recursion (`ack`/`tak`/`fib`), `s4_f64_transpose`, `s4_f64_matvec`, `s4_bytes_count` + DNA GC-count, `s4_bytes_xor`, `s4_i64_popcnt`/`ctz`/`clz` + N-Queens `N=10` (`724`), Safe Overflow Mode, `5.28.0-stage4-pure` runtime, `PBMathlib 167+` (`tac_contrapose`, `tac_exfalso`, `tac_congr`, classical identities/inequalities/number theory/algebra, `pbmathlib_auto_suite >= 130`, `tools/pbprove.sapp` `mathlib --json >= 167` with `0 sorry`), `0/0` check & `--strict-ssot` lint, dynamic `5.x` manifest/lockfile SHA-256 parity, `pbreuse_audit --strict`, `ci_docs_privacy_audit`, and zero OPSEC/temp residue.
+
+### Improved & Synchronized
+- **Docs, Cheatsheet & Manifests Sync (`5.28.0`)**: Updated `CHEATSHEET.md`, `docs/DECOUPLED_REUSE_AND_DEPENDENCY_GUIDE.md`, `tools/README.md`, `tests/README.md`, `README.md`, `SECURITY.md`, `CITATION.cff`, `pblang.toml`, `Cargo.toml`, `editors/vscode/package.json`, `tools/pbdoctor.sapp`, and `pblang.lock` (`manifest_sha256`).
+
 ## [5.27.0] - 2026-12-12
 
 ### Added (100% Pure `PBLang` `.sapp` — `0` C LOC Changed: Stage-4 256-bit AVX2+FMA 0-Libc Vector Intrinsics, 8–9 GPR Allocator, Branchless Predication, TCO & `PBMathlib 132+`)
