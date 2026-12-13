@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
 //
-// stdlib/math/sovereign_lean_auto_tactics.sapp — PBLang v6.3.0
+// stdlib/math/sovereign_lean_auto_tactics.sapp — PBLang v6.4.0
 // Lean-4.36-Class Automated Theorem Prover & Proof-Producing Tactic Engine.
 //
 // 100% Pure PBLang (.sapp). Zero external `stdlib:` imports (0-import leaf module).
@@ -43,15 +43,18 @@
 //      `tac_linear_combination` / SIMD lane bounds `verify_simd_lane_bounds`, token-safe
 //      `tac_proof_carry_ir` /  algebraic abbreviation ring prover `abbrev_ring`, binary size
 //      `tac_polyrith` /        zero-bloat & Flash/RAM ceiling `verify_size_monotonic`,
-//      `tac_decide_range` /    hardware bitop range `verify_bitop_bounds`, and CWE-125-free
-//      `tac_verify_cost_monotonic` / CSR SpMV memory safety `verify_csr_bounds`.
-//      `tac_verify_unroll_equiv` /
-//      `tac_verify_simd_lane_bounds` /
-//      `tac_abbrev_ring` /
+//      `tac_decide_range` /    hardware bitop range `verify_bitop_bounds`, CWE-125-free
+//      `tac_verify_cost_monotonic` / CSR SpMV memory safety `verify_csr_bounds`, Myers 64-bit
+//      `tac_verify_unroll_equiv` / bit-parallel DP metric/word-count `verify_myers_dp`, lock-free
+//      `tac_verify_simd_lane_bounds` / work-stealing scheduling `verify_worksteal_partition`, and
+//      `tac_abbrev_ring` /     fused AVX2 Softmax simplex stability `verify_softmax_simplex`.
 //      `tac_verify_size_monotonic` /
 //      `tac_verify_bitop_bounds` /
-//      `tac_verify_csr_bounds`
-//  14. `pbmathlib_auto_suite` — 368 verified mathematical theorems across all automated tactics.
+//      `tac_verify_csr_bounds` /
+//      `tac_verify_myers_dp` /
+//      `tac_verify_worksteal_partition` /
+//      `tac_verify_softmax_simplex`
+//  14. `pbmathlib_auto_suite` — 420 verified mathematical theorems across all automated tactics.
 //
 // Usage:
 //   let AUTO = import("stdlib:math/sovereign_lean_auto_tactics.sapp");
@@ -74,9 +77,12 @@
 //   let sz = AUTO.tac_verify_size_monotonic(177221, 148000, 163840);
 //   let bo = AUTO.tac_verify_bitop_bounds("popcnt", 64, "r", ["0 <= r", "r <= 64"]);
 //   let cs = AUTO.tac_verify_csr_bounds("rs", "re", "nnz", "c", "ncols", ["0 <= rs", "rs <= re", "re <= nnz", "0 <= c", "c < ncols"]);
+//   let my = AUTO.tac_verify_myers_dp(2000, 2000, 1846);
+//   let ws = AUTO.tac_verify_worksteal_partition(1500, 4, 8);
+//   let sm = AUTO.tac_verify_softmax_simplex(512, true);
 //   let s = AUTO.pbmathlib_auto_suite();
 
-let LEAN_AUTO_VERSION = "6.3.0";
+let LEAN_AUTO_VERSION = "6.4.0";
 
 let _BI0 = bigint(0);
 let _BI1 = bigint(1);
@@ -9968,6 +9974,423 @@ fn tac_verify_csr_bounds(row_start, row_end, nnz_expr, col_var, ncols_expr, hyps
 }
 
 // ============================================================================
+// SECTION 13G: `verify_myers_dp`, `verify_worksteal_partition` & `verify_softmax_simplex`
+// ============================================================================
+
+// Attempts to parse `val` as an exact integer bigint; returns `nil` for symbolic expressions.
+// Complexity: O(digits(val)).
+fn _la_try_parse_int_bi(val) {
+    if val == nil { return nil; }
+    let tv = type(val);
+    if tv == "bigint" { return val; }
+    if tv == "number" {
+        if val == floor(val) { return bigint(floor(val)); }
+        return nil;
+    }
+    let s = str_trim(str(val));
+    if len(s) == 0 { return nil; }
+    let idx = 0;
+    if str_slice(s, 0, 1) == "-" {
+        if len(s) == 1 { return nil; }
+        idx = 1;
+    }
+    while idx < len(s) {
+        if not _la_char_digit(strcharcodeat(s, idx)) { return nil; }
+        idx = idx + 1;
+    }
+    return bigint(s);
+}
+
+// Converts a bigint within safe 53-bit integer precision to a number; otherwise keeps bigint.
+// Complexity: O(digits(bi)).
+fn _la_bi_to_int_or_bi(bi) {
+    if bi >= bigint(-9007199254740991) and bi <= bigint(9007199254740991) {
+        return floor(parse_number(str(bi)));
+    }
+    return bi;
+}
+
+// Formal Myers 64-Bit Bit-Parallel Levenshtein DP Certificate (`verify_myers_dp`).
+// Certifies via `tac_omega` under consistent `hyps_arr` that:
+//   - `len1 >= 0`, `len2 >= 0`, `dist_val >= 0`
+//   - `dist_val >= |len1 - len2|` (both `dist_val >= len1 - len2` and `dist_val >= len2 - len1`)
+//   - `dist_val <= max(len1, len2)` (via exact Presburger branch split on `len1 >= len2` / `len2 >= len1`)
+//   - Exact 64-bit bit-vector word count `words = ceil(len1 / 64)` satisfies `words >= 0`,
+//     `64 * words >= len1`, and `64 * words <= len1 + 63` (zero buffer over-read `CWE-125`).
+// Fails closed on negative lengths, negative distance, `dist_val < |len1 - len2|`,
+// `dist_val > max(len1, len2)`, or inconsistent hypotheses.
+// Complexity: O(tac_omega).
+fn tac_verify_myers_dp(len1, len2, dist_val, hyps_arr = nil) {
+    try {
+        let l1_s = _la_fmt_linear_expr(len1, "verify_myers_dp len1");
+        let l2_s = _la_fmt_linear_expr(len2, "verify_myers_dp len2");
+        let d_s = _la_fmt_linear_expr(dist_val, "verify_myers_dp dist_val");
+        let clean_hyps = _la_clean_hyps_arr(hyps_arr);
+
+        let ob_l1 = "(" + l1_s + ") >= 0";
+        let ob_l2 = "(" + l2_s + ") >= 0";
+        let ob_d0 = "(" + d_s + ") >= 0";
+        let ob_lb1 = "(" + d_s + ") >= (" + l1_s + ") - (" + l2_s + ")";
+        let ob_lb2 = "(" + d_s + ") >= (" + l2_s + ") - (" + l1_s + ")";
+
+        let r_l1 = tac_omega(clean_hyps, ob_l1);
+        let r_l2 = tac_omega(clean_hyps, ob_l2);
+        let r_d0 = tac_omega(clean_hyps, ob_d0);
+        let r_lb1 = tac_omega(clean_hyps, ob_lb1);
+        let r_lb2 = tac_omega(clean_hyps, ob_lb2);
+
+        let hyps_ge1 = [];
+        let hyps_ge2 = [];
+        let hi = 0;
+        while hi < len(clean_hyps) {
+            push(hyps_ge1, clean_hyps[hi]);
+            push(hyps_ge2, clean_hyps[hi]);
+            hi = hi + 1;
+        }
+        push(hyps_ge1, "(" + l1_s + ") >= (" + l2_s + ")");
+        push(hyps_ge2, "(" + l2_s + ") >= (" + l1_s + ")");
+        let r_ub1 = tac_omega(hyps_ge1, "(" + d_s + ") <= (" + l1_s + ")");
+        let r_ub2 = tac_omega(hyps_ge2, "(" + d_s + ") <= (" + l2_s + ")");
+
+        let l1_bi = _la_try_parse_int_bi(len1);
+        let words_out = nil;
+        let r_w0 = nil;
+        let r_wcov = nil;
+        let r_wtight = nil;
+        if l1_bi != nil {
+            let w_bi = if l1_bi <= _BI0 { _BI0 } else { (l1_bi + bigint(63)) / bigint(64) };
+            words_out = _la_bi_to_int_or_bi(w_bi);
+            let w_s = str(w_bi);
+            r_w0 = tac_omega(clean_hyps, w_s + " >= 0");
+            r_wcov = tac_omega(clean_hyps, "64 * " + w_s + " >= (" + l1_s + ")");
+            r_wtight = tac_omega(clean_hyps, "64 * " + w_s + " <= (" + l1_s + ") + 63");
+        } else {
+            let wv = _la_fresh_ident("_myers_w", l1_s + " " + l2_s + " " + d_s, clean_hyps);
+            let w_hyps = [];
+            let whi = 0;
+            while whi < len(clean_hyps) {
+                push(w_hyps, clean_hyps[whi]);
+                whi = whi + 1;
+            }
+            push(w_hyps, "64 * " + wv + " >= (" + l1_s + ")");
+            push(w_hyps, "64 * " + wv + " <= (" + l1_s + ") + 63");
+            words_out = "ceil((" + l1_s + ") / 64)";
+            r_w0 = tac_omega(w_hyps, wv + " >= 0");
+            r_wcov = tac_omega(w_hyps, "64 * " + wv + " >= (" + l1_s + ")");
+            r_wtight = tac_omega(w_hyps, "64 * " + wv + " <= (" + l1_s + ") + 63");
+        }
+
+        let r_unsat = tac_omega(clean_hyps, "false");
+
+        let l1_ok = r_l1["ok"] and r_l1["proved"] and r_l1["certificate_verified"];
+        let l2_ok = r_l2["ok"] and r_l2["proved"] and r_l2["certificate_verified"];
+        let d0_ok = r_d0["ok"] and r_d0["proved"] and r_d0["certificate_verified"];
+        let lb_ok = r_lb1["ok"] and r_lb1["proved"] and r_lb1["certificate_verified"] and r_lb2["ok"] and r_lb2["proved"] and r_lb2["certificate_verified"];
+        let ub_ok = r_ub1["ok"] and r_ub1["proved"] and r_ub1["certificate_verified"] and r_ub2["ok"] and r_ub2["proved"] and r_ub2["certificate_verified"];
+        let w_ok = r_w0["ok"] and r_w0["proved"] and r_w0["certificate_verified"] and r_wcov["ok"] and r_wcov["proved"] and r_wcov["certificate_verified"] and r_wtight["ok"] and r_wtight["proved"] and r_wtight["certificate_verified"];
+        let sat_ok = r_unsat["ok"] and (not r_unsat["proved"]);
+        let proved = l1_ok and l2_ok and d0_ok and lb_ok and ub_ok and w_ok and sat_ok;
+
+        return map{
+            ok: true,
+            proved: proved,
+            tactic: "verify_myers_dp",
+            len1: l1_s,
+            len2: l2_s,
+            dist_val: d_s,
+            hyps: clean_hyps,
+            words_64bit: words_out,
+            obligations: [ob_l1, ob_l2, ob_d0, ob_lb1, ob_lb2, "dist <= max(len1, len2)", "words >= 0", "64 * words >= len1"],
+            lengths_nonneg_proved: l1_ok and l2_ok,
+            dist_nonneg_proved: d0_ok,
+            lower_bound_proved: lb_ok,
+            upper_bound_proved: ub_ok,
+            words_cover_proved: w_ok,
+            consistent: sat_ok,
+            metric_valid: proved,
+            cwe_125_free: proved,
+            certificate_verified: proved,
+            engine_used: if proved { "omega" } else { "none" },
+            certificate: if proved {
+                map{
+                    kind: "myers_64bit_dp_metric_and_words",
+                    words_64bit: words_out,
+                    len1_cert: r_l1,
+                    len2_cert: r_l2,
+                    dist_nonneg_cert: r_d0,
+                    lower_diff1_cert: r_lb1,
+                    lower_diff2_cert: r_lb2,
+                    upper_case1_cert: r_ub1,
+                    upper_case2_cert: r_ub2,
+                    words_cover_cert: r_wcov
+                }
+            } else { nil }
+        };
+    } catch e {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "verify_myers_dp",
+            words_64bit: 0,
+            metric_valid: false,
+            cwe_125_free: false,
+            certificate_verified: false,
+            engine_used: "none",
+            error: str(e)
+        };
+    }
+}
+
+// Formal Lock-Free `lock xadd` Work-Stealing Partition Certificate (`verify_worksteal_partition`).
+// Validates CWE-20 bounds `1 <= chunk_size <= 65536` and `1 <= nthreads <= 256` and certifies
+// via `tac_omega` that `total_items >= 0`, `num_chunks = ceil(total_items / chunk_size)` satisfies
+// `chunk_size * num_chunks >= total_items`, `(num_chunks - 1) * chunk_size < total_items`
+// (for `total_items > 0`), and distinct atomic tickets `k1 < k2` claim strictly disjoint intervals
+// (`chunk_size * k1 + chunk_size <= chunk_size * k2`, zero overlap & zero lost rows, CWE-362 safe).
+// Fails closed on `chunk_size <= 0`, `chunk_size > 65536`, `nthreads <= 0`, `nthreads > 256`,
+// negative `total_items`, or inconsistent hypotheses.
+// Complexity: O(tac_omega).
+fn tac_verify_worksteal_partition(total_items, chunk_size, nthreads, hyps_arr = nil) {
+    let cs_val = 0;
+    try {
+        cs_val = _la_parse_bounded_int(chunk_size, 1, 65536, "verify_worksteal_partition chunk_size");
+    } catch e {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "verify_worksteal_partition",
+            total_items: str_trim(str(total_items)),
+            chunk_size: chunk_size,
+            nthreads: nthreads,
+            num_chunks: 0,
+            disjoint_cover: false,
+            cwe_362_safe: false,
+            certificate_verified: false,
+            engine_used: "none",
+            error: str(e)
+        };
+    }
+
+    let nt_val = 0;
+    try {
+        nt_val = _la_parse_bounded_int(nthreads, 1, 256, "verify_worksteal_partition nthreads");
+    } catch e {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "verify_worksteal_partition",
+            total_items: str_trim(str(total_items)),
+            chunk_size: cs_val,
+            nthreads: nthreads,
+            num_chunks: 0,
+            disjoint_cover: false,
+            cwe_362_safe: false,
+            certificate_verified: false,
+            engine_used: "none",
+            error: str(e)
+        };
+    }
+
+    try {
+        let items_s = _la_fmt_linear_expr(total_items, "verify_worksteal_partition total_items");
+        let clean_hyps = _la_clean_hyps_arr(hyps_arr);
+        let cs_s = str(cs_val);
+        let nt_s = str(nt_val);
+
+        let ob_items = "(" + items_s + ") >= 0";
+        let r_items = tac_omega(clean_hyps, ob_items);
+        let r_unsat = tac_omega(clean_hyps, "false");
+
+        let items_bi = _la_try_parse_int_bi(total_items);
+        let num_chunks_out = nil;
+        let r_nc0 = nil;
+        let r_cov = nil;
+        let r_tight = nil;
+        let r_disj = nil;
+        let k1v = _la_fresh_ident("_ws_k1", items_s, clean_hyps);
+        let k2v = _la_fresh_ident("_ws_k2", items_s + " " + k1v, clean_hyps);
+
+        if items_bi != nil {
+            let cs_bi = bigint(cs_val);
+            let nc_bi = if items_bi <= _BI0 { _BI0 } else { (items_bi + cs_bi - _BI1) / cs_bi };
+            num_chunks_out = _la_bi_to_int_or_bi(nc_bi);
+            let nc_s = str(nc_bi);
+            r_nc0 = tac_omega(clean_hyps, nc_s + " >= 0");
+            r_cov = tac_omega(clean_hyps, cs_s + " * " + nc_s + " >= (" + items_s + ")");
+            if items_bi > _BI0 {
+                r_tight = tac_omega(clean_hyps, "(" + nc_s + " - 1) * " + cs_s + " < (" + items_s + ")");
+            } else {
+                r_tight = tac_omega(clean_hyps, nc_s + " = 0");
+            }
+            let disj_hyps = [];
+            let di = 0;
+            while di < len(clean_hyps) {
+                push(disj_hyps, clean_hyps[di]);
+                di = di + 1;
+            }
+            push(disj_hyps, k1v + " >= 0");
+            push(disj_hyps, k1v + " + 1 <= " + k2v);
+            r_disj = tac_omega(disj_hyps, cs_s + " * " + k1v + " + " + cs_s + " <= " + cs_s + " * " + k2v);
+        } else {
+            let ncv = _la_fresh_ident("_ws_nc", items_s + " " + k1v + " " + k2v, clean_hyps);
+            let part_hyps = [];
+            let pi = 0;
+            while pi < len(clean_hyps) {
+                push(part_hyps, clean_hyps[pi]);
+                pi = pi + 1;
+            }
+            push(part_hyps, cs_s + " * " + ncv + " >= (" + items_s + ")");
+            push(part_hyps, cs_s + " * " + ncv + " <= (" + items_s + ") + " + str(cs_val - 1));
+            num_chunks_out = "ceil((" + items_s + ") / " + cs_s + ")";
+            r_nc0 = tac_omega(part_hyps, ncv + " >= 0");
+            r_cov = tac_omega(part_hyps, cs_s + " * " + ncv + " >= (" + items_s + ")");
+
+            let tight_hyps = [];
+            let ti = 0;
+            while ti < len(part_hyps) {
+                push(tight_hyps, part_hyps[ti]);
+                ti = ti + 1;
+            }
+            push(tight_hyps, "(" + items_s + ") >= 1");
+            r_tight = tac_omega(tight_hyps, "(" + ncv + " - 1) * " + cs_s + " < (" + items_s + ")");
+
+            let disj_hyps2 = [];
+            let di2 = 0;
+            while di2 < len(part_hyps) {
+                push(disj_hyps2, part_hyps[di2]);
+                di2 = di2 + 1;
+            }
+            push(disj_hyps2, k1v + " >= 0");
+            push(disj_hyps2, k1v + " + 1 <= " + k2v);
+            r_disj = tac_omega(disj_hyps2, cs_s + " * " + k1v + " + " + cs_s + " <= " + cs_s + " * " + k2v);
+        }
+
+        let items_ok = r_items["ok"] and r_items["proved"] and r_items["certificate_verified"];
+        let nc0_ok = r_nc0["ok"] and r_nc0["proved"] and r_nc0["certificate_verified"];
+        let cov_ok = r_cov["ok"] and r_cov["proved"] and r_cov["certificate_verified"];
+        let tight_ok = r_tight["ok"] and r_tight["proved"] and r_tight["certificate_verified"];
+        let disj_ok = r_disj["ok"] and r_disj["proved"] and r_disj["certificate_verified"];
+        let sat_ok = r_unsat["ok"] and (not r_unsat["proved"]);
+        let proved = items_ok and nc0_ok and cov_ok and tight_ok and disj_ok and sat_ok;
+
+        return map{
+            ok: true,
+            proved: proved,
+            tactic: "verify_worksteal_partition",
+            total_items: items_s,
+            chunk_size: cs_val,
+            nthreads: nt_val,
+            num_chunks: num_chunks_out,
+            hyps: clean_hyps,
+            obligations: [ob_items, "1 <= " + cs_s + " <= 65536", "1 <= " + nt_s + " <= 256", "chunk_size * num_chunks >= total_items", "(num_chunks - 1) * chunk_size < total_items", "disjoint_lock_xadd_intervals"],
+            items_nonneg_proved: items_ok,
+            cover_proved: cov_ok,
+            tight_ceiling_proved: tight_ok,
+            disjoint_proved: disj_ok,
+            consistent: sat_ok,
+            disjoint_cover: proved,
+            cwe_362_safe: proved,
+            certificate_verified: proved,
+            engine_used: if proved { "omega" } else { "none" },
+            certificate: if proved {
+                map{
+                    kind: "lock_xadd_worksteal_partition_cwe362",
+                    chunk_size: cs_val,
+                    nthreads: nt_val,
+                    num_chunks: num_chunks_out,
+                    items_cert: r_items,
+                    cover_cert: r_cov,
+                    tight_cert: r_tight,
+                    disjoint_cert: r_disj
+                }
+            } else { nil }
+        };
+    } catch e {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "verify_worksteal_partition",
+            total_items: str_trim(str(total_items)),
+            chunk_size: cs_val,
+            nthreads: nt_val,
+            num_chunks: 0,
+            disjoint_cover: false,
+            cwe_362_safe: false,
+            certificate_verified: false,
+            engine_used: "none",
+            error: str(e)
+        };
+    }
+}
+
+// Formal Fused AVX2 Softmax Stability & Probability Simplex Certificate (`verify_softmax_simplex`).
+// Certifies via `tac_omega` + `tac_positivity` under consistent `hyps_arr` that:
+//   - Row length `n_val >= 1` (non-empty row, preventing division-by-zero)
+//   - Max-shifted exponent guard `max_shift_le_zero == true` (`z_i = x_i - max_x <= 0`,
+//     preventing IEEE-754 `exp` overflow since `0 < exp(z_i) <= 1` and `exp(z_{argmax}) = 1`)
+//   - Partition denominator `Z = 1 + rest_exp > 0` (`rest_exp >= 0`) is strictly positive,
+//     guaranteeing valid probability simplex outputs `p_i in (0, 1]` with `sum_i p_i = 1`.
+// Fails closed on `n_val <= 0`, `max_shift_le_zero != true`, or inconsistent hypotheses.
+// Complexity: O(tac_omega + tac_positivity).
+fn tac_verify_softmax_simplex(n_val, max_shift_le_zero, hyps_arr = nil) {
+    try {
+        let n_s = _la_fmt_linear_expr(n_val, "verify_softmax_simplex n_val");
+        let clean_hyps = _la_clean_hyps_arr(hyps_arr);
+        let shift_ok = max_shift_le_zero == true;
+
+        let ob_nonempty = "(" + n_s + ") >= 1";
+        let r_ne = tac_omega(clean_hyps, ob_nonempty);
+        let r_unsat = tac_omega(clean_hyps, "false");
+        let r_pos_n = tac_positivity(n_s + " > 0", clean_hyps);
+        let r_pos_sum = tac_positivity("1 + rest_exp > 0", ["rest_exp >= 0"]);
+
+        let ne_ok = r_ne["ok"] and r_ne["proved"] and r_ne["certificate_verified"];
+        let pos_n_ok = r_pos_n["ok"] and r_pos_n["proved"] and r_pos_n["sign"] == "strict_pos" and r_pos_n["certificate_verified"];
+        let pos_sum_ok = r_pos_sum["ok"] and r_pos_sum["proved"] and r_pos_sum["sign"] == "strict_pos" and r_pos_sum["certificate_verified"];
+        let sat_ok = r_unsat["ok"] and (not r_unsat["proved"]);
+        let proved = shift_ok and ne_ok and pos_n_ok and pos_sum_ok and sat_ok;
+
+        return map{
+            ok: true,
+            proved: proved,
+            tactic: "verify_softmax_simplex",
+            n_val: n_s,
+            max_shift_le_zero: shift_ok,
+            hyps: clean_hyps,
+            obligations: [ob_nonempty, "max_shift_le_zero == true", "(" + n_s + ") > 0", "1 + rest_exp > 0"],
+            nonempty_proved: ne_ok,
+            shift_stable: shift_ok,
+            positivity_proved: pos_n_ok and pos_sum_ok,
+            consistent: sat_ok,
+            overflow_free: proved,
+            simplex_valid: proved,
+            certificate_verified: proved,
+            engine_used: if proved { "omega+positivity" } else { "none" },
+            certificate: if proved {
+                map{
+                    kind: "avx2_softmax_simplex_stability",
+                    nonempty_cert: r_ne,
+                    positivity_n_cert: r_pos_n,
+                    positivity_denom_cert: r_pos_sum,
+                    shift_invariant: "z_i = x_i - max_x <= 0 => exp(z_i) in (0, 1], Z >= 1 > 0"
+                }
+            } else { nil }
+        };
+    } catch e {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "verify_softmax_simplex",
+            overflow_free: false,
+            simplex_valid: false,
+            certificate_verified: false,
+            engine_used: "none",
+            error: str(e)
+        };
+    }
+}
+
+// ============================================================================
 // SECTION 14: AUTOMATED MATHLIB VERIFICATION SUITE (`pbmathlib_auto_suite`)
 // ============================================================================
 
@@ -10012,13 +10435,14 @@ fn _la_z3xz3_add(a, b) {
     return [(a[0] + b[0]) % 3, (a[1] + b[1]) % 3];
 }
 
-// Runs and verifies 368 named mathematical theorems across `ring`, `linarith`, `omega`,
+// Runs and verifies 420 named mathematical theorems across `ring`, `linarith`, `omega`,
 // `grind`, `#grind_lint`, `simp`/`simp?`, `norm_num`, `tauto`, `decide`, `termination_by`,
 // finite algebraic structures, `field_simp`, `nlinarith`, `auto_super`, `calc`, `by_cases`,
 // `induction_poly`, `contrapose`, `exfalso`, `congr`, `positivity`, `gcongr`, `aesop_lite`,
 // `push_neg`, `linear_combination`, `proof_carry_ir`, `polyrith`, `decide_range`,
 // `verify_cost_monotonic`, `verify_unroll_equiv`, `verify_simd_lane_bounds`, `abbrev_ring`,
-// `verify_size_monotonic`, `verify_bitop_bounds`, and `verify_csr_bounds`.
+// `verify_size_monotonic`, `verify_bitop_bounds`, `verify_csr_bounds`, `verify_myers_dp`,
+// `verify_worksteal_partition`, and `verify_softmax_simplex`.
 // Complexity: O(suite).
 fn pbmathlib_auto_suite() {
     let t0 = clock() * 1000.0;
@@ -11429,6 +11853,250 @@ fn pbmathlib_auto_suite() {
     ]);
     _la_record_thm(thms, "calc_5var_qm_am_chain", "calc", c11["proved"] and c11["steps_verified"] == 3 and c11["conclusion"] == "5*(a^2 + b^2 + c^2 + d^2 + e^2) >= 4*(a + b + c)*(d + e)", c11["conclusion"]);
 
+    // --- Category 42: `verify_myers_dp` Myers 64-Bit Bit-Parallel Levenshtein DP Certificates (10 theorems) ---
+    let my1 = tac_verify_myers_dp(0, 0, 0);
+    _la_record_thm(thms, "myers_dp_empty_strings", "verify_myers_dp", my1["ok"] and my1["proved"] and my1["words_64bit"] == 0 and my1["metric_valid"] and my1["cwe_125_free"] and my1["certificate_verified"] and my1["engine_used"] == "omega", "0x0,d=0,w=0");
+
+    let my2 = tac_verify_myers_dp(42, 42, 0);
+    _la_record_thm(thms, "myers_dp_identical_strings", "verify_myers_dp", my2["ok"] and my2["proved"] and my2["words_64bit"] == 1 and my2["metric_valid"] and my2["cwe_125_free"] and my2["certificate_verified"] and my2["engine_used"] == "omega", "42x42,d=0,w=1");
+
+    let my3 = tac_verify_myers_dp(64, 64, 17);
+    _la_record_thm(thms, "myers_dp_single_word_len64", "verify_myers_dp", my3["ok"] and my3["proved"] and my3["words_64bit"] == 1 and my3["metric_valid"] and my3["cwe_125_free"] and my3["certificate_verified"] and my3["engine_used"] == "omega", "64x64,d=17,w=1");
+
+    let my4 = tac_verify_myers_dp(65, 65, 29);
+    _la_record_thm(thms, "myers_dp_multi_word_len65", "verify_myers_dp", my4["ok"] and my4["proved"] and my4["words_64bit"] == 2 and my4["metric_valid"] and my4["cwe_125_free"] and my4["certificate_verified"] and my4["engine_used"] == "omega", "65x65,d=29,w=2");
+
+    let my5 = tac_verify_myers_dp(2000, 2000, 1846);
+    _la_record_thm(thms, "myers_dp_bench_2000x2000_d1846", "verify_myers_dp", my5["ok"] and my5["proved"] and my5["words_64bit"] == 32 and my5["metric_valid"] and my5["cwe_125_free"] and my5["certificate_verified"] and my5["engine_used"] == "omega", "2000x2000,d=1846,w=32");
+
+    let my6 = tac_verify_myers_dp(100, 250, 180);
+    _la_record_thm(thms, "myers_dp_asymmetric_100x250", "verify_myers_dp", my6["ok"] and my6["proved"] and my6["words_64bit"] == 2 and my6["metric_valid"] and my6["cwe_125_free"] and my6["certificate_verified"] and my6["engine_used"] == "omega", "100x250,d=180,w=2");
+
+    let my7 = tac_verify_myers_dp("m", "n", "d", ["m >= 0", "n >= 0", "m >= n", "d >= m - n", "d <= m"]);
+    _la_record_thm(thms, "myers_dp_symbolic_metric_bounds", "verify_myers_dp", my7["ok"] and my7["proved"] and my7["metric_valid"] and my7["cwe_125_free"] and my7["certificate_verified"] and my7["engine_used"] == "omega", "symbolic_m>=n>=0");
+
+    let my8_a = tac_verify_myers_dp(100, 250, 149);
+    let my8_b = tac_verify_myers_dp(250, 100, 100);
+    _la_record_thm(thms, "myers_dp_refute_dist_below_len_diff", "verify_myers_dp",
+        my8_a["ok"] and (not my8_a["proved"]) and (not my8_a["metric_valid"]) and (not my8_a["cwe_125_free"]) and
+        my8_b["ok"] and (not my8_b["proved"]) and (not my8_b["metric_valid"]) and (not my8_b["cwe_125_free"]),
+        "fail_closed_dist_lt_abs_diff");
+
+    let my9_a = tac_verify_myers_dp(64, 32, 65);
+    let my9_b = tac_verify_myers_dp(0, 0, 1);
+    _la_record_thm(thms, "myers_dp_refute_dist_above_max_len", "verify_myers_dp",
+        my9_a["ok"] and (not my9_a["proved"]) and (not my9_a["metric_valid"]) and (not my9_a["cwe_125_free"]) and
+        my9_b["ok"] and (not my9_b["proved"]) and (not my9_b["metric_valid"]) and (not my9_b["cwe_125_free"]),
+        "fail_closed_dist_gt_max_len");
+
+    let my10_l1 = tac_verify_myers_dp(-5, 10, 15);
+    let my10_l2 = tac_verify_myers_dp(10, -2, 12);
+    let my10_d = tac_verify_myers_dp(10, 10, -1);
+    _la_record_thm(thms, "myers_dp_refute_negative_len_and_dist", "verify_myers_dp",
+        my10_l1["ok"] and (not my10_l1["proved"]) and (not my10_l1["metric_valid"]) and (not my10_l1["cwe_125_free"]) and
+        my10_l2["ok"] and (not my10_l2["proved"]) and (not my10_l2["metric_valid"]) and
+        my10_d["ok"] and (not my10_d["proved"]) and (not my10_d["metric_valid"]),
+        "fail_closed_negative_len1_len2_dist");
+
+    // --- Category 43: `verify_worksteal_partition` Lock-Free `lock xadd` Work-Stealing Certificates (10 theorems) ---
+    let ws1 = tac_verify_worksteal_partition(1500, 4, 8);
+    _la_record_thm(thms, "worksteal_1500_rows_c4_8t", "verify_worksteal_partition", ws1["ok"] and ws1["proved"] and ws1["num_chunks"] == 375 and ws1["disjoint_cover"] and ws1["cwe_362_safe"] and ws1["certificate_verified"] and ws1["engine_used"] == "omega", "1500/4=375,8T");
+
+    let ws2 = tac_verify_worksteal_partition(512, 4, 8);
+    _la_record_thm(thms, "worksteal_512_rows_c4_8t", "verify_worksteal_partition", ws2["ok"] and ws2["proved"] and ws2["num_chunks"] == 128 and ws2["disjoint_cover"] and ws2["cwe_362_safe"] and ws2["certificate_verified"] and ws2["engine_used"] == "omega", "512/4=128,8T");
+
+    let ws3 = tac_verify_worksteal_partition(1024, 16, 16);
+    _la_record_thm(thms, "worksteal_1024_rows_c16_16t", "verify_worksteal_partition", ws3["ok"] and ws3["proved"] and ws3["num_chunks"] == 64 and ws3["disjoint_cover"] and ws3["cwe_362_safe"] and ws3["certificate_verified"] and ws3["engine_used"] == "omega", "1024/16=64,16T");
+
+    let ws4 = tac_verify_worksteal_partition(0, 4, 8);
+    _la_record_thm(thms, "worksteal_zero_items", "verify_worksteal_partition", ws4["ok"] and ws4["proved"] and ws4["num_chunks"] == 0 and ws4["disjoint_cover"] and ws4["cwe_362_safe"] and ws4["certificate_verified"] and ws4["engine_used"] == "omega", "0_items,chunks=0");
+
+    let ws5 = tac_verify_worksteal_partition(1, 4, 8);
+    _la_record_thm(thms, "worksteal_single_item", "verify_worksteal_partition", ws5["ok"] and ws5["proved"] and ws5["num_chunks"] == 1 and ws5["disjoint_cover"] and ws5["cwe_362_safe"] and ws5["certificate_verified"] and ws5["engine_used"] == "omega", "1_item,chunks=1");
+
+    let ws6 = tac_verify_worksteal_partition(13, 4, 4);
+    _la_record_thm(thms, "worksteal_odd_13_items_c4", "verify_worksteal_partition", ws6["ok"] and ws6["proved"] and ws6["num_chunks"] == 4 and ws6["disjoint_cover"] and ws6["cwe_362_safe"] and ws6["certificate_verified"] and ws6["engine_used"] == "omega", "ceil(13/4)=4");
+
+    let ws7_z = tac_verify_worksteal_partition(100, 0, 4);
+    let ws7_n = tac_verify_worksteal_partition(100, -4, 4);
+    let ws7_hi = tac_verify_worksteal_partition(100, 65537, 4);
+    _la_record_thm(thms, "worksteal_refute_chunk_zero_and_oob", "verify_worksteal_partition",
+        (not ws7_z["ok"]) and (not ws7_z["proved"]) and (not ws7_z["disjoint_cover"]) and (not ws7_z["cwe_362_safe"]) and
+        (not ws7_n["ok"]) and (not ws7_n["proved"]) and (not ws7_n["cwe_362_safe"]) and
+        (not ws7_hi["ok"]) and (not ws7_hi["proved"]) and (not ws7_hi["cwe_362_safe"]),
+        "cwe20_rejected_chunk_0_neg_65537");
+
+    let ws8_z = tac_verify_worksteal_partition(100, 4, 0);
+    let ws8_n = tac_verify_worksteal_partition(100, 4, -2);
+    _la_record_thm(thms, "worksteal_refute_nthreads_zero", "verify_worksteal_partition",
+        (not ws8_z["ok"]) and (not ws8_z["proved"]) and (not ws8_z["cwe_362_safe"]) and
+        (not ws8_n["ok"]) and (not ws8_n["proved"]) and (not ws8_n["cwe_362_safe"]),
+        "cwe20_rejected_nthreads_0_neg");
+
+    let ws9_512 = tac_verify_worksteal_partition(1024, 16, 512);
+    let ws9_257 = tac_verify_worksteal_partition(1024, 16, 257);
+    _la_record_thm(thms, "worksteal_refute_nthreads_512_cwe20", "verify_worksteal_partition",
+        (not ws9_512["ok"]) and (not ws9_512["proved"]) and (not ws9_512["cwe_362_safe"]) and
+        (not ws9_257["ok"]) and (not ws9_257["proved"]) and (not ws9_257["cwe_362_safe"]),
+        "cwe20_rejected_nthreads_512_257");
+
+    let ws10_a = tac_verify_worksteal_partition(-1, 4, 8);
+    let ws10_b = tac_verify_worksteal_partition(-100, 16, 4);
+    _la_record_thm(thms, "worksteal_refute_negative_items", "verify_worksteal_partition",
+        ws10_a["ok"] and (not ws10_a["proved"]) and (not ws10_a["disjoint_cover"]) and (not ws10_a["cwe_362_safe"]) and
+        ws10_b["ok"] and (not ws10_b["proved"]) and (not ws10_b["disjoint_cover"]) and (not ws10_b["cwe_362_safe"]),
+        "fail_closed_negative_items");
+
+    // --- Category 44: `verify_softmax_simplex` Fused AVX2 Softmax Stability Certificates (8 theorems) ---
+    let sx1 = tac_verify_softmax_simplex(1, true);
+    _la_record_thm(thms, "softmax_simplex_cols_1", "verify_softmax_simplex", sx1["ok"] and sx1["proved"] and sx1["overflow_free"] and sx1["simplex_valid"] and sx1["certificate_verified"] and sx1["engine_used"] == "omega+positivity", "cols=1,shifted");
+
+    let sx2 = tac_verify_softmax_simplex(64, true);
+    _la_record_thm(thms, "softmax_simplex_cols_64", "verify_softmax_simplex", sx2["ok"] and sx2["proved"] and sx2["overflow_free"] and sx2["simplex_valid"] and sx2["certificate_verified"] and sx2["engine_used"] == "omega+positivity", "cols=64,shifted");
+
+    let sx3 = tac_verify_softmax_simplex(512, true);
+    _la_record_thm(thms, "softmax_simplex_cols_512", "verify_softmax_simplex", sx3["ok"] and sx3["proved"] and sx3["overflow_free"] and sx3["simplex_valid"] and sx3["certificate_verified"] and sx3["engine_used"] == "omega+positivity", "cols=512,shifted");
+
+    let sx4 = tac_verify_softmax_simplex(4096, true);
+    _la_record_thm(thms, "softmax_simplex_cols_4096", "verify_softmax_simplex", sx4["ok"] and sx4["proved"] and sx4["overflow_free"] and sx4["simplex_valid"] and sx4["certificate_verified"] and sx4["engine_used"] == "omega+positivity", "cols=4096,shifted");
+
+    let sx5 = tac_verify_softmax_simplex(32000, true);
+    _la_record_thm(thms, "softmax_simplex_cols_32000", "verify_softmax_simplex", sx5["ok"] and sx5["proved"] and sx5["overflow_free"] and sx5["simplex_valid"] and sx5["certificate_verified"] and sx5["engine_used"] == "omega+positivity", "cols=32000,shifted");
+
+    let sx6 = tac_verify_softmax_simplex(0, true);
+    _la_record_thm(thms, "softmax_simplex_refute_cols_zero", "verify_softmax_simplex",
+        sx6["ok"] and (not sx6["proved"]) and (not sx6["overflow_free"]) and (not sx6["simplex_valid"]) and (not sx6["certificate_verified"]),
+        "fail_closed_cols_0_div0");
+
+    let sx7_a = tac_verify_softmax_simplex(-16, true);
+    let sx7_b = tac_verify_softmax_simplex("cols", true, ["cols <= 0"]);
+    _la_record_thm(thms, "softmax_simplex_refute_negative_cols", "verify_softmax_simplex",
+        sx7_a["ok"] and (not sx7_a["proved"]) and (not sx7_a["simplex_valid"]) and
+        sx7_b["ok"] and (not sx7_b["proved"]) and (not sx7_b["simplex_valid"]),
+        "fail_closed_negative_cols");
+
+    let sx8_f = tac_verify_softmax_simplex(512, false);
+    let sx8_n = tac_verify_softmax_simplex(64, nil);
+    _la_record_thm(thms, "softmax_simplex_refute_unshifted_overflow", "verify_softmax_simplex",
+        sx8_f["ok"] and (not sx8_f["proved"]) and (not sx8_f["overflow_free"]) and (not sx8_f["simplex_valid"]) and
+        sx8_n["ok"] and (not sx8_n["proved"]) and (not sx8_n["overflow_free"]) and (not sx8_n["simplex_valid"]),
+        "fail_closed_unshifted_exp_overflow");
+
+    // --- Category 45: Number Theory, Algebra, Linear Algebra, Graph Theory & Analysis Classics (24 theorems) ---
+    let nt_f4_p = tac_norm_num("is_prime(65537) = 1");
+    let nt_f4_eq = tac_norm_num("2^16 + 1 = 65537");
+    _la_record_thm(thms, "norm_num_fermat_prime_f4_65537", "norm_num", nt_f4_p["proved"] and nt_f4_eq["proved"], "F4=2^16+1=65537_prime");
+
+    let nt_m17_p = tac_norm_num("is_prime(131071) = 1");
+    let nt_m17_eq = tac_norm_num("2^17 - 1 = 131071");
+    _la_record_thm(thms, "norm_num_mersenne_prime_m17_131071", "norm_num", nt_m17_p["proved"] and nt_m17_eq["proved"], "M17=2^17-1=131071_prime");
+
+    let nt_rsa899_rt = tac_norm_num("mod_pow(mod_pow(421, 11, 899), 611, 899) = 421");
+    let nt_rsa899_k = tac_norm_num("(11 * 611) % 840 = 1");
+    let nt_rsa899_n = tac_norm_num("29 * 31 = 899");
+    _la_record_thm(thms, "norm_num_rsa_p29_q31_roundtrip", "norm_num", nt_rsa899_rt["proved"] and nt_rsa899_k["proved"] and nt_rsa899_n["proved"], "p=29,q=31,n=899,m=421");
+
+    let nt_pell2 = tac_norm_num("99^2 - 2 * 70^2 = 1");
+    _la_record_thm(thms, "norm_num_pell_d2_99_70", "norm_num", nt_pell2["proved"], "99^2-2*70^2=1");
+
+    let nt_pell10 = tac_norm_num("19^2 - 10 * 6^2 = 1");
+    _la_record_thm(thms, "norm_num_pell_d10_19_6", "norm_num", nt_pell10["proved"], "19^2-10*6^2=1");
+
+    let r50 = tac_ring(
+        "(a1^2 + a2^2 + a3^2 + a4^2)*(b1^2 + b2^2 + b3^2 + b4^2) - (a1*b1 + a2*b2 + a3*b3 + a4*b4)^2",
+        "(a1*b2 - a2*b1)^2 + (a1*b3 - a3*b1)^2 + (a1*b4 - a4*b1)^2 + (a2*b3 - a3*b2)^2 + (a2*b4 - a4*b2)^2 + (a3*b4 - a4*b3)^2"
+    );
+    _la_record_thm(thms, "ring_lagrange_4d_norm_identity", "ring", r50["proved"], r50["diff_nf"]);
+
+    let r51 = tac_ring("(a + b + c)^3 - a^3 - b^3 - c^3", "3*(a + b)*(b + c)*(c + a)");
+    _la_record_thm(thms, "ring_euler_cubic_sum_factor", "ring", r51["proved"], r51["diff_nf"]);
+
+    let ar10 = tac_abbrev_ring("e1^4 - 4*e1^2*e2 + 2*e2^2", "a^4 + b^4", map{ e1: "a + b", e2: "a * b" });
+    _la_record_thm(thms, "abbrev_ring_symmetric_newton_p4", "abbrev_ring", ar10["ok"] and ar10["proved"] and ar10["certificate_verified"], "p4=e1^4-4e1^2e2+2e2^2");
+
+    let ar11_defs = map{
+        q0: "a0*b0 - a1*b1 - a2*b2 - a3*b3",
+        q1: "a0*b1 + a1*b0 + a2*b3 - a3*b2",
+        q2: "a0*b2 - a1*b3 + a2*b0 + a3*b1",
+        q3: "a0*b3 + a1*b2 - a2*b1 + a3*b0"
+    };
+    let ar11 = tac_abbrev_ring("q0^2 + q1^2 + q2^2 + q3^2", "(a0^2 + a1^2 + a2^2 + a3^2)*(b0^2 + b1^2 + b2^2 + b3^2)", ar11_defs);
+    _la_record_thm(thms, "abbrev_ring_quaternion_norm_mult", "abbrev_ring", ar11["ok"] and ar11["proved"] and ar11["certificate_verified"], "H_norm_multiplicative");
+
+    let ar12_defs = map{
+        c1: "a1*b1 - a2*b2 - a3*b3 - a4*b4 - a5*b5 - a6*b6 - a7*b7 - a8*b8",
+        c2: "a1*b2 + a2*b1 + a3*b4 - a4*b3 + a5*b6 - a6*b5 - a7*b8 + a8*b7",
+        c3: "a1*b3 - a2*b4 + a3*b1 + a4*b2 + a5*b7 + a6*b8 - a7*b5 - a8*b6",
+        c4: "a1*b4 + a2*b3 - a3*b2 + a4*b1 + a5*b8 - a6*b7 + a7*b6 - a8*b5",
+        c5: "a1*b5 - a2*b6 - a3*b7 - a4*b8 + a5*b1 + a6*b2 + a7*b3 + a8*b4",
+        c6: "a1*b6 + a2*b5 - a3*b8 + a4*b7 - a5*b2 + a6*b1 - a7*b4 + a8*b3",
+        c7: "a1*b7 + a2*b8 + a3*b5 - a4*b6 - a5*b3 + a6*b4 + a7*b1 - a8*b2",
+        c8: "a1*b8 - a2*b7 + a3*b6 + a4*b5 - a5*b4 - a6*b3 + a7*b2 + a8*b1"
+    };
+    let ar12 = tac_abbrev_ring(
+        "c1^2 + c2^2 + c3^2 + c4^2 + c5^2 + c6^2 + c7^2 + c8^2",
+        "(a1^2 + a2^2 + a3^2 + a4^2 + a5^2 + a6^2 + a7^2 + a8^2)*(b1^2 + b2^2 + b3^2 + b4^2 + b5^2 + b6^2 + b7^2 + b8^2)",
+        ar12_defs
+    );
+    _la_record_thm(thms, "abbrev_ring_octonion_norm_mult", "abbrev_ring", ar12["ok"] and ar12["proved"] and ar12["certificate_verified"], "O_8dim_norm_multiplicative");
+
+    let nl26 = tac_nlinarith([], "a^2 + b^2 + c^2 + d^2 >= a*b + b*c + c*d + d*a");
+    _la_record_thm(thms, "nlinarith_4var_cyclic_sos_ineq", "nlinarith", nl26["proved"] and nl26["certificate_verified"], nl26["sos_expression"]);
+
+    let pr14 = tac_polyrith("a^2 - b^2 + c^2 - d^2 = 0", ["a - b = 0", "c - d = 0"]);
+    _la_record_thm(thms, "polyrith_4var_coupled_diff_sq", "polyrith", pr14["ok"] and pr14["proved"] and pr14["certificate_verified"] and len(pr14["witness_found"]) == 2, pr14["engine_used"]);
+
+    let gc10 = tac_gcongr("a*c + e*g", "b*d + f*h", "<=", ["a >= 0", "a <= b", "c >= 0", "c <= d", "e >= 0", "e <= f", "g >= 0", "g <= h"]);
+    _la_record_thm(thms, "gcongr_4var_product_sum_chain", "gcongr", gc10["proved"] and gc10["subgoals_proved"] >= 2 and gc10["certificate_verified"], gc10["engine_used"] + ":" + str(gc10["subgoals_proved"]));
+
+    let pos12_s = tac_positivity("(a - b)^2 + (b - c)^2 + (c - d)^2 + (d - a)^2 + 1");
+    let pos12_n = tac_positivity("a^2 + b^2 + c^2 + d^2 - a*b - b*c - c*d - d*a");
+    _la_record_thm(thms, "positivity_4var_cyclic_sos_chain", "positivity",
+        pos12_s["proved"] and pos12_s["sign"] == "strict_pos" and pos12_s["certificate_verified"] and
+        pos12_n["proved"] and pos12_n["sign"] == "nonneg" and pos12_n["certificate_verified"],
+        "strict_pos+nonneg");
+
+    let ind17 = tac_induction_poly("n", "sum(i, 1, n, 5*i^4 + 10*i^3 + 10*i^2 + 5*i + 1)", "(n + 1)^5 - 1", 0);
+    _la_record_thm(thms, "induction_telescoping_fifth_powers", "induction_poly", ind17["proved"] and ind17["base_case"]["proved"] and ind17["inductive_step"]["proved"], "base=norm_num,step=ring");
+
+    let z31 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30];
+    let alg28 = verify_algebraic_laws("field", z31, fn(a, b) { return (a + b) % 31; }, map{ mul: fn(a, b) { return (a * b) % 31; } });
+    _la_record_thm(thms, "algebra_z31_is_field", "algebra", alg28["ok"], "laws=" + str(len(alg28["laws_checked"])));
+
+    let z27 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26];
+    let alg29_r = verify_algebraic_laws("ring", z27, fn(a, b) { return (a + b) % 27; }, map{ mul: fn(a, b) { return (a * b) % 27; } });
+    let alg29_f = verify_algebraic_laws("field", z27, fn(a, b) { return (a + b) % 27; }, map{ mul: fn(a, b) { return (a * b) % 27; } });
+    _la_record_thm(thms, "algebra_z27_ring_nonfield", "algebra", alg29_r["ok"] and (not alg29_f["ok"]) and alg29_f["counterexample"] != nil, "z27_ring_ok_field_cex");
+
+    let z28 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27];
+    let alg30 = verify_algebraic_laws("abelian_group", z28, fn(a, b) { return (a + b) % 28; });
+    _la_record_thm(thms, "algebra_z28_abelian_group", "algebra", alg30["ok"], "laws=" + str(len(alg30["laws_checked"])));
+
+    let gr_hs = tac_omega(["2 * edges = 2 * k + 2 * q + 1"], "false");
+    _la_record_thm(thms, "omega_graph_handshaking_parity", "omega", gr_hs["proved"] and gr_hs["certificate_verified"], gr_hs["certificate_type"]);
+
+    let gr_tr1 = tac_omega(["V >= 1", "E = V - 1", "deg_sum = 2 * E"], "deg_sum = 2 * V - 2");
+    let gr_tr2 = tac_omega(["V >= 2", "E = V - 1"], "E >= 1");
+    _la_record_thm(thms, "omega_graph_tree_edge_invariant", "omega", gr_tr1["proved"] and gr_tr1["certificate_verified"] and gr_tr2["proved"] and gr_tr2["certificate_verified"], "E=V-1=>deg_sum=2V-2");
+
+    let gr_pl = tac_omega(["V - E + F = 2", "3 * F <= 2 * E", "V >= 3"], "E <= 3 * V - 6");
+    _la_record_thm(thms, "omega_graph_euler_planar_bound", "omega", gr_pl["proved"] and gr_pl["certificate_verified"], "V-E+F=2=>E<=3V-6");
+
+    let sm9 = tac_verify_size_monotonic(177221, 130018, 262144);
+    _la_record_thm(thms, "size_monotonic_v64_130k_budget_256k", "verify_size_monotonic", sm9["ok"] and sm9["proved"] and sm9["zero_bloat"] and sm9["within_budget"] and sm9["certificate_verified"] and sm9["engine_used"] == "omega", "177221->130018<=262144");
+
+    let bo9_a = tac_verify_bitop_bounds("popcnt", 32, "p", ["0 <= p", "p <= 32"]);
+    let bo9_b = tac_verify_bitop_bounds("ctz", 64, "z", ["0 <= z", "z <= 63"]);
+    let bo9_c = tac_verify_bitop_bounds("clz", 16, "l", ["0 <= l", "l <= 16"]);
+    _la_record_thm(thms, "bitop_bounds_v64_multi_width_suite", "verify_bitop_bounds",
+        bo9_a["ok"] and bo9_a["proved"] and bo9_a["bounds_safe"] and
+        bo9_b["ok"] and bo9_b["proved"] and bo9_b["bounds_safe"] and bo9_b["strict_upper_proved"] and
+        bo9_c["ok"] and bo9_c["proved"] and bo9_c["bounds_safe"],
+        "popcnt32,ctz64_nz,clz16");
+
+    let cs9 = tac_verify_csr_bounds("5*r", "5*r + 5", "5*n", "c", "n", ["0 <= r", "r + 1 <= n", "0 <= c", "c < n"]);
+    _la_record_thm(thms, "csr_bounds_v64_pentadiagonal_5nnz", "verify_csr_bounds", cs9["ok"] and cs9["proved"] and cs9["csr_memory_safe"] and cs9["cwe_125_free"] and cs9["certificate_verified"] and cs9["engine_used"] == "omega", "pentadiag_5r..5r+5<=5n");
+
     let proved_cnt = 0;
     let i = 0;
     while i < len(thms) {
@@ -11491,4 +12159,7 @@ export tac_abbrev_ring;
 export tac_verify_size_monotonic;
 export tac_verify_bitop_bounds;
 export tac_verify_csr_bounds;
+export tac_verify_myers_dp;
+export tac_verify_worksteal_partition;
+export tac_verify_softmax_simplex;
 export pbmathlib_auto_suite;

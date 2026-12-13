@@ -297,12 +297,275 @@ fn _alloc_slot(env, name) {
 
 fn _emit_load_slot_rax(code, idx) {
     let disp = 0 - 8 * (idx + 1);
-    push(code, 72); push(code, 139); push(code, 133); _elf.le(code, disp, 4); // mov rax, [rbp + disp32]
+    if disp >= 0 - 128 and disp <= 127 {
+        push(code, 72); push(code, 139); push(code, 69); push(code, (disp + 256) % 256); // mov rax, [rbp + disp8] (4B)
+        return;
+    }
+    push(code, 72); push(code, 139); push(code, 133); _elf.le(code, disp, 4); // mov rax, [rbp + disp32] (7B)
 }
 
 fn _emit_store_slot_rax(code, idx) {
     let disp = 0 - 8 * (idx + 1);
-    push(code, 72); push(code, 137); push(code, 133); _elf.le(code, disp, 4); // mov [rbp + disp32], rax
+    if disp >= 0 - 128 and disp <= 127 {
+        push(code, 72); push(code, 137); push(code, 69); push(code, (disp + 256) % 256); // mov [rbp + disp8], rax (4B)
+        return;
+    }
+    push(code, 72); push(code, 137); push(code, 133); _elf.le(code, disp, 4); // mov [rbp + disp32], rax (7B)
+}
+
+// ── PE64 Compile-Time Constant Folding, Algebraic Simplification & Strength Helpers ──
+fn _pe_const_int(n) {
+    if not is_map(n) { return nil; }
+    let k = try n.kind catch nil;
+    if k == "number" {
+        let v = try parse_number(str(n.value)) catch nil;
+        if v == nil or v != num_floor(v) { return nil; }
+        if v > 4503599627370495 or v < 0 - 4503599627370495 { return nil; }
+        return v;
+    }
+    if k == "bool" { return if n.value { 1 } else { 0 }; }
+    return nil;
+}
+
+fn _pe_is_pure(n) {
+    if n == nil or not is_map(n) { return true; }
+    let k = try n.kind catch nil;
+    if k == "number" or k == "bool" or k == "nil" or k == "string" or k == "ident" { return true; }
+    if k == "unary" { return _pe_is_pure(n.operand); }
+    if k == "binary" {
+        if n.op == "/" or n.op == "%" {
+            let rv = _pe_const_int(n.right);
+            if rv == nil or rv == 0 { return false; }
+        }
+        return _pe_is_pure(n.left) and _pe_is_pure(n.right);
+    }
+    return false;
+}
+
+fn _pe_is_int_expr(n) {
+    if not is_map(n) { return false; }
+    let k = try n.kind catch nil;
+    if k == "number" or k == "bool" or k == "unary" { return true; }
+    if k == "binary" {
+        let op = n.op;
+        if op == "+" { return _pe_is_int_expr(n.left) and _pe_is_int_expr(n.right); }
+        return true;
+    }
+    if k == "call" and is_map(n.func) and (try n.func.kind catch nil) == "ident" {
+        let nm = n.func.name;
+        return nm == "len" or nm == "strcharcodeat" or nm == "parse_number"
+            or nm == "map_has" or nm == "is_string" or nm == "is_array" or nm == "is_map" or nm == "is_number"
+            or nm == "time_ms" or nm == "now_ms"
+            or nm == "bit_and" or nm == "bit_or" or nm == "bit_xor" or nm == "bit_shl" or nm == "bit_shr";
+    }
+    return false;
+}
+
+fn _pe_trunc_div(a, b) {
+    let neg = (a < 0) != (b < 0);
+    let ua = if a < 0 { 0 - a } else { a };
+    let ub = if b < 0 { 0 - b } else { b };
+    let q = num_floor(ua / ub);
+    return if neg { 0 - q } else { q };
+}
+
+fn _pe_pow2_shift(v) {
+    if v == nil or v < 2 { return 0 - 1; }
+    let p = 2;
+    let k = 1;
+    while k <= 52 {
+        if p == v { return k; }
+        if p > v { return 0 - 1; }
+        p = p * 2;
+        k = k + 1;
+    }
+    return 0 - 1;
+}
+
+fn _pe_num_node(v) {
+    return map{ kind: "number", value: str(num_floor(v)) };
+}
+
+fn _opt_pe_expr(node) {
+    if node == nil or not is_map(node) { return node; }
+    let k = try node.kind catch nil;
+    if k == "unary" {
+        let sub = _opt_pe_expr(node.operand);
+        let sv = _pe_const_int(sub);
+        if sv != nil {
+            if node.op == "-" {
+                let nv = 0 - sv;
+                if nv >= 0 - 4503599627370495 and nv <= 4503599627370495 { return _pe_num_node(nv); }
+            }
+            if node.op == "not" or node.op == "!" {
+                return _pe_num_node(if sv == 0 { 1 } else { 0 });
+            }
+        }
+        return map{ kind: "unary", op: node.op, operand: sub };
+    }
+    if k == "binary" {
+        let l = _opt_pe_expr(node.left);
+        let r = _opt_pe_expr(node.right);
+        let op = node.op;
+        if op == "+" and is_map(l) and is_map(r) and (try l.kind catch nil) == "string" and (try r.kind catch nil) == "string" {
+            return map{ kind: "string", value: l.value + r.value };
+        }
+        let lv = _pe_const_int(l);
+        let rv = _pe_const_int(r);
+        if lv != nil and rv != nil {
+            let res: any = nil;
+            if op == "+" { res = lv + rv; }
+            elif op == "-" { res = lv - rv; }
+            elif op == "*" { res = lv * rv; }
+            elif op == "/" and rv != 0 { res = _pe_trunc_div(lv, rv); }
+            elif op == "%" and rv != 0 { res = lv - _pe_trunc_div(lv, rv) * rv; }
+            elif op == "==" { res = if lv == rv { 1 } else { 0 }; }
+            elif op == "!=" { res = if lv != rv { 1 } else { 0 }; }
+            elif op == "<"  { res = if lv < rv { 1 } else { 0 }; }
+            elif op == "<=" { res = if lv <= rv { 1 } else { 0 }; }
+            elif op == ">"  { res = if lv > rv { 1 } else { 0 }; }
+            elif op == ">=" { res = if lv >= rv { 1 } else { 0 }; }
+            elif op == "and" { res = if lv != 0 and rv != 0 { 1 } else { 0 }; }
+            elif op == "or"  { res = if lv != 0 or rv != 0 { 1 } else { 0 }; }
+            if res != nil and res >= 0 - 4503599627370495 and res <= 4503599627370495 {
+                return _pe_num_node(res);
+            }
+        }
+        // Safe algebraic identities (preserve dynamic string + semantics!)
+        if op == "+" {
+            if rv == 0 and _pe_is_int_expr(l) { return l; }
+            if lv == 0 and _pe_is_int_expr(r) { return r; }
+        } elif op == "-" {
+            if rv == 0 { return l; }
+        } elif op == "*" {
+            if rv == 1 { return l; }
+            if lv == 1 { return r; }
+            if rv == 0 and _pe_is_pure(l) { return _pe_num_node(0); }
+            if lv == 0 and _pe_is_pure(r) { return _pe_num_node(0); }
+        } elif op == "/" {
+            if rv == 1 { return l; }
+        } elif op == "and" {
+            if lv == 0 { return _pe_num_node(0); }
+        } elif op == "or" {
+            if lv != nil and lv != 0 { return _pe_num_node(1); }
+        }
+        return map{ kind: "binary", op: op, left: l, right: r };
+    }
+    if k == "assign" {
+        return map{ kind: "assign", name: node.name, value: _opt_pe_expr(node.value) };
+    }
+    if k == "assign_to" {
+        return map{ kind: "assign_to", target: _opt_pe_expr(node.target), value: _opt_pe_expr(node.value) };
+    }
+    if k == "call" {
+        if (try node.block_expr catch false) {
+            let fn2 = map{ kind: node.func.kind, params: node.func.params, body: map{ kind: "block", stmts: _opt_pe_stmts(_stmts_of(node.func.body)) } };
+            return map{ kind: "call", func: fn2, args: [], block_expr: true, block_tail: (try node.block_tail catch false) };
+        }
+        let nargs = [];
+        let i = 0; while i < len(node.args) { push(nargs, _opt_pe_expr(node.args[i])); i = i + 1; }
+        return map{ kind: "call", func: _opt_pe_expr(node.func), args: nargs };
+    }
+    if k == "index" {
+        return map{ kind: "index", obj: _opt_pe_expr(node.obj), index: _opt_pe_expr(node.index) };
+    }
+    if k == "member" {
+        return map{ kind: "member", obj: _opt_pe_expr(node.obj), name: node.name };
+    }
+    if k == "array" {
+        let items = [];
+        let i = 0; while i < len(node.items) { push(items, _opt_pe_expr(node.items[i])); i = i + 1; }
+        return map{ kind: "array", items: items };
+    }
+    if k == "map" {
+        let ents = [];
+        let i = 0;
+        while i < len(node.entries) {
+            push(ents, map{ key: node.entries[i].key, value: _opt_pe_expr(node.entries[i].value) });
+            i = i + 1;
+        }
+        return map{ kind: "map", entries: ents };
+    }
+    if k == "try" {
+        let h = if node.handler != nil { _opt_pe_expr(node.handler) } else { nil };
+        return map{ kind: "try", body: _opt_pe_expr(node.body), handler: h };
+    }
+    if k == "throw" {
+        let v = try node.value catch nil;
+        if v == nil { v = try node.expr catch nil; }
+        return map{ kind: "throw", value: _opt_pe_expr(v) };
+    }
+    if k == "if_expr" {
+        let c = _opt_pe_expr(node.cond);
+        let th = map{ kind: "block", stmts: _opt_pe_stmts(_stmts_of(node.then)) };
+        let el = try node.else catch nil;
+        let el2 = if el != nil { map{ kind: "block", stmts: _opt_pe_stmts(_stmts_of(el)) } } else { nil };
+        return map{ kind: "if_expr", cond: c, then: th, else: el2 };
+    }
+    if k == "fn_lit" {
+        return map{ kind: "fn_lit", params: node.params, body: map{ kind: "block", stmts: _opt_pe_stmts(_stmts_of(node.body)) } };
+    }
+    return node;
+}
+
+fn _opt_pe_stmts(stmts) {
+    let out = [];
+    let i = 0;
+    while i < len(stmts) {
+        let s = stmts[i];
+        let k = s.kind;
+        if k == "let" or k == "const" {
+            let v = try s.value catch nil;
+            push(out, map{ kind: k, name: s.name, value: if v != nil { _opt_pe_expr(v) } else { nil } });
+        } elif k == "assign" {
+            push(out, map{ kind: "assign", name: s.name, value: _opt_pe_expr(s.value) });
+        } elif k == "expr_stmt" {
+            push(out, map{ kind: "expr_stmt", expr: _opt_pe_expr(s.expr) });
+        } elif k == "print" or k == "return" {
+            let v = try s.value catch nil;
+            push(out, map{ kind: k, value: if v != nil { _opt_pe_expr(v) } else { nil } });
+        } elif k == "block" {
+            push(out, map{ kind: "block", stmts: _opt_pe_stmts(_stmts_of(s)) });
+        } elif k == "if" {
+            let cond = _opt_pe_expr(s.cond);
+            let th = _opt_pe_stmts(_stmts_of(s.then));
+            let el = try s.elifs catch nil;
+            let el2 = [];
+            if el != nil {
+                let j = 0;
+                while j < len(el) {
+                    push(el2, map{ cond: _opt_pe_expr(el[j].cond), body: map{ kind: "block", stmts: _opt_pe_stmts(_stmts_of(el[j].body)) } });
+                    j = j + 1;
+                }
+            }
+            let els = try s.else catch nil;
+            let els2 = if els != nil { _opt_pe_stmts(_stmts_of(els)) } else { nil };
+            let cv = _pe_const_int(cond);
+            if cv != nil and cv != 0 {
+                push(out, map{ kind: "block", stmts: th });
+            } elif cv == 0 and len(el2) == 0 {
+                if els2 != nil { push(out, map{ kind: "block", stmts: els2 }); }
+            } else {
+                push(out, map{ kind: "if", cond: cond, then: map{ kind: "block", stmts: th }, elifs: el2, else: if els2 != nil { map{ kind: "block", stmts: els2 } } else { nil } });
+            }
+        } elif k == "while" {
+            let cond = _opt_pe_expr(s.cond);
+            let cv = _pe_const_int(cond);
+            if cv != 0 {
+                push(out, map{ kind: "while", cond: cond, body: map{ kind: "block", stmts: _opt_pe_stmts(_stmts_of(s.body)) } });
+            }
+        } elif k == "for_in" {
+            push(out, map{ kind: "for_in", name: s.name, iter: _opt_pe_expr(s.iter), body: map{ kind: "block", stmts: _opt_pe_stmts(_stmts_of(s.body)) } });
+        } elif k == "for_range" {
+            push(out, map{ kind: "for_range", name: s.name, start: _opt_pe_expr(s.start), end: _opt_pe_expr(s.end), body: map{ kind: "block", stmts: _opt_pe_stmts(_stmts_of(s.body)) } });
+        } elif k == "fn" {
+            push(out, map{ kind: "fn", name: s.name, params: s.params, body: map{ kind: "block", stmts: _opt_pe_stmts(_stmts_of(s.body)) } });
+        } else {
+            push(out, s);
+        }
+        i = i + 1;
+    }
+    return out;
 }
 
 fn _emit_alloc_box_rax(code) {
@@ -343,9 +606,9 @@ fn _emit_expr(node, code, env, st) {
         return;
     }
     if k == "number" {
-        let v = parse_number(node.value);
+        let v = parse_number(str(node.value));
         if v == 0 { push(code, 49); push(code, 192); return; }
-        if v > 0 and v <= 2147483647 { push(code, 184); _elf.le(code, v, 4); return; }
+        if v > 0 and v <= 4294967295 { push(code, 184); _elf.le(code, v, 4); return; } // compact mov eax, imm32 (5B vs 10B movabs)
         if v >= 0 - 2147483648 and v < 0 { push(code, 72); push(code, 199); push(code, 192); _elf.le(code, v, 4); return; }
         push(code, 72); push(code, 184); _elf.le(code, v, 8);
         return;
@@ -418,6 +681,95 @@ fn _emit_expr(node, code, env, st) {
             _patch32(code, jnz, len(code) - (jnz + 4));
             push(code, 184); _elf.le(code, 1, 4);
             _patch32(code, jend, len(code) - (jend + 4));
+            return;
+        }
+        // Strength reduction for constant right/left integer operands
+        let lv = _pe_const_int(node.left);
+        let rv = _pe_const_int(node.right);
+        if op == "*" {
+            let xnode: any = nil;
+            let cval: any = nil;
+            if rv != nil { xnode = node.left; cval = rv; }
+            elif lv != nil { xnode = node.right; cval = lv; }
+            if cval != nil {
+                _emit_expr(xnode, code, env, st);
+                let sh = _pe_pow2_shift(cval);
+                if sh == 1 { push(code, 72); push(code, 1); push(code, 192); return; }                     // add rax, rax (3B)
+                if sh > 1 and sh <= 62 { push(code, 72); push(code, 193); push(code, 224); push(code, sh); return; } // shl rax, k (4B)
+                if cval == 3 { push(code, 72); push(code, 141); push(code, 4); push(code, 64); return; }   // lea rax, [rax + rax*2] (4B)
+                if cval == 5 { push(code, 72); push(code, 141); push(code, 4); push(code, 128); return; }  // lea rax, [rax + rax*4] (4B)
+                if cval == 9 { push(code, 72); push(code, 141); push(code, 4); push(code, 192); return; }  // lea rax, [rax + rax*8] (4B)
+                if cval >= 0 - 128 and cval <= 127 {
+                    push(code, 72); push(code, 107); push(code, 192); push(code, (cval + 256) % 256);      // imul rax, rax, imm8 (4B)
+                    return;
+                }
+                if cval >= 0 - 2147483648 and cval <= 2147483647 {
+                    push(code, 72); push(code, 105); push(code, 192); _elf.le(code, cval, 4);              // imul rax, rax, imm32 (7B)
+                    return;
+                }
+            }
+        }
+        if op == "+" and _pe_is_int_expr(node.left) and _pe_is_int_expr(node.right) {
+            if rv != nil and rv >= 0 - 128 and rv <= 127 {
+                _emit_expr(node.left, code, env, st);
+                push(code, 72); push(code, 131); push(code, 192); push(code, (rv + 256) % 256);            // add rax, imm8 (4B)
+                return;
+            }
+            if lv != nil and lv >= 0 - 128 and lv <= 127 {
+                _emit_expr(node.right, code, env, st);
+                push(code, 72); push(code, 131); push(code, 192); push(code, (lv + 256) % 256);            // add rax, imm8 (4B)
+                return;
+            }
+            _emit_expr(node.left, code, env, st);
+            push(code, 80);
+            _emit_expr(node.right, code, env, st);
+            push(code, 89);                                                                               // pop rcx
+            push(code, 72); push(code, 1); push(code, 200);                                               // add rax, rcx (inline!)
+            return;
+        }
+        if op == "-" and rv != nil and rv >= 0 - 128 and rv <= 127 {
+            _emit_expr(node.left, code, env, st);
+            push(code, 72); push(code, 131); push(code, 232); push(code, (rv + 256) % 256);                // sub rax, imm8 (4B)
+            return;
+        }
+        if op == "/" and rv != nil {
+            let dsh = _pe_pow2_shift(rv);
+            if dsh >= 1 and dsh <= 7 {
+                _emit_expr(node.left, code, env, st);
+                push(code, 72); push(code, 153);                                                          // cqo
+                if dsh == 1 {
+                    push(code, 72); push(code, 41); push(code, 208);                                      // sub rax, rdx
+                    push(code, 72); push(code, 209); push(code, 248);                                     // sar rax, 1
+                } else {
+                    push(code, 72); push(code, 131); push(code, 226); push(code, rv - 1);                 // and rdx, 2^k - 1
+                    push(code, 72); push(code, 1); push(code, 208);                                       // add rax, rdx
+                    push(code, 72); push(code, 193); push(code, 248); push(code, dsh);                    // sar rax, k
+                }
+                return;
+            }
+        }
+        if op == "%" and rv != nil {
+            let msh = _pe_pow2_shift(rv);
+            if msh >= 1 and msh <= 7 {
+                _emit_expr(node.left, code, env, st);
+                push(code, 72); push(code, 137); push(code, 193);                                         // mov rcx, rax
+                push(code, 72); push(code, 153);                                                          // cqo
+                push(code, 72); push(code, 131); push(code, 226); push(code, rv - 1);                     // and rdx, 2^k - 1
+                push(code, 72); push(code, 1); push(code, 208);                                           // add rax, rdx
+                push(code, 72); push(code, 131); push(code, 224); push(code, (256 - rv) % 256);           // and rax, -2^k
+                push(code, 72); push(code, 41); push(code, 193);                                          // sub rcx, rax
+                push(code, 72); push(code, 137); push(code, 200);                                         // mov rax, rcx
+                return;
+            }
+        }
+        if (op == "<" or op == "<=" or op == ">" or op == ">=") and rv != nil and rv >= 0 - 128 and rv <= 127 {
+            _emit_expr(node.left, code, env, st);
+            push(code, 72); push(code, 131); push(code, 248); push(code, (rv + 256) % 256);                // cmp rax, imm8
+            if op == "<"  { push(code, 15); push(code, 156); push(code, 192); }
+            elif op == "<=" { push(code, 15); push(code, 158); push(code, 192); }
+            elif op == ">"  { push(code, 15); push(code, 159); push(code, 192); }
+            else { push(code, 15); push(code, 157); push(code, 192); }
+            push(code, 15); push(code, 182); push(code, 192);
             return;
         }
         _emit_expr(node.left, code, env, st);
@@ -1858,14 +2210,15 @@ fn _emit_sec_hdr(buf, name8, virt_sz, rva, raw_sz, raw_ptr, chars) {
 // Compile PBLang source `src` into a standalone 64-bit Windows `PE32+` executable (`.exe` byte array).
 fn compile_pe64(src) {
     let ast = _SOURCE.parse_source(src);
+    let opt_stmts = _opt_pe_stmts(ast.stmts);
     let fns = [];
     let fnnames = map{};
     let globals = map{};
     let main_stmts = [];
 
     let i = 0;
-    while i < len(ast.stmts) {
-        let s = ast.stmts[i];
+    while i < len(opt_stmts) {
+        let s = opt_stmts[i];
         if s.kind == "fn" {
             push(fns, s);
             fnnames[s.name] = true;
@@ -2124,7 +2477,7 @@ fn compile_pe64(src) {
     _elf.le(pe, HDR_RAW_SZ, 4);                   // SizeOfHeaders = 0x0400
     _elf.le(pe, 0, 4);                            // CheckSum = 0
     _elf.le(pe, 3, 2);                            // Subsystem = IMAGE_SUBSYSTEM_WINDOWS_CUI (3)
-    _elf.le(pe, 0, 2);                            // DllCharacteristics = 0 (plus 100% RIP-relative PIC!)
+    _elf.le(pe, 256, 2);                          // DllCharacteristics = 0x0100 (IMAGE_DLLCHARACTERISTICS_NX_COMPAT, strict W^X DEP + 100% RIP-relative PIC!)
     _elf.le(pe, 8388608, 8);                      // SizeOfStackReserve = 8 MiB
     _elf.le(pe, 65536, 8);                        // SizeOfStackCommit = 64 KiB
     _elf.le(pe, 1048576, 8);                      // SizeOfHeapReserve = 1 MiB
