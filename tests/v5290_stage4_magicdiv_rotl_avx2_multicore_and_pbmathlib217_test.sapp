@@ -1,0 +1,1513 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// tests/v5290_stage4_magicdiv_rotl_avx2_multicore_and_pbmathlib217_test.sapp
+// Comprehensive PBLang v5.29.0 Verification Suite (50 Checks — 100% Pure PBLang, 0 C LOC changed):
+//   - Group A (01..20): Stage-4 Universal Granlund-Montgomery Magic-Multiplier signed / & %
+//                       (d in [3,5,7,10,13,17,26,97,997,1000000] across neg/zero/pos/50-bit),
+//                       Hardware 32-bit rol + 32-bit modular add (ChaCha20 RFC 8439 1r/20r & 100k rounds),
+//                       SIB disp8 folding + branchless min3 CMOV chain (Levenshtein 200x200 & Dijkstra V=100),
+//                       256-bit AVX2 & hardware intrinsics (s4_bytes_fill/fill_linear/fill_lut4,
+//                       s4_bytes_crc32_ieee RFC 0xCBF43926 + 1 MiB, s4_bytes_crc32c Castagnoli 0xE3069283 + 1 MiB,
+//                       s4_f64_stencil5 17x19 & 64x64x10, s4_f64_fft_stage N=64 & N=1024),
+//                       Zero-Libc Linux clone+futex Multi-Core (s4_nproc in [1..64], s4_parallel_gemm
+//                       across threads 1/2/4/8 on 64x64 & 128x128 + 5x repeat stability),
+//                       Safe Overflow Mode & 5.29.0-stage4-pure Runtime
+//   - Group B (21..42): PBMathlib 217+ & tac_positivity / tac_gcongr / tac_aesop_lite
+//                       (sovereign_lean_auto_tactics.sapp + lean_cic_prover.sapp + tools/pbprove.sapp):
+//                       Zero-stdlib check & --strict-ssot lint, positivity/gcongr/aesop_lite (valid + fail-closed),
+//                       RSA mod_pow round-trip (p=11,q=13), Pell 17^2-2*12^2=1, Mersenne is_prime(524287)=1,
+//                       sum i*(i+1)*(i+2) induction, Z/13Z Field, Z/10Z Ring non-Field,
+//                       pbmathlib_auto_suite (>= 180) & pbprove CLI (mathlib >= 217, positivity/gcongr/aesop/bench/demo)
+//   - Group C (43..50): 0/0 Check & --strict-ssot Lint, Dynamic 5.x Manifest & Lockfile Parity,
+//                       Stage-4/pbdoctor/pbprove Sync, pbreuse_audit --strict,
+//                       ci_docs_privacy_audit, Zero OPSEC Leaks & Zero /tmp/pb_v5290_* Residue
+
+let X64 = import("stdlib:native/codegen_x64.sapp");
+let LA = import("stdlib:math/sovereign_lean_auto_tactics.sapp");
+let CIC = import("stdlib:math/lean_cic_prover.sapp");
+
+let pblang_bin = env_get("PBLANG_BIN") ?? "pblang";
+if str_trim(str(pblang_bin)) == "" {
+    pblang_bin = "pblang";
+}
+
+let pid_tag = str(os_pid());
+let tmp_files = [];
+
+let passed = 0;
+let failed = 0;
+
+fn check(name, cond, detail = "") {
+    if cond {
+        passed = passed + 1;
+        println("  [PASS] " + name + (if len(detail) > 0 { " :: " + detail } else { "" }));
+    } else {
+        failed = failed + 1;
+        println("  [FAIL] " + name + (if len(detail) > 0 { " :: " + detail } else { "" }));
+    }
+}
+
+fn _v5290_track_tmp(path) {
+    push(tmp_files, path);
+    return path;
+}
+
+fn _v5290_cleanup_tmps() {
+    let i = 0;
+    while i < len(tmp_files) {
+        let p = tmp_files[i];
+        try {
+            if fs_exists(p) {
+                fs_remove(p);
+            }
+        } catch _e {
+            // Verified explicitly in Check 50
+        }
+        i = i + 1;
+    }
+}
+
+fn _v5290_is_static_zero_libc(bin_path) {
+    let ldd_r = proc_spawn_wait("ldd", [bin_path]);
+    let out = str(ldd_r["stdout"]) + str(ldd_r["stderr"]);
+    return str_contains(out, "not a dynamic executable") or str_contains(out, "statically linked");
+}
+
+fn _v5290_compile_run_x64(tag, src) {
+    let bin_path = _v5290_track_tmp("/tmp/pb_v5290_" + tag + "_" + pid_tag);
+    let elf = X64.compile_fns(src);
+    fs_write_bytes(bin_path, elf);
+    proc_spawn_wait("/bin/chmod", ["755", bin_path]);
+    let res = proc_spawn_wait(bin_path, []);
+    let is_static = _v5290_is_static_zero_libc(bin_path);
+    return map{
+        bin_path: bin_path,
+        elf_len: len(elf),
+        is_static: is_static,
+        exit_code: res["exit_code"],
+        stdout: str_trim(str(res["stdout"])),
+        stderr: str_trim(str(res["stderr"]))
+    };
+}
+
+fn _v5290_trunc_div(a, d) {
+    if a < 0 {
+        return 0 - floor((0 - a) / d);
+    }
+    return floor(a / d);
+}
+
+fn _v5290_trunc_mod(a, d) {
+    let q = _v5290_trunc_div(a, d);
+    return a - q * d;
+}
+
+fn _v5290_fmt_signed(v) {
+    if v < 0 { return "-" + str(0 - v); }
+    return str(v);
+}
+
+let ver_probe = proc_spawn_wait(pblang_bin, ["--version"]);
+let ver_stdout = str_trim(str(ver_probe["stdout"]));
+
+println("=========================================================================");
+println(" PBLang v5.29.0 — Stage-4 MagicDiv/Rotl/AVX2/MultiCore + PBMathlib 217+");
+println(" Runtime: " + ver_stdout);
+println("=========================================================================");
+
+// ============================================================================
+// Group A — Stage-4 Universal Super-Passes + AVX2/HW + 0-Libc Multi-Core (01..20)
+// ============================================================================
+
+// Check 01: Granlund-Montgomery signed / & % across d in [3,5,7,10,13,17,26,97,997,1000000]
+//           on negative, zero, positive, and 50-bit signed integers (0-libc!)
+let r01 = _v5290_compile_run_x64("s4_magicdiv_10_divisors",
+    "fn emit_s(v) {\n"
+    + "  if v < 0 { fd_write(1, \"-\" + str(0 - v)); } else { fd_write(1, str(v)); }\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "fn eval_all_d(x) {\n"
+    + "  let acc = 0;\n"
+    + "  acc = acc + (x / 3) + (x % 3) * 3;\n"
+    + "  acc = acc + (x / 5) + (x % 5) * 5;\n"
+    + "  acc = acc + (x / 7) + (x % 7) * 7;\n"
+    + "  acc = acc + (x / 10) + (x % 10) * 11;\n"
+    + "  acc = acc + (x / 13) + (x % 13) * 13;\n"
+    + "  acc = acc + (x / 17) + (x % 17) * 17;\n"
+    + "  acc = acc + (x / 26) + (x % 26) * 19;\n"
+    + "  acc = acc + (x / 97) + (x % 97) * 23;\n"
+    + "  acc = acc + (x / 997) + (x % 997) * 29;\n"
+    + "  acc = acc + (x / 1000000) + (x % 1000000) * 31;\n"
+    + "  return acc;\n"
+    + "}\n"
+    + "fn main() {\n"
+    + "  let big50 = 562949953421317;\n"
+    + "  let nbig50 = 0 - big50;\n"
+    + "  let r1 = eval_all_d(0);\n"
+    + "  let r2 = eval_all_d(1) + eval_all_d(0 - 1);\n"
+    + "  let r3 = eval_all_d(0 - 1000003) + eval_all_d(1000003);\n"
+    + "  let r4 = eval_all_d(big50);\n"
+    + "  let r5 = eval_all_d(nbig50);\n"
+    + "  let r6 = eval_all_d(0 - 123456789);\n"
+    + "  let r7 = eval_all_d(987654321);\n"
+    + "  emit_s(r1); fd_write(1, \",\");\n"
+    + "  emit_s(r2); fd_write(1, \",\");\n"
+    + "  emit_s(r3); fd_write(1, \",\");\n"
+    + "  emit_s(r4); fd_write(1, \",\");\n"
+    + "  emit_s(r5); fd_write(1, \",\");\n"
+    + "  emit_s(r6); fd_write(1, \",\");\n"
+    + "  emit_s(r7); fd_write(1, \"\\n\");\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "main();\n"
+);
+fn _v5290_eval_all_d_ref(x) {
+    let ds = [3, 5, 7, 10, 13, 17, 26, 97, 997, 1000000];
+    let ws = [3, 5, 7, 11, 13, 17, 19, 23, 29, 31];
+    let acc = 0;
+    let i = 0;
+    while i < len(ds) {
+        let d = ds[i];
+        acc = acc + _v5290_trunc_div(x, d) + _v5290_trunc_mod(x, d) * ws[i];
+        i = i + 1;
+    }
+    return acc;
+}
+let big50_ref = 562949953421317;
+let exp01 = _v5290_fmt_signed(_v5290_eval_all_d_ref(0))
+    + "," + _v5290_fmt_signed(_v5290_eval_all_d_ref(1) + _v5290_eval_all_d_ref(0 - 1))
+    + "," + _v5290_fmt_signed(_v5290_eval_all_d_ref(0 - 1000003) + _v5290_eval_all_d_ref(1000003))
+    + "," + _v5290_fmt_signed(_v5290_eval_all_d_ref(big50_ref))
+    + "," + _v5290_fmt_signed(_v5290_eval_all_d_ref(0 - big50_ref))
+    + "," + _v5290_fmt_signed(_v5290_eval_all_d_ref(0 - 123456789))
+    + "," + _v5290_fmt_signed(_v5290_eval_all_d_ref(987654321));
+check("01_stage4_magicdiv_signed_div_mod_all_10_divisors",
+    r01["exit_code"] == 0 and r01["stdout"] == exp01 and r01["is_static"],
+    "10 divisors neg/0/pos/50-bit parity=" + str(r01["stdout"] == exp01) + ", 0libc=" + str(r01["is_static"]));
+
+// Check 02: Granlund-Montgomery signed / & % sweep [-2000..2000] verifying q*d + r == x & sign laws
+let r02 = _v5290_compile_run_x64("s4_magicdiv_sweep",
+    "fn check_pair(x, d, q, r) {\n"
+    + "  if q * d + r != x { return 1; }\n"
+    + "  if x >= 0 and (r < 0 or r >= d) { return 1; }\n"
+    + "  if x < 0 and (r > 0 or r <= (0 - d)) { return 1; }\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "fn main() {\n"
+    + "  let bad = 0;\n"
+    + "  let x = 0 - 2000;\n"
+    + "  while x <= 2000 {\n"
+    + "    bad = bad + check_pair(x, 3, x / 3, x % 3);\n"
+    + "    bad = bad + check_pair(x, 5, x / 5, x % 5);\n"
+    + "    bad = bad + check_pair(x, 7, x / 7, x % 7);\n"
+    + "    bad = bad + check_pair(x, 10, x / 10, x % 10);\n"
+    + "    bad = bad + check_pair(x, 13, x / 13, x % 13);\n"
+    + "    bad = bad + check_pair(x, 17, x / 17, x % 17);\n"
+    + "    bad = bad + check_pair(x, 26, x / 26, x % 26);\n"
+    + "    bad = bad + check_pair(x, 97, x / 97, x % 97);\n"
+    + "    bad = bad + check_pair(x, 997, x / 997, x % 997);\n"
+    + "    bad = bad + check_pair(x, 1000000, x / 1000000, x % 1000000);\n"
+    + "    x = x + 1;\n"
+    + "  }\n"
+    + "  fd_write(1, str(bad) + \"\\n\");\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "main();\n"
+);
+check("02_stage4_magicdiv_identity_sweep_40010_pairs",
+    r02["exit_code"] == 0 and r02["stdout"] == "0" and r02["is_static"],
+    "40,010 signed (q*d+r==x & trunc-sign) checks bad=" + r02["stdout"] + ", 0libc=" + str(r02["is_static"]));
+
+// Check 03: Hardware 32-bit rol + 32-bit modular add — ChaCha20 RFC 8439 1-round & 20-round parity
+fn _v5290_rotl32(v, k) {
+    let m = 4294967295;
+    let u = bit_and(v, m);
+    return bit_and(bit_or(bit_shl(u, k), bit_shr(u, 32 - k)), m);
+}
+fn _v5290_chacha_qr_ref(rounds) {
+    let m = 4294967295;
+    let a = 286331153;   // 0x11111111
+    let b = 16909060;    // 0x01020304
+    let c = 2609737539;  // 0x9b8d6f43
+    let d = 19088743;    // 0x01234567
+    let r = 0;
+    while r < rounds {
+        a = bit_and(a + b, m); d = _v5290_rotl32(bit_xor(d, a), 16);
+        c = bit_and(c + d, m); b = _v5290_rotl32(bit_xor(b, c), 12);
+        a = bit_and(a + b, m); d = _v5290_rotl32(bit_xor(d, a), 8);
+        c = bit_and(c + d, m); b = _v5290_rotl32(bit_xor(b, c), 7);
+        r = r + 1;
+    }
+    return str(a) + "," + str(b) + "," + str(c) + "," + str(d);
+}
+let chacha_1r_ref = _v5290_chacha_qr_ref(1);
+let chacha_20r_ref = _v5290_chacha_qr_ref(20);
+let chacha_rfc1 = "3928658676,3407673550,1166100270,1484899515";
+let r03 = _v5290_compile_run_x64("s4_rotl32_chacha_1r_20r",
+    "fn chacha_qr(rounds) {\n"
+    + "  let a = 286331153;\n"
+    + "  let b = 16909060;\n"
+    + "  let c = 2609737539;\n"
+    + "  let d = 19088743;\n"
+    + "  let r = 0;\n"
+    + "  while r < rounds {\n"
+    + "    a = bit_and(a + b, 4294967295);\n"
+    + "    d = bit_xor(d, a);\n"
+    + "    d = bit_and(bit_or(bit_shl(d, 16), bit_shr(d, 16)), 4294967295);\n"
+    + "    c = bit_and(c + d, 4294967295);\n"
+    + "    b = bit_xor(b, c);\n"
+    + "    b = bit_and(bit_or(bit_shl(b, 12), bit_shr(b, 20)), 4294967295);\n"
+    + "    a = bit_and(a + b, 4294967295);\n"
+    + "    d = bit_xor(d, a);\n"
+    + "    d = bit_and(bit_or(bit_shl(d, 8), bit_shr(d, 24)), 4294967295);\n"
+    + "    c = bit_and(c + d, 4294967295);\n"
+    + "    b = bit_xor(b, c);\n"
+    + "    b = bit_and(bit_or(bit_shl(b, 7), bit_shr(b, 25)), 4294967295);\n"
+    + "    r = r + 1;\n"
+    + "  }\n"
+    + "  fd_write(1, str(a) + \",\" + str(b) + \",\" + str(c) + \",\" + str(d));\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "fn main() {\n"
+    + "  chacha_qr(1); fd_write(1, \"|\"); chacha_qr(20); fd_write(1, \"\\n\");\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "main();\n"
+);
+check("03_stage4_hw_rotl32_chacha20_rfc8439_1r_and_20r",
+    r03["exit_code"] == 0 and r03["is_static"]
+        and chacha_1r_ref == chacha_rfc1
+        and r03["stdout"] == chacha_rfc1 + "|" + chacha_20r_ref,
+    "RFC 8439 1r & 20r ChaCha20 exact parity, 0libc=" + str(r03["is_static"]));
+
+// Check 04: Hardware 32-bit rol + modular add — 100,000 ChaCha20 quarter-rounds parity
+let chacha_100k_ref = _v5290_chacha_qr_ref(100000);
+let r04 = _v5290_compile_run_x64("s4_rotl32_chacha_100k",
+    "fn main() {\n"
+    + "  let a = 286331153;\n"
+    + "  let b = 16909060;\n"
+    + "  let c = 2609737539;\n"
+    + "  let d = 19088743;\n"
+    + "  let r = 0;\n"
+    + "  while r < 100000 {\n"
+    + "    a = bit_and(a + b, 4294967295);\n"
+    + "    d = bit_xor(d, a);\n"
+    + "    d = bit_and(bit_or(bit_shl(d, 16), bit_shr(d, 16)), 4294967295);\n"
+    + "    c = bit_and(c + d, 4294967295);\n"
+    + "    b = bit_xor(b, c);\n"
+    + "    b = bit_and(bit_or(bit_shl(b, 12), bit_shr(b, 20)), 4294967295);\n"
+    + "    a = bit_and(a + b, 4294967295);\n"
+    + "    d = bit_xor(d, a);\n"
+    + "    d = bit_and(bit_or(bit_shl(d, 8), bit_shr(d, 24)), 4294967295);\n"
+    + "    c = bit_and(c + d, 4294967295);\n"
+    + "    b = bit_xor(b, c);\n"
+    + "    b = bit_and(bit_or(bit_shl(b, 7), bit_shr(b, 25)), 4294967295);\n"
+    + "    r = r + 1;\n"
+    + "  }\n"
+    + "  fd_write(1, str(a) + \",\" + str(b) + \",\" + str(c) + \",\" + str(d) + \"\\n\");\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "main();\n"
+);
+check("04_stage4_hw_rotl32_chacha20_100k_quarter_rounds",
+    r04["exit_code"] == 0 and r04["stdout"] == chacha_100k_ref and r04["is_static"],
+    "100k ChaCha20 QR exact parity=" + r04["stdout"]);
+
+// Check 05: SIB disp8 folding + branchless min3 CMOV chain — Levenshtein 200x200 parity vs VM
+fn _v5290_edit_dist_ref(n) {
+    let s1 = [];
+    let s2 = [];
+    let i = 0;
+    while i < n {
+        push(s1, (i * 7 + 3) % 5);
+        push(s2, (i * 11 + 1) % 5);
+        i = i + 1;
+    }
+    let prev = [];
+    let curr = [];
+    let j = 0;
+    while j <= n {
+        push(prev, j);
+        push(curr, 0);
+        j = j + 1;
+    }
+    i = 1;
+    while i <= n {
+        curr[0] = i;
+        let a = s1[i - 1];
+        j = 1;
+        while j <= n {
+            let cost = if a == s2[j - 1] { 0 } else { 1 };
+            let d1 = prev[j] + 1;
+            let d2 = curr[j - 1] + 1;
+            let d3 = prev[j - 1] + cost;
+            let m = if d1 < d2 { d1 } else { d2 };
+            if d3 < m { m = d3; }
+            curr[j] = m;
+            j = j + 1;
+        }
+        let k = 0;
+        while k <= n {
+            prev[k] = curr[k];
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return prev[n];
+}
+let lev_ref = _v5290_edit_dist_ref(200);
+let r05 = _v5290_compile_run_x64("s4_sib_min3_levenshtein_200",
+    "fn main() {\n"
+    + "  let n = 200;\n"
+    + "  let s1 = s4_bytes_alloc(n);\n"
+    + "  let s2 = s4_bytes_alloc(n);\n"
+    + "  let i = 0;\n"
+    + "  while i < n {\n"
+    + "    s4_bytes_set(s1, i, (i * 7 + 3) % 5);\n"
+    + "    s4_bytes_set(s2, i, (i * 11 + 1) % 5);\n"
+    + "    i = i + 1;\n"
+    + "  }\n"
+    + "  let prev = s4_i64_alloc(n + 1);\n"
+    + "  let curr = s4_i64_alloc(n + 1);\n"
+    + "  let j = 0;\n"
+    + "  while j <= n { s4_i64_set(prev, j, j); j = j + 1; }\n"
+    + "  i = 1;\n"
+    + "  while i <= n {\n"
+    + "    s4_i64_set(curr, 0, i);\n"
+    + "    let a = s4_bytes_get(s1, i - 1);\n"
+    + "    j = 1;\n"
+    + "    while j <= n {\n"
+    + "      let b = s4_bytes_get(s2, j - 1);\n"
+    + "      let cost = 1;\n"
+    + "      if a == b { cost = 0; }\n"
+    + "      let d1 = s4_i64_get(prev, j) + 1;\n"
+    + "      let d2 = s4_i64_get(curr, j - 1) + 1;\n"
+    + "      let d3 = s4_i64_get(prev, j - 1) + cost;\n"
+    + "      let m = d1;\n"
+    + "      if d2 < m { m = d2; }\n"
+    + "      if d3 < m { m = d3; }\n"
+    + "      s4_i64_set(curr, j, m);\n"
+    + "      j = j + 1;\n"
+    + "    }\n"
+    + "    let tmp = prev;\n"
+    + "    prev = curr;\n"
+    + "    curr = tmp;\n"
+    + "    i = i + 1;\n"
+    + "  }\n"
+    + "  fd_write(1, str(s4_i64_get(prev, n)) + \"\\n\");\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "main();\n"
+);
+check("05_stage4_sib_disp8_and_min3_cmov_levenshtein_200x200",
+    r05["exit_code"] == 0 and r05["stdout"] == str(lev_ref) and r05["is_static"],
+    "Levenshtein(200x200)=" + r05["stdout"] + " (vm_ref=" + str(lev_ref) + "), 0libc=" + str(r05["is_static"]));
+
+// Check 06: SIB disp8 folding + branchless CMOV — Dijkstra V=100 exact shortest-path parity vs VM
+fn _v5290_dijkstra_v100_ref() {
+    let v = 100;
+    let inf = 1000000000;
+    let adj = [];
+    let i = 0;
+    while i < v * v {
+        push(adj, inf);
+        i = i + 1;
+    }
+    i = 0;
+    while i < v {
+        adj[i * v + i] = 0;
+        let k = 1;
+        while k <= 5 {
+            let nxt = (i * 7 + k * 13) % v;
+            let w = ((i * 17 + k * 29) % 41) + 1;
+            if w < adj[i * v + nxt] { adj[i * v + nxt] = w; }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    let dist = [];
+    let vis = [];
+    i = 0;
+    while i < v {
+        push(dist, if i == 0 { 0 } else { inf });
+        push(vis, 0);
+        i = i + 1;
+    }
+    let step = 0;
+    while step < v {
+        let u = -1;
+        let best = inf + 1;
+        let j = 0;
+        while j < v {
+            if vis[j] == 0 and dist[j] < best {
+                best = dist[j];
+                u = j;
+            }
+            j = j + 1;
+        }
+        if u < 0 or best >= inf { break; }
+        vis[u] = 1;
+        let du = dist[u];
+        let nb = 0;
+        while nb < v {
+            let w = adj[u * v + nb];
+            if w < inf {
+                let nd = du + w;
+                if nd < dist[nb] { dist[nb] = nd; }
+            }
+            nb = nb + 1;
+        }
+        step = step + 1;
+    }
+    let sum_d = 0;
+    let reach = 0;
+    i = 0;
+    while i < v {
+        if dist[i] < inf {
+            sum_d = sum_d + dist[i];
+            reach = reach + 1;
+        }
+        i = i + 1;
+    }
+    return str(reach) + "," + str(sum_d) + "," + str(dist[99]);
+}
+let dijk_ref = _v5290_dijkstra_v100_ref();
+let r06 = _v5290_compile_run_x64("s4_sib_cmov_dijkstra_v100",
+    "fn main() {\n"
+    + "  let v = 100;\n"
+    + "  let inf = 1000000000;\n"
+    + "  let adj = s4_i64_alloc(v * v);\n"
+    + "  let i = 0;\n"
+    + "  while i < v * v { s4_i64_set(adj, i, inf); i = i + 1; }\n"
+    + "  i = 0;\n"
+    + "  while i < v {\n"
+    + "    s4_i64_set(adj, i * v + i, 0);\n"
+    + "    let k = 1;\n"
+    + "    while k <= 5 {\n"
+    + "      let nxt = (i * 7 + k * 13) % v;\n"
+    + "      let w = ((i * 17 + k * 29) % 41) + 1;\n"
+    + "      let cur_w = s4_i64_get(adj, i * v + nxt);\n"
+    + "      if w < cur_w { s4_i64_set(adj, i * v + nxt, w); }\n"
+    + "      k = k + 1;\n"
+    + "    }\n"
+    + "    i = i + 1;\n"
+    + "  }\n"
+    + "  let dist = s4_i64_alloc(v);\n"
+    + "  let vis = s4_bytes_alloc(v);\n"
+    + "  i = 0;\n"
+    + "  while i < v {\n"
+    + "    if i == 0 { s4_i64_set(dist, i, 0); } else { s4_i64_set(dist, i, inf); }\n"
+    + "    s4_bytes_set(vis, i, 0);\n"
+    + "    i = i + 1;\n"
+    + "  }\n"
+    + "  let step = 0;\n"
+    + "  while step < v {\n"
+    + "    let u = 0 - 1;\n"
+    + "    let best = inf + 1;\n"
+    + "    let j = 0;\n"
+    + "    while j < v {\n"
+    + "      if s4_bytes_get(vis, j) == 0 {\n"
+    + "        let dj = s4_i64_get(dist, j);\n"
+    + "        if dj < best { best = dj; u = j; }\n"
+    + "      }\n"
+    + "      j = j + 1;\n"
+    + "    }\n"
+    + "    if u < 0 or best >= inf { break; }\n"
+    + "    s4_bytes_set(vis, u, 1);\n"
+    + "    let du = s4_i64_get(dist, u);\n"
+    + "    let nb = 0;\n"
+    + "    while nb < v {\n"
+    + "      let w = s4_i64_get(adj, u * v + nb);\n"
+    + "      if w < inf {\n"
+    + "        let nd = du + w;\n"
+    + "        let old_d = s4_i64_get(dist, nb);\n"
+    + "        let best_d = old_d;\n"
+    + "        if nd < old_d { best_d = nd; }\n"
+    + "        s4_i64_set(dist, nb, best_d);\n"
+    + "      }\n"
+    + "      nb = nb + 1;\n"
+    + "    }\n"
+    + "    step = step + 1;\n"
+    + "  }\n"
+    + "  let sum_d = 0;\n"
+    + "  let reach = 0;\n"
+    + "  i = 0;\n"
+    + "  while i < v {\n"
+    + "    let di = s4_i64_get(dist, i);\n"
+    + "    if di < inf { sum_d = sum_d + di; reach = reach + 1; }\n"
+    + "    i = i + 1;\n"
+    + "  }\n"
+    + "  fd_write(1, str(reach) + \",\" + str(sum_d) + \",\" + str(s4_i64_get(dist, 99)) + \"\\n\");\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "main();\n"
+);
+check("06_stage4_sib_disp8_and_cmov_dijkstra_v100",
+    r06["exit_code"] == 0 and r06["stdout"] == dijk_ref and r06["is_static"],
+    "Dijkstra(V=100) reach,sum,d[99]=" + r06["stdout"] + " (vm_ref=" + dijk_ref + ")");
+
+// Check 07: s4_bytes_fill exact parity on [0, 1, 31, 32, 65, 4099] + guard byte untouched
+let r07 = _v5290_compile_run_x64("s4_avx2_bytes_fill",
+    "fn test_fill(n, val) {\n"
+    + "  let buf = s4_bytes_alloc(n + 2);\n"
+    + "  s4_bytes_set(buf, n, 171);\n"
+    + "  s4_bytes_set(buf, n + 1, 205);\n"
+    + "  s4_bytes_fill(buf, n, val);\n"
+    + "  let bad = 0;\n"
+    + "  let i = 0;\n"
+    + "  while i < n {\n"
+    + "    if s4_bytes_get(buf, i) != val { bad = bad + 1; }\n"
+    + "    i = i + 1;\n"
+    + "  }\n"
+    + "  if s4_bytes_get(buf, n) != 171 { bad = bad + 1; }\n"
+    + "  if s4_bytes_get(buf, n + 1) != 205 { bad = bad + 1; }\n"
+    + "  if bad == 0 { return 1; }\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "fn main() {\n"
+    + "  let ok = test_fill(0, 90) + test_fill(1, 91) + test_fill(31, 92)\n"
+    + "         + test_fill(32, 93) + test_fill(65, 94) + test_fill(4099, 165);\n"
+    + "  fd_write(1, str(ok) + \"\\n\");\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "main();\n"
+);
+check("07_stage4_avx2_s4_bytes_fill_all_lengths",
+    r07["exit_code"] == 0 and r07["stdout"] == "6" and r07["is_static"],
+    "s4_bytes_fill [0,1,31,32,65,4099] + guard bytes=" + r07["stdout"] + "/6, 0libc=" + str(r07["is_static"]));
+
+// Check 08: s4_bytes_fill_linear exact parity on [0, 1, 31, 32, 65, 4099]
+let r08 = _v5290_compile_run_x64("s4_avx2_bytes_fill_linear",
+    "fn test_lin(n, mul_v, add_v) {\n"
+    + "  let buf = s4_bytes_alloc(n + 2);\n"
+    + "  s4_bytes_set(buf, n, 222);\n"
+    + "  s4_bytes_fill_linear(buf, n, mul_v, add_v);\n"
+    + "  let bad = 0;\n"
+    + "  let i = 0;\n"
+    + "  while i < n {\n"
+    + "    let exp_b = bit_and(i * mul_v + add_v, 255);\n"
+    + "    if s4_bytes_get(buf, i) != exp_b { bad = bad + 1; }\n"
+    + "    i = i + 1;\n"
+    + "  }\n"
+    + "  if s4_bytes_get(buf, n) != 222 { bad = bad + 1; }\n"
+    + "  if bad == 0 { return 1; }\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "fn main() {\n"
+    + "  let ok = test_lin(0, 31, 17) + test_lin(1, 31, 17) + test_lin(31, 31, 17)\n"
+    + "         + test_lin(32, 31, 17) + test_lin(65, 31, 17) + test_lin(4099, 31, 17);\n"
+    + "  fd_write(1, str(ok) + \"\\n\");\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "main();\n"
+);
+check("08_stage4_avx2_s4_bytes_fill_linear_all_lengths",
+    r08["exit_code"] == 0 and r08["stdout"] == "6" and r08["is_static"],
+    "s4_bytes_fill_linear [0,1,31,32,65,4099]=" + r08["stdout"] + "/6, 0libc=" + str(r08["is_static"]));
+
+// Check 09: s4_bytes_fill_lut4 exact parity on [0, 1, 31, 32, 65, 4099]
+let r09 = _v5290_compile_run_x64("s4_avx2_bytes_fill_lut4",
+    "fn test_lut4(n) {\n"
+    + "  let pat = 65 + (67 * 256) + (71 * 65536) + (84 * 16777216);\n"
+    + "  let buf = s4_bytes_alloc(n + 2);\n"
+    + "  s4_bytes_set(buf, n, 238);\n"
+    + "  s4_bytes_fill_lut4(buf, n, pat);\n"
+    + "  let bad = 0;\n"
+    + "  let i = 0;\n"
+    + "  while i < n {\n"
+    + "    let rem = bit_and(i, 3);\n"
+    + "    let exp_b = 65;\n"
+    + "    if rem == 1 { exp_b = 67; }\n"
+    + "    if rem == 2 { exp_b = 71; }\n"
+    + "    if rem == 3 { exp_b = 84; }\n"
+    + "    if s4_bytes_get(buf, i) != exp_b { bad = bad + 1; }\n"
+    + "    i = i + 1;\n"
+    + "  }\n"
+    + "  if s4_bytes_get(buf, n) != 238 { bad = bad + 1; }\n"
+    + "  if bad == 0 { return 1; }\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "fn main() {\n"
+    + "  let ok = test_lut4(0) + test_lut4(1) + test_lut4(31)\n"
+    + "         + test_lut4(32) + test_lut4(65) + test_lut4(4099);\n"
+    + "  fd_write(1, str(ok) + \"\\n\");\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "main();\n"
+);
+check("09_stage4_avx2_s4_bytes_fill_lut4_all_lengths",
+    r09["exit_code"] == 0 and r09["stdout"] == "6" and r09["is_static"],
+    "s4_bytes_fill_lut4 [0,1,31,32,65,4099]=" + r09["stdout"] + "/6, 0libc=" + str(r09["is_static"]));
+
+// Check 10: s4_bytes_crc32_ieee RFC vector ("123456789" == 0xCBF43926 = 3421780262) + 1 MiB scalar parity
+let r10 = _v5290_compile_run_x64("s4_crc32_ieee_vec_and_1mib",
+    "fn scalar_crc32_ieee(buf, n) {\n"
+    + "  let poly = 3988292384;\n"
+    + "  let crc = 4294967295;\n"
+    + "  let i = 0;\n"
+    + "  while i < n {\n"
+    + "    crc = bit_xor(crc, s4_bytes_get(buf, i));\n"
+    + "    let b = 0;\n"
+    + "    while b < 8 {\n"
+    + "      let lsb = bit_and(crc, 1);\n"
+    + "      crc = bit_shr(crc, 1);\n"
+    + "      if lsb != 0 { crc = bit_xor(crc, poly); }\n"
+    + "      b = b + 1;\n"
+    + "    }\n"
+    + "    i = i + 1;\n"
+    + "  }\n"
+    + "  return bit_and(bit_xor(crc, 4294967295), 4294967295);\n"
+    + "}\n"
+    + "fn main() {\n"
+    + "  let vec = s4_bytes_alloc(16);\n"
+    + "  let k = 0;\n"
+    + "  while k < 9 { s4_bytes_set(vec, k, 49 + k); k = k + 1; }\n"
+    + "  let c_vec = s4_bytes_crc32_ieee(vec, 9);\n"
+    + "  let c_empty = s4_bytes_crc32_ieee(vec, 0);\n"
+    + "  let n1m = 1048576;\n"
+    + "  let big = s4_bytes_alloc(n1m);\n"
+    + "  s4_bytes_fill_linear(big, n1m, 37, 13);\n"
+    + "  let c_fast = s4_bytes_crc32_ieee(big, n1m);\n"
+    + "  let c_ref = scalar_crc32_ieee(big, n1m);\n"
+    + "  let eq_1m = if c_fast == c_ref { 1 } else { 0 };\n"
+    + "  fd_write(1, str(c_vec) + \",\" + str(c_empty) + \",\" + str(eq_1m) + \",\" + str(c_fast) + \"\\n\");\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "main();\n"
+);
+let p10 = str_split(r10["stdout"], ",");
+check("10_stage4_s4_bytes_crc32_ieee_rfc_and_1mib_parity",
+    r10["exit_code"] == 0 and r10["is_static"]
+        and len(p10) == 4 and p10[0] == "3421780262" and p10[1] == "0" and p10[2] == "1",
+    "IEEE CRC32('123456789')=" + (if len(p10) >= 1 { p10[0] } else { r10["stdout"] }) + ", 1MiB parity=" + (if len(p10) >= 3 { p10[2] } else { "?" }));
+
+// Check 11: s4_bytes_crc32c Castagnoli vector ("123456789" == 0xE3069283 = 3808858755) + 1 MiB scalar parity
+let r11 = _v5290_compile_run_x64("s4_crc32c_vec_and_1mib",
+    "fn scalar_crc32c(buf, n) {\n"
+    + "  let poly = 2197175160;\n"
+    + "  let crc = 4294967295;\n"
+    + "  let i = 0;\n"
+    + "  while i < n {\n"
+    + "    crc = bit_xor(crc, s4_bytes_get(buf, i));\n"
+    + "    let b = 0;\n"
+    + "    while b < 8 {\n"
+    + "      let lsb = bit_and(crc, 1);\n"
+    + "      crc = bit_shr(crc, 1);\n"
+    + "      if lsb != 0 { crc = bit_xor(crc, poly); }\n"
+    + "      b = b + 1;\n"
+    + "    }\n"
+    + "    i = i + 1;\n"
+    + "  }\n"
+    + "  return bit_and(bit_xor(crc, 4294967295), 4294967295);\n"
+    + "}\n"
+    + "fn main() {\n"
+    + "  let vec = s4_bytes_alloc(16);\n"
+    + "  let k = 0;\n"
+    + "  while k < 9 { s4_bytes_set(vec, k, 49 + k); k = k + 1; }\n"
+    + "  let c_vec = s4_bytes_crc32c(vec, 9);\n"
+    + "  let c_empty = s4_bytes_crc32c(vec, 0);\n"
+    + "  let n1m = 1048576;\n"
+    + "  let big = s4_bytes_alloc(n1m);\n"
+    + "  s4_bytes_fill_linear(big, n1m, 41, 29);\n"
+    + "  let c_fast = s4_bytes_crc32c(big, n1m);\n"
+    + "  let c_ref = scalar_crc32c(big, n1m);\n"
+    + "  let eq_1m = if c_fast == c_ref { 1 } else { 0 };\n"
+    + "  fd_write(1, str(c_vec) + \",\" + str(c_empty) + \",\" + str(eq_1m) + \",\" + str(c_fast) + \"\\n\");\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "main();\n"
+);
+let p11 = str_split(r11["stdout"], ",");
+check("11_stage4_s4_bytes_crc32c_castagnoli_and_1mib_parity",
+    r11["exit_code"] == 0 and r11["is_static"]
+        and len(p11) == 4 and p11[0] == "3808858755" and p11[1] == "0" and p11[2] == "1",
+    "CRC32C('123456789')=" + (if len(p11) >= 1 { p11[0] } else { r11["stdout"] }) + ", 1MiB parity=" + (if len(p11) >= 3 { p11[2] } else { "?" }));
+
+// Check 12: s4_f64_stencil5 exact parity vs scalar 5-point stencil on unaligned 17x19
+let r12 = _v5290_compile_run_x64("s4_avx2_stencil5_17x19",
+    "fn main() {\n"
+    + "  let rows = 17;\n"
+    + "  let cols = 19;\n"
+    + "  let tot = rows * cols;\n"
+    + "  let src = s4_f64_alloc(tot);\n"
+    + "  let dst = s4_f64_alloc(tot);\n"
+    + "  let ref_g = s4_f64_alloc(tot);\n"
+    + "  let eight = f64_from_i64(8);\n"
+    + "  let w = f64_div(f64_from_i64(1), f64_from_i64(4));\n"
+    + "  let i = 0;\n"
+    + "  while i < tot {\n"
+    + "    let v = f64_div(f64_from_i64((i * 13 + 7) % 101 - 50), eight);\n"
+    + "    s4_f64_set(src, i, v);\n"
+    + "    s4_f64_set(dst, i, v);\n"
+    + "    s4_f64_set(ref_g, i, v);\n"
+    + "    i = i + 1;\n"
+    + "  }\n"
+    + "  s4_f64_stencil5(dst, src, rows, cols, w);\n"
+    + "  let r = 1;\n"
+    + "  while r < rows - 1 {\n"
+    + "    let c = 1;\n"
+    + "    while c < cols - 1 {\n"
+    + "      let idx = r * cols + c;\n"
+    + "      let s = f64_add(f64_add(s4_f64_get(src, idx - cols), s4_f64_get(src, idx + cols)),\n"
+    + "                      f64_add(s4_f64_get(src, idx - 1), s4_f64_get(src, idx + 1)));\n"
+    + "      s4_f64_set(ref_g, idx, f64_mul(s, w));\n"
+    + "      c = c + 1;\n"
+    + "    }\n"
+    + "    r = r + 1;\n"
+    + "  }\n"
+    + "  let tol = f64_div(f64_from_i64(1), f64_from_i64(1000000000000));\n"
+    + "  let bad = 0;\n"
+    + "  i = 0;\n"
+    + "  while i < tot {\n"
+    + "    let d = f64_abs(f64_sub(s4_f64_get(dst, i), s4_f64_get(ref_g, i)));\n"
+    + "    if f64_gt(d, tol) { bad = bad + 1; }\n"
+    + "    i = i + 1;\n"
+    + "  }\n"
+    + "  fd_write(1, str(bad) + \"\\n\");\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "main();\n"
+);
+check("12_stage4_avx2_s4_f64_stencil5_unaligned_17x19",
+    r12["exit_code"] == 0 and r12["stdout"] == "0" and r12["is_static"],
+    "s4_f64_stencil5 17x19 unaligned bad=" + r12["stdout"] + ", 0libc=" + str(r12["is_static"]));
+
+// Check 13: s4_f64_stencil5 exact parity vs scalar on 64x64 x 10 steps
+let r13 = _v5290_compile_run_x64("s4_avx2_stencil5_64x64_10steps",
+    "fn main() {\n"
+    + "  let n = 64;\n"
+    + "  let tot = n * n;\n"
+    + "  let a0 = s4_f64_alloc(tot);\n"
+    + "  let a1 = s4_f64_alloc(tot);\n"
+    + "  let b0 = s4_f64_alloc(tot);\n"
+    + "  let b1 = s4_f64_alloc(tot);\n"
+    + "  let w = f64_div(f64_from_i64(1), f64_from_i64(4));\n"
+    + "  let eight = f64_from_i64(8);\n"
+    + "  let i = 0;\n"
+    + "  while i < tot {\n"
+    + "    let v = f64_div(f64_from_i64((i * 19 + 5) % 89 - 44), eight);\n"
+    + "    s4_f64_set(a0, i, v); s4_f64_set(a1, i, v);\n"
+    + "    s4_f64_set(b0, i, v); s4_f64_set(b1, i, v);\n"
+    + "    i = i + 1;\n"
+    + "  }\n"
+    + "  let step = 0;\n"
+    + "  while step < 10 {\n"
+    + "    s4_f64_stencil5(a1, a0, n, n, w);\n"
+    + "    let r = 1;\n"
+    + "    while r < n - 1 {\n"
+    + "      let c = 1;\n"
+    + "      while c < n - 1 {\n"
+    + "        let idx = r * n + c;\n"
+    + "        let s = f64_add(f64_add(s4_f64_get(b0, idx - n), s4_f64_get(b0, idx + n)),\n"
+    + "                        f64_add(s4_f64_get(b0, idx - 1), s4_f64_get(b0, idx + 1)));\n"
+    + "        s4_f64_set(b1, idx, f64_mul(s, w));\n"
+    + "        c = c + 1;\n"
+    + "      }\n"
+    + "      r = r + 1;\n"
+    + "    }\n"
+    + "    let ta = a0; a0 = a1; a1 = ta;\n"
+    + "    let tb = b0; b0 = b1; b1 = tb;\n"
+    + "    step = step + 1;\n"
+    + "  }\n"
+    + "  let tol = f64_div(f64_from_i64(1), f64_from_i64(1000000000000));\n"
+    + "  let bad = 0;\n"
+    + "  i = 0;\n"
+    + "  while i < tot {\n"
+    + "    let d = f64_abs(f64_sub(s4_f64_get(a0, i), s4_f64_get(b0, i)));\n"
+    + "    if f64_gt(d, tol) { bad = bad + 1; }\n"
+    + "    i = i + 1;\n"
+    + "  }\n"
+    + "  fd_write(1, str(bad) + \"\\n\");\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "main();\n"
+);
+check("13_stage4_avx2_s4_f64_stencil5_64x64_10steps",
+    r13["exit_code"] == 0 and r13["stdout"] == "0" and r13["is_static"],
+    "s4_f64_stencil5 64x64 x 10 steps bad=" + r13["stdout"] + ", 0libc=" + str(r13["is_static"]));
+
+// Check 14: s4_f64_fft_stage exact parity vs scalar Cooley-Tukey FFT on N=64 and N=1024
+let r14 = _v5290_compile_run_x64("s4_avx2_fft_stage_64_1024",
+    "fn scalar_fft_stage(re, im, n, flen, wlen_r, wlen_i) {\n"
+    + "  let half = flen / 2;\n"
+    + "  let one = f64_from_i64(1);\n"
+    + "  let zero = f64_from_i64(0);\n"
+    + "  let i = 0;\n"
+    + "  while i < n {\n"
+    + "    let wr = one;\n"
+    + "    let wi = zero;\n"
+    + "    let j = 0;\n"
+    + "    while j < half {\n"
+    + "      let idx1 = i + j;\n"
+    + "      let idx2 = idx1 + half;\n"
+    + "      let ar = s4_f64_get(re, idx2);\n"
+    + "      let ai = s4_f64_get(im, idx2);\n"
+    + "      let tr = f64_sub(f64_mul(ar, wr), f64_mul(ai, wi));\n"
+    + "      let ti = f64_add(f64_mul(ar, wi), f64_mul(ai, wr));\n"
+    + "      let ur = s4_f64_get(re, idx1);\n"
+    + "      let ui = s4_f64_get(im, idx1);\n"
+    + "      s4_f64_set(re, idx1, f64_add(ur, tr));\n"
+    + "      s4_f64_set(re, idx2, f64_sub(ur, tr));\n"
+    + "      s4_f64_set(im, idx1, f64_add(ui, ti));\n"
+    + "      s4_f64_set(im, idx2, f64_sub(ui, ti));\n"
+    + "      let nwr = f64_sub(f64_mul(wr, wlen_r), f64_mul(wi, wlen_i));\n"
+    + "      let nwi = f64_add(f64_mul(wr, wlen_i), f64_mul(wi, wlen_r));\n"
+    + "      wr = nwr;\n"
+    + "      wi = nwi;\n"
+    + "      j = j + 1;\n"
+    + "    }\n"
+    + "    i = i + flen;\n"
+    + "  }\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "fn verify_fft_n(n) {\n"
+    + "  let re1 = s4_f64_alloc(n); let im1 = s4_f64_alloc(n);\n"
+    + "  let re2 = s4_f64_alloc(n); let im2 = s4_f64_alloc(n);\n"
+    + "  let ten = f64_from_i64(10);\n"
+    + "  let i = 0;\n"
+    + "  while i < n {\n"
+    + "    let vr = f64_div(f64_from_i64((i * 11 + 3) % 37 - 18), ten);\n"
+    + "    let vi = f64_div(f64_from_i64((i * 7 + 5) % 29 - 14), ten);\n"
+    + "    s4_f64_set(re1, i, vr); s4_f64_set(im1, i, vi);\n"
+    + "    s4_f64_set(re2, i, vr); s4_f64_set(im2, i, vi);\n"
+    + "    i = i + 1;\n"
+    + "  }\n"
+    + "  let wr = f64_div(f64_from_i64(999981), f64_from_i64(1000000));\n"
+    + "  let wi = f64_neg(f64_sqrt(f64_sub(f64_from_i64(1), f64_mul(wr, wr))));\n"
+    + "  let flen = 2;\n"
+    + "  while flen <= n {\n"
+    + "    s4_f64_fft_stage(re1, im1, n, flen, wr, wi);\n"
+    + "    scalar_fft_stage(re2, im2, n, flen, wr, wi);\n"
+    + "    flen = flen * 2;\n"
+    + "  }\n"
+    + "  let tol = f64_div(f64_from_i64(1), f64_from_i64(100000000));\n"
+    + "  let bad = 0;\n"
+    + "  i = 0;\n"
+    + "  while i < n {\n"
+    + "    let dr = f64_abs(f64_sub(s4_f64_get(re1, i), s4_f64_get(re2, i)));\n"
+    + "    let di = f64_abs(f64_sub(s4_f64_get(im1, i), s4_f64_get(im2, i)));\n"
+    + "    if f64_gt(dr, tol) or f64_gt(di, tol) { bad = bad + 1; }\n"
+    + "    i = i + 1;\n"
+    + "  }\n"
+    + "  if bad == 0 { return 1; }\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "fn main() {\n"
+    + "  let ok = verify_fft_n(64) + verify_fft_n(1024);\n"
+    + "  fd_write(1, str(ok) + \"\\n\");\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "main();\n"
+);
+check("14_stage4_avx2_s4_f64_fft_stage_n64_and_n1024",
+    r14["exit_code"] == 0 and r14["stdout"] == "2" and r14["is_static"],
+    "s4_f64_fft_stage parity on N=64 & N=1024=" + r14["stdout"] + "/2, 0libc=" + str(r14["is_static"]));
+
+// Check 15: s4_nproc() returns integer in [1..64] (0-libc!)
+let r15 = _v5290_compile_run_x64("s4_0libc_nproc",
+    "fn main() {\n"
+    + "  let np = s4_nproc();\n"
+    + "  fd_write(1, str(np) + \"\\n\");\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "main();\n"
+);
+let nproc_val = try to_int(r15["stdout"]) catch 0;
+check("15_stage4_0libc_s4_nproc_in_1_to_64",
+    r15["exit_code"] == 0 and r15["is_static"] and nproc_val >= 1 and nproc_val <= 64,
+    "s4_nproc()=" + str(nproc_val) + " (in [1..64]), 0libc=" + str(r15["is_static"]));
+
+// Check 16: s4_parallel_gemm exact eps-parity vs 1T s4_f64_gemm across threads=1,2,4,8 on 64x64
+let r16 = _v5290_compile_run_x64("s4_0libc_parallel_gemm_64",
+    "fn verify_pgemm(n, nt) {\n"
+    + "  let nn = n * n;\n"
+    + "  let a = s4_f64_alloc(nn);\n"
+    + "  let b = s4_f64_alloc(nn);\n"
+    + "  let c_ref = s4_f64_alloc(nn);\n"
+    + "  let c_par = s4_f64_alloc(nn);\n"
+    + "  let eight = f64_from_i64(8);\n"
+    + "  let i = 0;\n"
+    + "  while i < nn {\n"
+    + "    s4_f64_set(a, i, f64_div(f64_from_i64((i * 5 + 3) % 23 - 11), eight));\n"
+    + "    s4_f64_set(b, i, f64_div(f64_from_i64((i * 7 + 1) % 19 - 9), eight));\n"
+    + "    i = i + 1;\n"
+    + "  }\n"
+    + "  s4_f64_gemm(a, b, c_ref, n, n, n);\n"
+    + "  s4_parallel_gemm(a, b, c_par, n, n, n, nt);\n"
+    + "  let tol = f64_div(f64_from_i64(1), f64_from_i64(1000000000));\n"
+    + "  let bad = 0;\n"
+    + "  i = 0;\n"
+    + "  while i < nn {\n"
+    + "    let d = f64_abs(f64_sub(s4_f64_get(c_par, i), s4_f64_get(c_ref, i)));\n"
+    + "    if f64_gt(d, tol) { bad = bad + 1; }\n"
+    + "    i = i + 1;\n"
+    + "  }\n"
+    + "  if bad == 0 { return 1; }\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "fn main() {\n"
+    + "  let ok = verify_pgemm(64, 1) + verify_pgemm(64, 2) + verify_pgemm(64, 4) + verify_pgemm(64, 8);\n"
+    + "  fd_write(1, str(ok) + \"\\n\");\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "main();\n"
+);
+check("16_stage4_0libc_s4_parallel_gemm_64x64_threads_1_2_4_8",
+    r16["exit_code"] == 0 and r16["stdout"] == "4" and r16["is_static"],
+    "s4_parallel_gemm 64x64 threads=[1,2,4,8]=" + r16["stdout"] + "/4, 0libc=" + str(r16["is_static"]));
+
+// Check 17: s4_parallel_gemm exact eps-parity vs 1T s4_f64_gemm across threads=1,2,4,8 on 128x128
+let r17 = _v5290_compile_run_x64("s4_0libc_parallel_gemm_128",
+    "fn main() {\n"
+    + "  let n = 128;\n"
+    + "  let nn = n * n;\n"
+    + "  let a = s4_f64_alloc(nn);\n"
+    + "  let b = s4_f64_alloc(nn);\n"
+    + "  let c_ref = s4_f64_alloc(nn);\n"
+    + "  let c_par = s4_f64_alloc(nn);\n"
+    + "  let eight = f64_from_i64(8);\n"
+    + "  let i = 0;\n"
+    + "  while i < nn {\n"
+    + "    s4_f64_set(a, i, f64_div(f64_from_i64((i * 3 + 7) % 17 - 8), eight));\n"
+    + "    s4_f64_set(b, i, f64_div(f64_from_i64((i * 11 + 2) % 15 - 7), eight));\n"
+    + "    i = i + 1;\n"
+    + "  }\n"
+    + "  s4_f64_gemm(a, b, c_ref, n, n, n);\n"
+    + "  let tol = f64_div(f64_from_i64(1), f64_from_i64(1000000000));\n"
+    + "  let ok = 0;\n"
+    + "  let t = 1;\n"
+    + "  while t <= 8 {\n"
+    + "    s4_parallel_gemm(a, b, c_par, n, n, n, t);\n"
+    + "    let bad = 0;\n"
+    + "    let j = 0;\n"
+    + "    while j < nn {\n"
+    + "      let d = f64_abs(f64_sub(s4_f64_get(c_par, j), s4_f64_get(c_ref, j)));\n"
+    + "      if f64_gt(d, tol) { bad = bad + 1; }\n"
+    + "      j = j + 1;\n"
+    + "    }\n"
+    + "    if bad == 0 { ok = ok + 1; }\n"
+    + "    t = t * 2;\n"
+    + "  }\n"
+    + "  fd_write(1, str(ok) + \"\\n\");\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "main();\n"
+);
+check("17_stage4_0libc_s4_parallel_gemm_128x128_threads_1_2_4_8",
+    r17["exit_code"] == 0 and r17["stdout"] == "4" and r17["is_static"],
+    "s4_parallel_gemm 128x128 threads=[1,2,4,8]=" + r17["stdout"] + "/4, 0libc=" + str(r17["is_static"]));
+
+// Check 18: Repeated multi-call s4_parallel_gemm stability (5 calls in a row, 0 leak/crash, static 0-libc!)
+let r18 = _v5290_compile_run_x64("s4_0libc_parallel_gemm_5x_repeat",
+    "fn main() {\n"
+    + "  let n = 64;\n"
+    + "  let nn = n * n;\n"
+    + "  let a = s4_f64_alloc(nn);\n"
+    + "  let b = s4_f64_alloc(nn);\n"
+    + "  let c_ref = s4_f64_alloc(nn);\n"
+    + "  let c_par = s4_f64_alloc(nn);\n"
+    + "  let four = f64_from_i64(4);\n"
+    + "  let i = 0;\n"
+    + "  while i < nn {\n"
+    + "    s4_f64_set(a, i, f64_div(f64_from_i64((i * 5) % 13 - 6), four));\n"
+    + "    s4_f64_set(b, i, f64_div(f64_from_i64((i * 7) % 11 - 5), four));\n"
+    + "    i = i + 1;\n"
+    + "  }\n"
+    + "  s4_f64_gemm(a, b, c_ref, n, n, n);\n"
+    + "  let tol = f64_div(f64_from_i64(1), f64_from_i64(1000000000));\n"
+    + "  let ok = 0;\n"
+    + "  let rep = 0;\n"
+    + "  while rep < 5 {\n"
+    + "    s4_parallel_gemm(a, b, c_par, n, n, n, 4);\n"
+    + "    let bad = 0;\n"
+    + "    let j = 0;\n"
+    + "    while j < nn {\n"
+    + "      let d = f64_abs(f64_sub(s4_f64_get(c_par, j), s4_f64_get(c_ref, j)));\n"
+    + "      if f64_gt(d, tol) { bad = bad + 1; }\n"
+    + "      j = j + 1;\n"
+    + "    }\n"
+    + "    if bad == 0 { ok = ok + 1; }\n"
+    + "    rep = rep + 1;\n"
+    + "  }\n"
+    + "  fd_write(1, str(ok) + \"\\n\");\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "main();\n"
+);
+check("18_stage4_0libc_s4_parallel_gemm_5x_repeat_stability",
+    r18["exit_code"] == 0 and r18["stdout"] == "5" and r18["is_static"],
+    "5 consecutive s4_parallel_gemm(4T) calls passed=" + r18["stdout"] + "/5, 0libc=" + str(r18["is_static"]));
+
+// Check 19: Safe overflow mode (set_overflow_check(true)) traps cleanly without magic-div/rol/cmov bypass
+let ovf_add_rc = 0;
+let ovf_cmov_rc = 0;
+let ovf_safe_rc = -1;
+let ovf_safe_out = "";
+try {
+    X64.set_overflow_check(true);
+    let r19_add = _v5290_compile_run_x64("s4_ovf_magicdiv_add_trap",
+        "fn main() {\n"
+        + "  let big = bit_shl(1, 62);\n"
+        + "  let bad = (big + big) / 7;\n"
+        + "  fd_write(1, str(bad) + \"\\n\");\n"
+        + "  return 0;\n"
+        + "}\n"
+        + "main();\n"
+    );
+    ovf_add_rc = r19_add["exit_code"];
+
+    let r19_cm = _v5290_compile_run_x64("s4_ovf_min3_cmov_trap",
+        "fn main() {\n"
+        + "  let big = bit_shl(1, 62);\n"
+        + "  let m = 100;\n"
+        + "  let x = big + big;\n"
+        + "  if x < m { m = x; }\n"
+        + "  fd_write(1, str(m) + \"\\n\");\n"
+        + "  return 0;\n"
+        + "}\n"
+        + "main();\n"
+    );
+    ovf_cmov_rc = r19_cm["exit_code"];
+
+    let r19_ok = _v5290_compile_run_x64("s4_ovf_safe_magicdiv_rol",
+        "fn main() {\n"
+        + "  let q = 100 / 7;\n"
+        + "  let r = 100 % 7;\n"
+        + "  let v = 305419896;\n"
+        + "  let rot = bit_and(bit_or(bit_shl(v, 8), bit_shr(v, 24)), 4294967295);\n"
+        + "  let m = 25;\n"
+        + "  if 12 < m { m = 12; }\n"
+        + "  if 19 < m { m = 19; }\n"
+        + "  fd_write(1, str(q) + \",\" + str(r) + \",\" + str(rot) + \",\" + str(m) + \"\\n\");\n"
+        + "  return 0;\n"
+        + "}\n"
+        + "main();\n"
+    );
+    ovf_safe_rc = r19_ok["exit_code"];
+    ovf_safe_out = r19_ok["stdout"];
+} catch _oe {
+    ovf_add_rc = 0;
+}
+X64.set_overflow_check(false);
+let exp_rot19 = _v5290_rotl32(305419896, 8);
+let exp19_safe = "14,2," + str(exp_rot19) + ",12";
+check("19_stage4_safe_overflow_mode_magicdiv_rol_cmov_traps",
+    ovf_add_rc != 0 and ovf_cmov_rc != 0 and ovf_safe_rc == 0 and ovf_safe_out == exp19_safe,
+    "traps rc=(" + str(ovf_add_rc) + "," + str(ovf_cmov_rc) + "), safe=" + ovf_safe_out);
+
+// Check 20: Stage-4 sovereign_pure_runtime.sapp (cur_ver + "-stage4-pure", static 0-libc, bench-f64 --json)
+let vs_pkg_top = json_parse(fs_read("editors/vscode/package.json"));
+let cur_ver = str(vs_pkg_top["version"]);
+
+let s4_rt_bin = _v5290_track_tmp("/tmp/pb_v5290_s4_runtime_" + pid_tag);
+let s4_rt_src = fs_read("stdlib/devtools/sovereign_pure_runtime.sapp");
+let s4_rt_elf = X64.compile_fns(s4_rt_src);
+fs_write_bytes(s4_rt_bin, s4_rt_elf);
+proc_spawn_wait("/bin/chmod", ["755", s4_rt_bin]);
+let rt_static = _v5290_is_static_zero_libc(s4_rt_bin);
+let rt_ver_r = proc_spawn_wait(s4_rt_bin, ["version", "--json"]);
+let rt_ver_j = try json_parse(str_trim(str(rt_ver_r["stdout"]))) catch map{};
+let rt_doc_r = proc_spawn_wait(s4_rt_bin, ["doctor", "--json"]);
+let rt_doc_j = try json_parse(str_trim(str(rt_doc_r["stdout"]))) catch map{};
+let rt_bf_r = proc_spawn_wait(s4_rt_bin, ["bench-f64", "--json"]);
+let rt_bf_j = try json_parse(str_trim(str(rt_bf_r["stdout"]))) catch map{};
+check("20_stage4_pure_runtime_5290_static_and_bench_f64",
+    len(s4_rt_elf) > 50000 and rt_static
+        and rt_ver_r["exit_code"] == 0 and is_map(rt_ver_j)
+        and str(map_get(rt_ver_j, "version", "")) == cur_ver + "-stage4-pure"
+        and map_get(rt_ver_j, "stage4_zero_c", false) == true
+        and map_get(rt_ver_j, "native_f64_sse2", false) == true
+        and rt_doc_r["exit_code"] == 0 and is_map(rt_doc_j)
+        and map_get(rt_doc_j, "libc_dependency", "") == "NONE"
+        and rt_bf_r["exit_code"] == 0 and is_map(rt_bf_j)
+        and map_get(rt_bf_j, "ok", false) == true
+        and map_get(rt_bf_j, "sqrt2_scaled", 0) == 1414213
+        and map_get(rt_bf_j, "pi_approx_scaled", 0) == 3141592
+        and map_get(rt_bf_j, "nan_safe_cmp", false) == true
+        and map_get(rt_bf_j, "libc_linked", true) == false,
+    "version=" + str(map_get(rt_ver_j, "version", "")) + ", size=" + str(len(s4_rt_elf)) + "B, static=" + str(rt_static));
+
+// ============================================================================
+// Group B — PBMathlib 217+ & tac_positivity / tac_gcongr / tac_aesop_lite (21..42)
+// ============================================================================
+
+// Check 21: Zero-stdlib check (0/0) & --strict-ssot lint (0/0) on sovereign_lean_auto_tactics.sapp
+let la_path = "stdlib/math/sovereign_lean_auto_tactics.sapp";
+let la_src = fs_read(la_path);
+let la_lines = str_split(la_src, "\n");
+let la_has_import = false;
+let lai = 0;
+while lai < len(la_lines) {
+    let ln = str_trim(la_lines[lai]);
+    if not str_starts_with(ln, "//") and str_contains(ln, "import(") {
+        la_has_import = true;
+    }
+    lai = lai + 1;
+}
+let la_chk = proc_spawn_wait("env", ["-u", "PBLANG_STDLIB_DIR", "PBLANG_STDLIB=/nonexistent", pblang_bin, "check", la_path]);
+let la_chk_out = str(la_chk["stdout"]) + "\n" + str(la_chk["stderr"]);
+let la_lnt = proc_spawn_wait(pblang_bin, ["lint", "--strict-ssot", la_path]);
+let la_lnt_out = str(la_lnt["stdout"]) + "\n" + str(la_lnt["stderr"]);
+check("21_lean_auto_tactics_zero_import_check_and_strict_lint",
+    (not la_has_import)
+        and la_chk["exit_code"] == 0 and str_contains(la_chk_out, "0 error(s), 0 warning(s)")
+        and la_lnt["exit_code"] == 0 and str_contains(la_lnt_out, "0 error(s), 0 warning(s)"),
+    "0 imports, zero-stdlib check=0/0 & --strict-ssot lint=0/0");
+
+// Check 22: check (0/0) & --strict-ssot lint (0/0) on tools/pbprove.sapp
+let pbprove_path = "tools/pbprove.sapp";
+let pp_chk = proc_spawn_wait(pblang_bin, ["check", pbprove_path]);
+let pp_chk_out = str(pp_chk["stdout"]) + "\n" + str(pp_chk["stderr"]);
+let pp_lnt = proc_spawn_wait(pblang_bin, ["lint", "--strict-ssot", pbprove_path]);
+let pp_lnt_out = str(pp_lnt["stdout"]) + "\n" + str(pp_lnt["stderr"]);
+check("22_pbprove_cli_check_and_strict_ssot_lint",
+    pp_chk["exit_code"] == 0 and str_contains(pp_chk_out, "0 error(s), 0 warning(s)")
+        and pp_lnt["exit_code"] == 0 and str_contains(pp_lnt_out, "0 error(s), 0 warning(s)"),
+    "0/0 check & --strict-ssot lint on " + pbprove_path);
+
+// Check 23: tac_positivity strict_pos (x^2 + 1) & nonneg (a^2 + b^2)
+let pos_strict = LA.tac_positivity("x^2 + 1");
+let pos_nonneg = LA.tac_positivity("a^2 + b^2");
+check("23_tac_positivity_strict_pos_and_nonneg",
+    pos_strict["ok"] == true and pos_strict["proved"] == true
+        and pos_strict["sign"] == "strict_pos" and pos_strict["certificate_verified"] == true
+        and pos_nonneg["ok"] == true and pos_nonneg["proved"] == true
+        and pos_nonneg["sign"] == "nonneg" and pos_nonneg["certificate_verified"] == true,
+    "x^2+1 -> strict_pos, a^2+b^2 -> nonneg");
+
+// Check 24: tac_positivity SOS (2*x^2 - 2*x*y + y^2) & hypotheses (x > 0, y >= 0 |- x + y > 0)
+let pos_sos = LA.tac_positivity("2*x^2 - 2*x*y + y^2");
+let pos_hyp = LA.tac_positivity("x + y > 0", ["x > 0", "y >= 0"]);
+check("24_tac_positivity_sos_and_hypotheses",
+    pos_sos["ok"] == true and pos_sos["proved"] == true
+        and pos_sos["sign"] == "nonneg" and pos_sos["certificate_verified"] == true
+        and pos_hyp["ok"] == true and pos_hyp["proved"] == true
+        and pos_hyp["sign"] == "strict_pos" and pos_hyp["certificate_verified"] == true,
+    "SOS 2x^2-2xy+y^2 (engine=" + str(pos_sos["engine_used"]) + ") & hyps x>0,y>=0 |- x+y>0");
+
+// Check 25: tac_positivity fail-closed on sign-indefinite x - y and bare x
+let pos_bad1 = LA.tac_positivity("x - y");
+let pos_bad2 = LA.tac_positivity("x > 0");
+check("25_tac_positivity_fail_closed_sign_indefinite",
+    pos_bad1["ok"] == true and pos_bad1["proved"] == false and pos_bad1["sign"] == "unknown"
+        and pos_bad2["ok"] == true and pos_bad2["proved"] == false and pos_bad2["sign"] == "unknown",
+    "sign-indefinite (x - y, x > 0) rejected fail-closed");
+
+// Check 26: tac_gcongr additive & scaled monotonicity
+let gc_add = LA.tac_gcongr("a + c", "b + d", "<=", ["a <= b", "c <= d"]);
+let gc_scl = LA.tac_gcongr("3*a", "3*b", "<=", ["a <= b"]);
+check("26_tac_gcongr_additive_and_scaled",
+    gc_add["ok"] == true and gc_add["proved"] == true and gc_add["certificate_verified"] == true
+        and gc_scl["ok"] == true and gc_scl["proved"] == true and gc_scl["certificate_verified"] == true,
+    "additive (subgoals=" + str(gc_add["subgoals_proved"]) + ") & scaled 3a<=3b proved");
+
+// Check 27: tac_gcongr strict, square & product monotonicity
+let gc_str = LA.tac_gcongr("a + c", "b + d", "<", ["a < b", "c <= d"]);
+let gc_sqr = LA.tac_gcongr("a^2", "b^2", "<=", ["a >= 0", "a <= b"]);
+let gc_prd = LA.tac_gcongr("a*c", "b*d", "<=", ["a >= 0", "a <= b", "c >= 0", "c <= d"]);
+check("27_tac_gcongr_strict_square_and_product_monotonicity",
+    gc_str["ok"] == true and gc_str["proved"] == true and gc_str["certificate_verified"] == true
+        and gc_sqr["ok"] == true and gc_sqr["proved"] == true and gc_sqr["certificate_verified"] == true
+        and gc_prd["ok"] == true and gc_prd["proved"] == true and gc_prd["certificate_verified"] == true,
+    "strict (<), square (a^2<=b^2), and product (a*c<=b*d) gcongr proved");
+
+// Check 28: tac_gcongr fail-closed on reversed inequality & negative scaling
+let gc_rev = LA.tac_gcongr("b + d", "a + c", "<=", ["a <= b", "c <= d"]);
+let gc_neg = LA.tac_gcongr("-2*a", "-2*b", "<=", ["a <= b"]);
+check("28_tac_gcongr_fail_closed_reversed_inequality",
+    gc_rev["ok"] == true and gc_rev["proved"] == false and gc_rev["certificate_verified"] == false
+        and gc_neg["ok"] == true and gc_neg["proved"] == false and gc_neg["certificate_verified"] == false,
+    "reversed inequality & negative scale rejected fail-closed");
+
+// Check 29: tac_aesop_lite auto-dispatch across ring, omega & positivity
+let ae_ring = LA.tac_aesop_lite("(a + b)^2 = a^2 + 2*a*b + b^2");
+let ae_om = LA.tac_aesop_lite("2*x + 4*y = 3 |- false");
+let ae_pos = LA.tac_aesop_lite("x^2 + y^2 + 1 > 0");
+check("29_tac_aesop_lite_ring_omega_positivity",
+    ae_ring["ok"] == true and ae_ring["proved"] == true and ae_ring["certificate_verified"] == true
+        and ae_om["ok"] == true and ae_om["proved"] == true and ae_om["certificate_verified"] == true
+        and ae_pos["ok"] == true and ae_pos["proved"] == true and ae_pos["certificate_verified"] == true
+        and is_array(ae_ring["proof_trace"]) and len(ae_ring["proof_trace"]) > 0,
+    "tactics=(" + str(ae_ring["tactic_used"]) + "," + str(ae_om["tactic_used"]) + "," + str(ae_pos["tactic_used"]) + ")");
+
+// Check 30: tac_aesop_lite auto-dispatch across exfalso, contrapose & grind
+let ae_exf = LA.tac_aesop_lite("x > 5; x < 3 |- a = b");
+let ae_cnt = LA.tac_aesop_lite("x > 5 -> 2*x > 10");
+let ae_grd = LA.tac_aesop_lite("a = b; f(b) = c |- f(a) = c");
+check("30_tac_aesop_lite_exfalso_contrapose_grind",
+    ae_exf["ok"] == true and ae_exf["proved"] == true and ae_exf["tactic_used"] == "exfalso"
+        and ae_cnt["ok"] == true and ae_cnt["proved"] == true and ae_cnt["tactic_used"] == "contrapose"
+        and ae_grd["ok"] == true and ae_grd["proved"] == true and ae_grd["tactic_used"] == "grind",
+    "tactics=(exfalso, contrapose, grind) all dispatched & verified");
+
+// Check 31: tac_aesop_lite fail-closed on false goals
+let ae_bad1 = LA.tac_aesop_lite("x + 1 = x + 2");
+let ae_bad2 = LA.tac_aesop_lite("x > 5 |- x > 10");
+let ae_bad3 = LA.tac_aesop_lite("p |- q");
+check("31_tac_aesop_lite_fail_closed_false_goals",
+    ae_bad1["ok"] == true and ae_bad1["proved"] == false and ae_bad1["certificate_verified"] == false
+        and ae_bad2["ok"] == true and ae_bad2["proved"] == false
+        and ae_bad3["ok"] == true and ae_bad3["proved"] == false,
+    "false eq, arith, and prop goals rejected fail-closed");
+
+// Check 32: RSA mod_pow round-trip (p=11, q=13, n=143, e=7, d=103)
+let nt_rsa1 = LA.tac_norm_num("mod_pow(mod_pow(42, 7, 143), 103, 143) = 42");
+let nt_rsa2 = LA.tac_norm_num("mod_pow(mod_pow(99, 7, 143), 103, 143) = 99");
+check("32_number_theory_rsa_mod_pow_roundtrip_p11_q13",
+    nt_rsa1["proved"] == true and nt_rsa2["proved"] == true,
+    "RSA(n=143,e=7,d=103) round-trips 42 & 99 proved by tac_norm_num");
+
+// Check 33: Pell equation 17^2 - 2*12^2 = 1 & Mersenne prime is_prime(524287) = 1
+let nt_pell = LA.tac_norm_num("17^2 - 2*12^2 = 1");
+let nt_m19 = LA.tac_norm_num("is_prime(524287) = 1");
+check("33_number_theory_pell_and_mersenne_524287",
+    nt_pell["proved"] == true and nt_m19["proved"] == true,
+    "Pell 17^2-2*12^2=1 & Mersenne M19=524287 primality proved");
+
+// Check 34: sum i*(i+1)*(i+2) polynomial mathematical induction + fail-closed check
+let ind_ok = LA.tac_induction_poly("n", "4*sum(i, 0, n, i*(i + 1)*(i + 2))", "n*(n + 1)*(n + 2)*(n + 3)", 0);
+let ind_bad = LA.tac_induction_poly("n", "4*sum(i, 0, n, i*(i + 1)*(i + 2))", "n*(n + 1)*(n + 2)*(n + 4)", 0);
+check("34_induction_sum_i_i1_i2_poly_and_fail_closed",
+    ind_ok["ok"] == true and ind_ok["proved"] == true and ind_ok["certificate_verified"] == true
+        and ind_bad["ok"] == true and ind_bad["proved"] == false,
+    "4*sum i(i+1)(i+2) = n(n+1)(n+2)(n+3) proved; false formula rejected");
+
+// Check 35: Finite algebra — Z/13Z Field & Z/10Z Ring non-Field
+let z13 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+let z10 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+let a_z13 = LA.verify_algebraic_laws("field", z13, fn(a, b) { return (a + b) % 13; }, map{ mul: fn(a, b) { return (a * b) % 13; } });
+let a_z10_r = LA.verify_algebraic_laws("ring", z10, fn(a, b) { return (a + b) % 10; }, map{ mul: fn(a, b) { return (a * b) % 10; } });
+let a_z10_f = LA.verify_algebraic_laws("field", z10, fn(a, b) { return (a + b) % 10; }, map{ mul: fn(a, b) { return (a * b) % 10; } });
+check("35_finite_algebra_z13_field_and_z10_ring_nonfield",
+    a_z13["ok"] == true and a_z10_r["ok"] == true and a_z10_f["ok"] == false and a_z10_f["counterexample"] != nil,
+    "Z/13Z Field verified; Z/10Z Ring verified & non-Field counterexample found");
+
+// Check 36: pbmathlib_auto_suite() >= 180 proved, 0 failed, 0 sorry
+let auto_suite = LA.pbmathlib_auto_suite();
+let cic_lib = CIC.build_standard_pblib();
+check("36_pbmathlib_auto_suite_180plus_all_proved_zero_sorry",
+    auto_suite["ok"] == true and auto_suite["all_proved"] == true
+        and auto_suite["proved_count"] >= 180
+        and auto_suite["proved_count"] == auto_suite["total_count"]
+        and auto_suite["sorry_count"] == 0
+        and map_get(cic_lib, "all_kernel_verified", false) == true
+        and map_get(cic_lib, "theorem_count", 0) >= 35,
+    "auto=" + str(auto_suite["proved_count"]) + "/" + str(auto_suite["total_count"]) + ", CIC=" + str(map_get(cic_lib, "theorem_count", 0)) + ", sorry=0");
+
+// Check 37: tools/pbprove.sapp -- mathlib --json (>= 217 total verified theorems, 0 sorry)
+let ml_r = proc_spawn_wait(pblang_bin, ["run", "--allow-all", pbprove_path, "--", "mathlib", "--json"]);
+let ml_j = try json_parse(str_trim(str(ml_r["stdout"]))) catch map{};
+check("37_pbprove_cli_mathlib_json_217plus_zero_sorry",
+    ml_r["exit_code"] == 0 and is_map(ml_j)
+        and map_get(ml_j, "ok", false) == true
+        and map_get(ml_j, "all_proved", false) == true
+        and map_get(ml_j, "total_proved", 0) >= 217
+        and map_get(ml_j, "total_proved", 0) == map_get(ml_j, "total_theorems", -1)
+        and map_get(ml_j, "sorry_count", -1) == 0,
+    "pbprove mathlib=" + str(map_get(ml_j, "total_proved", 0)) + "/" + str(map_get(ml_j, "total_theorems", 0)) + ", sorry=0");
+
+// Check 38: tools/pbprove.sapp -- positivity --json
+let cli_po_r = proc_spawn_wait(pblang_bin, ["run", "--allow-all", pbprove_path, "--", "positivity", "2*x^2 - 2*x*y + y^2", "--json"]);
+let cli_po_j = try json_parse(str_trim(str(cli_po_r["stdout"]))) catch map{};
+check("38_pbprove_cli_positivity_subcommand_json",
+    cli_po_r["exit_code"] == 0 and is_map(cli_po_j)
+        and map_get(cli_po_j, "proved", false) == true
+        and map_get(cli_po_j, "sign", "") == "nonneg"
+        and map_get(cli_po_j, "certificate_verified", false) == true,
+    "pbprove positivity sign=" + str(map_get(cli_po_j, "sign", "")) + ", engine=" + str(map_get(cli_po_j, "engine_used", "")));
+
+// Check 39: tools/pbprove.sapp -- gcongr --json
+let cli_gc_r = proc_spawn_wait(pblang_bin, ["run", "--allow-all", pbprove_path, "--", "gcongr", "a + c", "b + d", "<=", "a <= b; c <= d", "--json"]);
+let cli_gc_j = try json_parse(str_trim(str(cli_gc_r["stdout"]))) catch map{};
+check("39_pbprove_cli_gcongr_subcommand_json",
+    cli_gc_r["exit_code"] == 0 and is_map(cli_gc_j)
+        and map_get(cli_gc_j, "proved", false) == true
+        and map_get(cli_gc_j, "subgoals_proved", 0) >= 2,
+    "pbprove gcongr goal=" + str(map_get(cli_gc_j, "goal", "")) + ", subgoals=" + str(map_get(cli_gc_j, "subgoals_proved", 0)));
+
+// Check 40: tools/pbprove.sapp -- aesop --json
+let cli_ae_r = proc_spawn_wait(pblang_bin, ["run", "--allow-all", pbprove_path, "--", "aesop", "x^2 + y^2 + 1 > 0", "--json"]);
+let cli_ae_j = try json_parse(str_trim(str(cli_ae_r["stdout"]))) catch map{};
+check("40_pbprove_cli_aesop_subcommand_json",
+    cli_ae_r["exit_code"] == 0 and is_map(cli_ae_j)
+        and map_get(cli_ae_j, "proved", false) == true
+        and map_get(cli_ae_j, "certificate_verified", false) == true,
+    "pbprove aesop tactic=" + str(map_get(cli_ae_j, "tactic_used", "")));
+
+// Check 41: tools/pbprove.sapp -- bench --json
+let bn_r = proc_spawn_wait(pblang_bin, ["run", "--allow-all", pbprove_path, "--", "bench", "--json"]);
+let bn_j = try json_parse(str_trim(str(bn_r["stdout"]))) catch map{};
+let bn_sp = map_get(bn_j, "spot_ms", map{});
+check("41_pbprove_cli_bench_json",
+    bn_r["exit_code"] == 0 and is_map(bn_j)
+        and map_get(bn_j, "ok", false) == true
+        and map_get(bn_j, "combined_theorems", 0) >= 217
+        and map_get(bn_j, "auto_theorems_per_sec", 0.0) > 0.0
+        and is_map(bn_sp)
+        and map_has(bn_sp, "positivity_sos")
+        and map_has(bn_sp, "gcongr_prod")
+        and map_has(bn_sp, "aesop_search"),
+    "combined=" + str(map_get(bn_j, "combined_theorems", 0)) + ", auto_tps=" + str(num_round_dec(map_get(bn_j, "auto_theorems_per_sec", 0.0), 1)));
+
+// Check 42: tools/pbprove.sapp -- demo --json
+let dm_r = proc_spawn_wait(pblang_bin, ["run", "--allow-all", pbprove_path, "--", "demo", "--json"]);
+let dm_j = try json_parse(str_trim(str(dm_r["stdout"]))) catch map{};
+check("42_pbprove_cli_demo_json",
+    dm_r["exit_code"] == 0 and is_map(dm_j)
+        and map_get(dm_j, "positivity_proved", false) == true
+        and map_get(dm_j, "gcongr_proved", false) == true
+        and map_get(dm_j, "aesop_proved", false) == true,
+    "pbprove demo positivity/gcongr/aesop all proved=true");
+
+// ============================================================================
+// Group C — Hygiene, Manifests, Audits, OPSEC & Zero Residue (Checks 43..50)
+// ============================================================================
+
+let self_path = "tests/v5290_stage4_magicdiv_rotl_avx2_multicore_and_pbmathlib217_test.sapp";
+let chk_r = proc_spawn_wait(pblang_bin, ["check", self_path]);
+let chk_out = str(chk_r["stdout"]) + "\n" + str(chk_r["stderr"]);
+check("43_v5290_test_pblang_check_0_0",
+    chk_r["exit_code"] == 0 and str_contains(chk_out, "0 error(s), 0 warning(s)"),
+    "exit=" + str(chk_r["exit_code"]) + ", 0/0 check");
+
+let lnt_r = proc_spawn_wait(pblang_bin, ["lint", "--strict-ssot", self_path]);
+let lnt_out = str(lnt_r["stdout"]) + "\n" + str(lnt_r["stderr"]);
+check("44_v5290_test_strict_ssot_lint_0_0",
+    lnt_r["exit_code"] == 0 and str_contains(lnt_out, "0 error(s), 0 warning(s)"),
+    "exit=" + str(lnt_r["exit_code"]) + ", --strict-ssot 0/0");
+
+let pbl_toml = fs_read("pblang.toml");
+let cargo_toml = fs_read("Cargo.toml");
+let cff_txt = fs_read("CITATION.cff");
+let lock_txt = fs_read("pblang.lock");
+let chg_txt = fs_read("CHANGELOG.md");
+let sec_txt = fs_read("SECURITY.md");
+let rdm_txt = fs_read("README.md");
+let cs_txt = fs_read("CHEATSHEET.md");
+let gd_txt = fs_read("docs/DECOUPLED_REUSE_AND_DEPENDENCY_GUIDE.md");
+let tl_txt = fs_read("tools/README.md");
+let tr_txt = fs_read("tests/README.md");
+let exp_msha = sha256(pbl_toml);
+check("45_dynamic_5x_manifests_docs_and_lockfile_parity",
+    str_starts_with(cur_ver, "5.")
+        and str_contains(pbl_toml, "version = \"" + cur_ver + "\"")
+        and str_contains(cargo_toml, "version = \"" + cur_ver + "\"")
+        and str_contains(cff_txt, "version: \"" + cur_ver + "\"")
+        and str_contains(lock_txt, "manifest_sha256 = \"" + exp_msha + "\"")
+        and str_contains(chg_txt, "## [5.29.0]")
+        and str_contains(sec_txt, cur_ver)
+        and str_contains(sec_txt, "5.23")
+        and str_contains(sec_txt, "5.28")
+        and str_contains(rdm_txt, cur_ver)
+        and str_contains(cs_txt, cur_ver)
+        and str_contains(cs_txt, "s4_bytes_fill")
+        and str_contains(cs_txt, "s4_bytes_fill_linear")
+        and str_contains(cs_txt, "s4_bytes_fill_lut4")
+        and str_contains(cs_txt, "s4_bytes_crc32_ieee")
+        and str_contains(cs_txt, "s4_bytes_crc32c")
+        and str_contains(cs_txt, "s4_f64_stencil5")
+        and str_contains(cs_txt, "s4_f64_fft_stage")
+        and str_contains(cs_txt, "s4_nproc")
+        and str_contains(cs_txt, "s4_parallel_gemm")
+        and str_contains(cs_txt, "tac_positivity")
+        and str_contains(cs_txt, "tac_gcongr")
+        and str_contains(cs_txt, "tac_aesop_lite")
+        and str_contains(gd_txt, cur_ver)
+        and str_contains(tl_txt, cur_ver)
+        and str_contains(tr_txt, "v5290_stage4_magicdiv_rotl_avx2_multicore_and_pbmathlib217_test.sapp"),
+    "cur_ver=" + cur_ver + ", manifest_sha256=" + str_slice(exp_msha, 0, 16) + "...");
+
+let doc_src = fs_read("tools/pbdoctor.sapp");
+let pp_src = fs_read(pbprove_path);
+check("46_stage4_runtime_pbdoctor_pbprove_synced",
+    str_contains(s4_rt_src, cur_ver + "-stage4-pure")
+        and str_contains(doc_src, cur_ver)
+        and str_contains(pp_src, cur_ver),
+    "stage4=" + cur_ver + "-stage4-pure, pbdoctor=" + cur_ver + ", pbprove=" + cur_ver);
+
+let ra_r = proc_spawn_wait(pblang_bin, ["run", "--allow-all", "tools/pbreuse_audit.sapp", "--", "--json", "--strict"]);
+let ra_j = try json_parse(str_trim(str(ra_r["stdout"]))) catch map{};
+check("47_pbreuse_audit_strict_json_gate",
+    ra_r["exit_code"] == 0 and is_map(ra_j)
+        and map_get(ra_j, "ok", false) == true
+        and map_get(ra_j, "circular_import_cycles", -1) == 0
+        and map_get(ra_j, "fragile_stdlib_slash_imports", -1) == 0
+        and map_get(ra_j, "dynamic_stdlib_imports", -1) == 0
+        and map_get(ra_j, "cheatsheet_broken_paths", -1) == 0,
+    "ok=true, cycles=0, fragile=0, dyn=0, cheatsheet_broken=0");
+
+let priv_r = proc_spawn_wait(pblang_bin, ["run", "--allow-all", "tools/ci_docs_privacy_audit.sapp", "--", "--expected-version", cur_ver]);
+let priv_out = str_trim(str(priv_r["stdout"]));
+check("48_ci_docs_privacy_audit_dynamic_version",
+    priv_r["exit_code"] == 0 and str_contains(priv_out, "Verified") and str_contains(priv_out, "v" + cur_ver),
+    priv_out);
+
+let opsec_markers = [
+    "/" + "home" + "/pan",
+    "/" + "media" + "/pan",
+    "Ext" + "HD",
+    "SPSSD" + "T7",
+    "@" + "gmail.com",
+    "entele" + "chon-asus",
+    "192." + "168.",
+    "172." + "16."
+];
+let scan_files = [
+    self_path,
+    la_path,
+    pbprove_path,
+    "stdlib/native/codegen_x64.sapp",
+    "stdlib/devtools/sovereign_pure_runtime.sapp",
+    "tools/pbdoctor.sapp",
+    "CHEATSHEET.md",
+    "docs/DECOUPLED_REUSE_AND_DEPENDENCY_GUIDE.md",
+    "tools/README.md",
+    "tests/README.md",
+    "README.md",
+    "CHANGELOG.md",
+    "SECURITY.md",
+    "CITATION.cff",
+    "pblang.toml",
+    "Cargo.toml",
+    "editors/vscode/package.json",
+    "pblang.lock"
+];
+let opsec_leaks = [];
+let fi = 0;
+while fi < len(scan_files) {
+    let sf = scan_files[fi];
+    let txt = fs_read(sf);
+    let mi = 0;
+    while mi < len(opsec_markers) {
+        if str_contains(txt, opsec_markers[mi]) {
+            push(opsec_leaks, sf + ":" + opsec_markers[mi]);
+        }
+        mi = mi + 1;
+    }
+    fi = fi + 1;
+}
+check("49_zero_opsec_leaks_across_v5290_files",
+    len(opsec_leaks) == 0,
+    "scanned=" + str(len(scan_files)) + " files, leaks=" + str(len(opsec_leaks)));
+
+_v5290_cleanup_tmps();
+let leftover = [];
+let tmp_entries = try fs_listdir("/tmp") catch [];
+if is_array(tmp_entries) {
+    let ti = 0;
+    while ti < len(tmp_entries) {
+        let te = str(tmp_entries[ti]);
+        if str_starts_with(te, "pb_v5290_") {
+            push(leftover, te);
+        }
+        ti = ti + 1;
+    }
+}
+check("50_zero_tmp_residue_pb_v5290",
+    len(leftover) == 0,
+    "cleaned=" + str(len(tmp_files)) + ", leftover /tmp/pb_v5290_* = " + str(len(leftover)));
+
+println("=========================================================================");
+println(" PBLang v5.29.0 Verification Summary: passed=" + str(passed) + " failed=" + str(failed));
+println("=========================================================================");
+assert(failed == 0, "PBLang v5.29.0 test suite failed (" + str(failed) + " failure(s))");

@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
 //
-// stdlib/math/sovereign_lean_auto_tactics.sapp — PBLang v5.28.0
+// stdlib/math/sovereign_lean_auto_tactics.sapp — PBLang v5.29.0
 // Lean-4.36-Class Automated Theorem Prover & Proof-Producing Tactic Engine.
 //
 // 100% Pure PBLang (.sapp). Zero external `stdlib:` imports (0-import leaf module).
@@ -32,11 +32,14 @@
 //                              `nlinarith` -> `grind` -> `simp`.
 //  13. `tac_calc` /          — Lean 4 chained equational/inequality `calc`, classical `by_cases`,
 //      `tac_by_cases` /        automated polynomial/summation induction `induction_poly`,
-//      `tac_induction_poly` /  classical `contrapose`, explosion `exfalso`, and structural
-//      `tac_contrapose` /      congruence decomposition `congr`.
-//      `tac_exfalso` /
-//      `tac_congr`
-//  14. `pbmathlib_auto_suite` — 145 verified mathematical theorems across all automated tactics.
+//      `tac_induction_poly` /  classical `contrapose`, explosion `exfalso`, structural congruence
+//      `tac_contrapose` /      `congr`, sign inference `positivity`, generalized monotonicity
+//      `tac_exfalso` /         congruence `gcongr`, and prioritized `aesop_lite` proof search.
+//      `tac_congr` /
+//      `tac_positivity` /
+//      `tac_gcongr` /
+//      `tac_aesop_lite`
+//  14. `pbmathlib_auto_suite` — 184 verified mathematical theorems across all automated tactics.
 //
 // Usage:
 //   let AUTO = import("stdlib:math/sovereign_lean_auto_tactics.sapp");
@@ -44,9 +47,12 @@
 //   let f = AUTO.tac_field_simp("a/b + c/d", "(a*d + b*c)/(b*d)");
 //   let n = AUTO.tac_nlinarith([], "(a^2 + b^2)*(c^2 + d^2) >= (a*c + b*d)^2");
 //   let u = AUTO.tac_auto_super("a^2 + b^2 >= 2*a*b");
+//   let p = AUTO.tac_positivity("x^2 + 1");
+//   let g = AUTO.tac_gcongr("a + c", "b + d", "<=", ["a <= b", "c <= d"]);
+//   let a = AUTO.tac_aesop_lite("x^2 + y^2 + 1 > 0");
 //   let s = AUTO.pbmathlib_auto_suite();
 
-let LEAN_AUTO_VERSION = "5.28.0";
+let LEAN_AUTO_VERSION = "5.29.0";
 
 let _BI0 = bigint(0);
 let _BI1 = bigint(1);
@@ -5080,6 +5086,18 @@ fn _la_calc_verify_step(lhs, op, rhs, by_tac, hyps) {
         let sq = tac_simp_query(stmt);
         return sq;
     }
+    if tac == "positivity" {
+        return tac_positivity(stmt, hyps);
+    }
+    if tac == "gcongr" {
+        if op == "=" {
+            return tac_ring(lhs, rhs);
+        }
+        return tac_gcongr(lhs, rhs, op, hyps);
+    }
+    if tac == "aesop" or tac == "aesop_lite" {
+        return tac_aesop_lite(stmt, hyps);
+    }
     if tac == "auto" or tac == "auto_super" {
         return tac_auto_super(stmt, hyps);
     }
@@ -6160,6 +6178,1252 @@ fn tac_congr(fn_name, args_a, args_b, hyps_arr = nil) {
 }
 
 // ============================================================================
+// SECTION 13B: LEAN 4 `positivity`, `gcongr`, AND `aesop_lite` TACTICS
+// ============================================================================
+
+// Tokenizes an algebraic expression for structural `positivity` and `gcongr` AST analysis.
+// Complexity: O(len(src)).
+fn _la_pos_lex(src) {
+    let s = str(src);
+    let n = len(s);
+    let toks = [];
+    let i = 0;
+    while i < n {
+        let cc = strcharcodeat(s, i);
+        if _la_char_space(cc) {
+            i = i + 1;
+        } elif _la_char_digit(cc) {
+            let st = i;
+            while i < n and _la_char_digit(strcharcodeat(s, i)) {
+                i = i + 1;
+            }
+            push(toks, map{ kind: "INT", text: str_slice(s, st, i) });
+        } elif _la_char_ident_start(cc) {
+            let st = i;
+            while i < n and _la_char_ident_part(strcharcodeat(s, i)) {
+                i = i + 1;
+            }
+            push(toks, map{ kind: "ID", text: str_slice(s, st, i) });
+        } else {
+            let ch = str_slice(s, i, i + 1);
+            if ch == "+" or ch == "-" or ch == "*" or ch == "/" or ch == "^" or ch == "(" or ch == ")" {
+                push(toks, map{ kind: ch, text: ch });
+                i = i + 1;
+            } else {
+                throw "positivity/gcongr lexer: unexpected character '" + ch + "'";
+            }
+        }
+    }
+    push(toks, map{ kind: "EOF", text: "" });
+    return toks;
+}
+
+// Parses additive expressions `term (('+' | '-') term)*` into structural AST nodes.
+// Complexity: O(tokens).
+fn _la_pos_parse_expr(st) {
+    let left = _la_pos_parse_term(st);
+    while true {
+        let tk = st["toks"][st["pos"]]["kind"];
+        if tk == "+" {
+            st["pos"] = st["pos"] + 1;
+            let right = _la_pos_parse_term(st);
+            left = map{ kind: "add", left: left, right: right };
+        } elif tk == "-" {
+            st["pos"] = st["pos"] + 1;
+            let right = _la_pos_parse_term(st);
+            left = map{ kind: "sub", left: left, right: right };
+        } else {
+            break;
+        }
+    }
+    return left;
+}
+
+// Parses multiplicative expressions `unary (('*' | '/') unary)*` into AST nodes.
+// Complexity: O(tokens).
+fn _la_pos_parse_term(st) {
+    let left = _la_pos_parse_unary(st);
+    while true {
+        let tk = st["toks"][st["pos"]]["kind"];
+        if tk == "*" {
+            st["pos"] = st["pos"] + 1;
+            let right = _la_pos_parse_unary(st);
+            left = map{ kind: "mul", left: left, right: right };
+        } elif tk == "/" {
+            st["pos"] = st["pos"] + 1;
+            let right = _la_pos_parse_unary(st);
+            left = map{ kind: "div", left: left, right: right };
+        } else {
+            break;
+        }
+    }
+    return left;
+}
+
+// Parses unary `+` / `-` expressions into AST nodes.
+// Complexity: O(tokens).
+fn _la_pos_parse_unary(st) {
+    let tk = st["toks"][st["pos"]]["kind"];
+    if tk == "-" {
+        st["pos"] = st["pos"] + 1;
+        let sub = _la_pos_parse_unary(st);
+        if sub["kind"] == "int" {
+            return map{ kind: "int", val: _BI0 - sub["val"] };
+        }
+        return map{ kind: "neg", arg: sub };
+    }
+    if tk == "+" {
+        st["pos"] = st["pos"] + 1;
+        return _la_pos_parse_unary(st);
+    }
+    return _la_pos_parse_power(st);
+}
+
+// Parses power expressions `primary ('^' unary)?` into AST nodes.
+// Complexity: O(tokens).
+fn _la_pos_parse_power(st) {
+    let base = _la_pos_parse_primary(st);
+    if st["toks"][st["pos"]]["kind"] == "^" {
+        st["pos"] = st["pos"] + 1;
+        let exp_node = _la_pos_parse_unary(st);
+        if exp_node["kind"] != "int" {
+            throw "positivity/gcongr parser: exponent must be an integer constant";
+        }
+        let ev = exp_node["val"];
+        if ev < _BI0 {
+            throw "positivity/gcongr parser: negative exponent not supported";
+        }
+        return map{ kind: "pow", base: base, exp: floor(parse_number(str(ev))) };
+    }
+    return base;
+}
+
+// Parses primary AST atoms: INT, ID, or parenthesized subexpression.
+// Complexity: O(tokens).
+fn _la_pos_parse_primary(st) {
+    let tok = st["toks"][st["pos"]];
+    if tok["kind"] == "INT" {
+        st["pos"] = st["pos"] + 1;
+        return map{ kind: "int", val: bigint(tok["text"]) };
+    }
+    if tok["kind"] == "ID" {
+        st["pos"] = st["pos"] + 1;
+        return map{ kind: "var", name: tok["text"] };
+    }
+    if tok["kind"] == "(" {
+        st["pos"] = st["pos"] + 1;
+        let inner = _la_pos_parse_expr(st);
+        if st["toks"][st["pos"]]["kind"] != ")" {
+            throw "positivity/gcongr parser: expected ')'";
+        }
+        st["pos"] = st["pos"] + 1;
+        return inner;
+    }
+    throw "positivity/gcongr parser: unexpected token '" + tok["text"] + "'";
+}
+
+// Parses a full algebraic expression string into a structural AST node.
+// Complexity: O(len(src)).
+fn _la_pos_parse(src) {
+    let toks = _la_pos_lex(src);
+    let st = map{ toks: toks, pos: 0 };
+    let node = _la_pos_parse_expr(st);
+    if st["toks"][st["pos"]]["kind"] != "EOF" {
+        throw "positivity/gcongr parser: trailing token '" + st["toks"][st["pos"]]["text"] + "'";
+    }
+    return node;
+}
+
+// Renders a structural AST node back into a clean parenthesized expression string.
+// Complexity: O(size(node)).
+fn _la_pos_node_str(node) {
+    let k = node["kind"];
+    if k == "int" { return str(node["val"]); }
+    if k == "var" { return node["name"]; }
+    if k == "neg" {
+        let ak = node["arg"]["kind"];
+        if ak == "int" or ak == "var" { return "-" + _la_pos_node_str(node["arg"]); }
+        return "-(" + _la_pos_node_str(node["arg"]) + ")";
+    }
+    if k == "pow" {
+        let bk = node["base"]["kind"];
+        let bs = _la_pos_node_str(node["base"]);
+        if bk == "int" or bk == "var" { return bs + "^" + str(node["exp"]); }
+        return "(" + bs + ")^" + str(node["exp"]);
+    }
+    let ls = _la_pos_node_str(node["left"]);
+    let rs = _la_pos_node_str(node["right"]);
+    if k == "add" { return "(" + ls + " + " + rs + ")"; }
+    if k == "sub" { return "(" + ls + " - " + rs + ")"; }
+    if k == "mul" { return "(" + ls + " * " + rs + ")"; }
+    return "(" + ls + " / " + rs + ")";
+}
+
+// Returns the stronger of two inferred positivity signs (`strict_pos > zero/nonneg > unknown`).
+// Complexity: O(1).
+fn _la_pos_sign_stronger(s1, s2) {
+    if s1 == "strict_pos" or s2 == "strict_pos" { return "strict_pos"; }
+    if s1 == "nonneg" or s2 == "nonneg" { return "nonneg"; }
+    if s1 == "zero" or s2 == "zero" { return "zero"; }
+    return "unknown";
+}
+
+// Records a known sign (`strict_pos` or `nonneg`) for canonical expression key `key` in `env`.
+// Complexity: O(1).
+fn _la_pos_env_put(env, key, sgn) {
+    if len(key) == 0 { return; }
+    if map_has(env, key) {
+        env[key] = _la_pos_sign_stronger(env[key], sgn);
+    } else {
+        env[key] = sgn;
+    }
+}
+
+// Extracts structural positivity facts (`E > 0`, `E >= 0`, `E >= c`, `c <= E`, etc.) from `hyps`.
+// Complexity: O(sum(len(h))).
+fn _la_pos_build_env(hyps) {
+    let env = map{};
+    let i = 0;
+    while i < len(hyps) {
+        let hs = str_trim(str(hyps[i]));
+        let ops = [">=", "<=", ">", "<"];
+        let oi = 0;
+        while oi < len(ops) {
+            let op = ops[oi];
+            let sp = _la_split_top_once(hs, op);
+            if sp != nil {
+                let lhs = sp[0];
+                let rhs = sp[1];
+                try {
+                    let ln = _la_pos_parse(lhs);
+                    let rn = _la_pos_parse(rhs);
+                    let lkey = _la_pos_node_str(ln);
+                    let rkey = _la_pos_node_str(rn);
+                    if (op == ">" or op == ">=") and rn["kind"] == "int" {
+                        if (op == ">" and rn["val"] >= _BI0) or (op == ">=" and rn["val"] > _BI0) {
+                            _la_pos_env_put(env, lkey, "strict_pos");
+                        } elif op == ">=" and rn["val"] == _BI0 {
+                            _la_pos_env_put(env, lkey, "nonneg");
+                        }
+                    } elif (op == "<" or op == "<=") and ln["kind"] == "int" {
+                        if (op == "<" and ln["val"] >= _BI0) or (op == "<=" and ln["val"] > _BI0) {
+                            _la_pos_env_put(env, rkey, "strict_pos");
+                        } elif op == "<=" and ln["val"] == _BI0 {
+                            _la_pos_env_put(env, rkey, "nonneg");
+                        }
+                    }
+                } catch _pe {}
+                break;
+            }
+            oi = oi + 1;
+        }
+        i = i + 1;
+    }
+    return env;
+}
+
+// Recursively infers structural sign (`strict_pos`, `nonneg`, `zero`, or `unknown`) for an AST node.
+// Complexity: O(size(node)).
+fn _la_pos_infer(node, env) {
+    let key = _la_pos_node_str(node);
+    let env_s = if map_has(env, key) { env[key] } else { "unknown" };
+    let k = node["kind"];
+    let cur = "unknown";
+
+    if k == "int" {
+        if node["val"] > _BI0 { cur = "strict_pos"; }
+        elif node["val"] == _BI0 { cur = "zero"; }
+        else { cur = "unknown"; }
+    } elif k == "var" {
+        cur = env_s;
+    } elif k == "neg" {
+        let sa = _la_pos_infer(node["arg"], env);
+        if sa == "zero" { cur = "zero"; }
+        else { cur = "unknown"; }
+    } elif k == "add" {
+        let sl = _la_pos_infer(node["left"], env);
+        let sr = _la_pos_infer(node["right"], env);
+        if sl == "strict_pos" and (sr == "strict_pos" or sr == "nonneg" or sr == "zero") {
+            cur = "strict_pos";
+        } elif sr == "strict_pos" and (sl == "strict_pos" or sl == "nonneg" or sl == "zero") {
+            cur = "strict_pos";
+        } elif (sl == "nonneg" or sl == "zero") and (sr == "nonneg" or sr == "zero") {
+            if sl == "zero" and sr == "zero" { cur = "zero"; }
+            else { cur = "nonneg"; }
+        }
+    } elif k == "sub" {
+        let sl = _la_pos_infer(node["left"], env);
+        let sr = _la_pos_infer(node["right"], env);
+        if sr == "zero" {
+            cur = sl;
+        } elif node["left"]["kind"] == "int" and node["right"]["kind"] == "int" {
+            let d = node["left"]["val"] - node["right"]["val"];
+            if d > _BI0 { cur = "strict_pos"; }
+            elif d == _BI0 { cur = "zero"; }
+        }
+    } elif k == "mul" {
+        let sl = _la_pos_infer(node["left"], env);
+        let sr = _la_pos_infer(node["right"], env);
+        if sl == "zero" or sr == "zero" {
+            cur = "zero";
+        } elif sl == "strict_pos" and sr == "strict_pos" {
+            cur = "strict_pos";
+        } elif (sl == "strict_pos" or sl == "nonneg") and (sr == "strict_pos" or sr == "nonneg") {
+            cur = "nonneg";
+        }
+    } elif k == "div" {
+        let sl = _la_pos_infer(node["left"], env);
+        let sr = _la_pos_infer(node["right"], env);
+        if sr == "strict_pos" {
+            if sl == "strict_pos" { cur = "strict_pos"; }
+            elif sl == "nonneg" { cur = "nonneg"; }
+            elif sl == "zero" { cur = "zero"; }
+        }
+    } elif k == "pow" {
+        let e = node["exp"];
+        let sb = _la_pos_infer(node["base"], env);
+        if e == 0 {
+            cur = "strict_pos";
+        } elif e % 2 == 0 {
+            if sb == "strict_pos" { cur = "strict_pos"; }
+            else { cur = "nonneg"; }
+        } else {
+            cur = sb;
+        }
+    }
+    return _la_pos_sign_stronger(cur, env_s);
+}
+
+// Strips optional `>= 0`, `> 0`, `0 <=`, `0 <` wrappers from a positivity goal string.
+// Returns map{ core: str, want_strict: bool, had_rel: bool }.
+// Complexity: O(len(s)).
+fn _la_pos_strip_goal(s) {
+    let txt = str_trim(str(s));
+    let sp_ge = _la_split_top_once(txt, ">=");
+    if sp_ge != nil and str_trim(sp_ge[1]) == "0" {
+        return map{ core: sp_ge[0], want_strict: false, had_rel: true };
+    }
+    let sp_le = _la_split_top_once(txt, "<=");
+    if sp_le != nil and str_trim(sp_le[0]) == "0" {
+        return map{ core: sp_le[1], want_strict: false, had_rel: true };
+    }
+    let sp_gt = _la_split_top_once(txt, ">");
+    if sp_gt != nil and str_trim(sp_gt[1]) == "0" {
+        return map{ core: sp_gt[0], want_strict: true, had_rel: true };
+    }
+    let sp_lt = _la_split_top_once(txt, "<");
+    if sp_lt != nil and str_trim(sp_lt[0]) == "0" {
+        return map{ core: sp_lt[1], want_strict: true, had_rel: true };
+    }
+    return map{ core: txt, want_strict: false, had_rel: false };
+}
+
+// Lean 4 `positivity` tactic: proves `expr > 0` (`strict_pos`) or `expr >= 0` (`nonneg`) via
+// structural sign inference over sums, products, even powers, constants, and hypotheses,
+// with algebraic fallbacks to `tac_linarith`, `tac_nlinarith` (exact rational LDL^T SOS), and `tac_omega`.
+// Fails closed (`proved: false, sign: "unknown"`) on sign-indefinite expressions such as `x` or `x - y`.
+// Complexity: O(ast_size + fallback tactic cost).
+fn tac_positivity(expr_str, hyps_arr = nil) {
+    let raw_in = str_trim(str(expr_str));
+    let seq = _la_parse_sequent_str(raw_in, hyps_arr);
+    let goal_str = seq["goal"];
+    let hyps = seq["hyps"];
+    if len(goal_str) == 0 {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "positivity",
+            expr: raw_in,
+            sign: "unknown",
+            engine_used: "none",
+            certificate_verified: false,
+            error: "positivity requires a non-empty expression"
+        };
+    }
+
+    let stripped = _la_pos_strip_goal(goal_str);
+    let core = stripped["core"];
+    let want_strict = stripped["want_strict"];
+
+    // 1. Structural sign inference over AST + hypothesis sign environment.
+    let struct_sign = "unknown";
+    let env = _la_pos_build_env(hyps);
+    try {
+        let ast = _la_pos_parse(core);
+        let raw_s = _la_pos_infer(ast, env);
+        if raw_s == "zero" { struct_sign = "nonneg"; }
+        else { struct_sign = raw_s; }
+    } catch _pe {
+        struct_sign = "unknown";
+    }
+
+    if struct_sign == "strict_pos" {
+        return map{
+            ok: true,
+            proved: true,
+            tactic: "positivity",
+            expr: goal_str,
+            sign: "strict_pos",
+            engine_used: "structural_positivity",
+            certificate_verified: true
+        };
+    }
+    if struct_sign == "nonneg" and (not want_strict) {
+        return map{
+            ok: true,
+            proved: true,
+            tactic: "positivity",
+            expr: goal_str,
+            sign: "nonneg",
+            engine_used: "structural_positivity",
+            certificate_verified: true
+        };
+    }
+
+    // 2. Algebraic fallbacks for strict positivity (`core > 0`).
+    let strict_goal = core + " > 0";
+    let lin_hyps = _la_filter_linear_hyps(hyps);
+
+    let r_la_s = tac_linarith(hyps, strict_goal);
+    if not r_la_s["ok"] and len(lin_hyps) > 0 {
+        r_la_s = tac_linarith(lin_hyps, strict_goal);
+    }
+    if r_la_s["ok"] and r_la_s["proved"] {
+        return map{
+            ok: true,
+            proved: true,
+            tactic: "positivity",
+            expr: goal_str,
+            sign: "strict_pos",
+            engine_used: "linarith",
+            certificate_verified: r_la_s["certificate_verified"],
+            result: r_la_s
+        };
+    }
+
+    let r_nl_s = tac_nlinarith(hyps, strict_goal);
+    if r_nl_s["ok"] and r_nl_s["proved"] {
+        return map{
+            ok: true,
+            proved: true,
+            tactic: "positivity",
+            expr: goal_str,
+            sign: "strict_pos",
+            engine_used: "nlinarith",
+            certificate_verified: r_nl_s["certificate_verified"],
+            result: r_nl_s
+        };
+    }
+
+    let r_om_s = tac_omega(hyps, strict_goal);
+    if not r_om_s["ok"] and len(lin_hyps) > 0 {
+        r_om_s = tac_omega(lin_hyps, strict_goal);
+    }
+    if r_om_s["ok"] and r_om_s["proved"] {
+        return map{
+            ok: true,
+            proved: true,
+            tactic: "positivity",
+            expr: goal_str,
+            sign: "strict_pos",
+            engine_used: "omega",
+            certificate_verified: r_om_s["certificate_verified"],
+            result: r_om_s
+        };
+    }
+
+    // 3. Algebraic fallbacks for non-negativity (`core >= 0`), unless strict was explicitly required.
+    if not want_strict {
+        let nonneg_goal = core + " >= 0";
+
+        let r_la_n = tac_linarith(hyps, nonneg_goal);
+        if not r_la_n["ok"] and len(lin_hyps) > 0 {
+            r_la_n = tac_linarith(lin_hyps, nonneg_goal);
+        }
+        if r_la_n["ok"] and r_la_n["proved"] {
+            return map{
+                ok: true,
+                proved: true,
+                tactic: "positivity",
+                expr: goal_str,
+                sign: "nonneg",
+                engine_used: "linarith",
+                certificate_verified: r_la_n["certificate_verified"],
+                result: r_la_n
+            };
+        }
+
+        let r_nl_n = tac_nlinarith(hyps, nonneg_goal);
+        if r_nl_n["ok"] and r_nl_n["proved"] {
+            return map{
+                ok: true,
+                proved: true,
+                tactic: "positivity",
+                expr: goal_str,
+                sign: "nonneg",
+                engine_used: "nlinarith",
+                certificate_verified: r_nl_n["certificate_verified"],
+                result: r_nl_n
+            };
+        }
+
+        let r_om_n = tac_omega(hyps, nonneg_goal);
+        if not r_om_n["ok"] and len(lin_hyps) > 0 {
+            r_om_n = tac_omega(lin_hyps, nonneg_goal);
+        }
+        if r_om_n["ok"] and r_om_n["proved"] {
+            return map{
+                ok: true,
+                proved: true,
+                tactic: "positivity",
+                expr: goal_str,
+                sign: "nonneg",
+                engine_used: "omega",
+                certificate_verified: r_om_n["certificate_verified"],
+                result: r_om_n
+            };
+        }
+    }
+
+    // Fail-closed: sign could not be certified.
+    return map{
+        ok: true,
+        proved: false,
+        tactic: "positivity",
+        expr: goal_str,
+        sign: struct_sign,
+        engine_used: "none",
+        certificate_verified: false
+    };
+}
+
+// Discharges a leaf inequality `lhs_s <= rhs_s` (or `<` when `strict`) via `refl`, `norm_num`,
+// `linarith`, `omega`, or `nlinarith`. Returns map{ proved: bool, engine: str }.
+// Complexity: O(leaf arithmetic solvers).
+fn _la_gcongr_leaf_prove(lhs_s, rhs_s, strict, hyps) {
+    if (not strict) and lhs_s == rhs_s {
+        return map{ proved: true, engine: "refl" };
+    }
+    let rel = if strict { "<" } else { "<=" };
+    let stmt = lhs_s + " " + rel + " " + rhs_s;
+
+    if not strict {
+        let r_rg = tac_ring(lhs_s, rhs_s);
+        if r_rg["ok"] and r_rg["proved"] {
+            return map{ proved: true, engine: "ring" };
+        }
+    }
+
+    let r_nn = tac_norm_num(stmt);
+    if r_nn["ok"] and r_nn["proved"] and r_nn["rel"] != "eval" {
+        return map{ proved: true, engine: "norm_num" };
+    }
+
+    let lin_hyps = _la_filter_linear_hyps(hyps);
+    let r_la = tac_linarith(hyps, stmt);
+    if not r_la["ok"] and len(lin_hyps) > 0 {
+        r_la = tac_linarith(lin_hyps, stmt);
+    }
+    if r_la["ok"] and r_la["proved"] {
+        return map{ proved: true, engine: "linarith" };
+    }
+
+    let r_om = tac_omega(hyps, stmt);
+    if not r_om["ok"] and len(lin_hyps) > 0 {
+        r_om = tac_omega(lin_hyps, stmt);
+    }
+    if r_om["ok"] and r_om["proved"] {
+        return map{ proved: true, engine: "omega" };
+    }
+
+    let r_nl = tac_nlinarith(hyps, stmt);
+    if r_nl["ok"] and r_nl["proved"] {
+        return map{ proved: true, engine: "nlinarith" };
+    }
+
+    return map{ proved: false, engine: "none" };
+}
+
+// Checks whether a positivity subgoal (`node >= 0` or `node > 0`) holds via `tac_positivity`.
+// Complexity: O(tac_positivity).
+fn _la_gcongr_check_pos(node, need_strict, hyps) {
+    let es = _la_pos_node_str(node);
+    let r = tac_positivity(es, hyps);
+    if (not r["ok"]) or (not r["proved"]) { return false; }
+    if need_strict { return r["sign"] == "strict_pos"; }
+    return r["sign"] == "strict_pos" or r["sign"] == "nonneg";
+}
+
+// Recursively proves monotonic inequality `ln <= rn` (or `<` when `strict`) via structural
+// `gcongr` congruence decomposition, returning map{ proved: bool, subgoals: [...], structural: bool, engine: str }.
+// Complexity: O(ast_size * leaf_cost).
+fn _la_gcongr_decompose(ln, rn, strict, hyps) {
+    let ls = _la_pos_node_str(ln);
+    let rs = _la_pos_node_str(rn);
+    let lk = ln["kind"];
+    let rk = rn["kind"];
+    let rel = if strict { "<" } else { "<=" };
+
+    // 1. Additive monotonicity: `a + c <= b + d` (and strict variants).
+    if lk == "add" and rk == "add" {
+        if not strict {
+            let p1 = _la_gcongr_decompose(ln["left"], rn["left"], false, hyps);
+            if p1["proved"] {
+                let p2 = _la_gcongr_decompose(ln["right"], rn["right"], false, hyps);
+                if p2["proved"] {
+                    let sgs = [];
+                    let i = 0;
+                    while i < len(p1["subgoals"]) { push(sgs, p1["subgoals"][i]); i = i + 1; }
+                    i = 0;
+                    while i < len(p2["subgoals"]) { push(sgs, p2["subgoals"][i]); i = i + 1; }
+                    return map{ proved: true, subgoals: sgs, structural: true, engine: "gcongr_structural" };
+                }
+            }
+        } else {
+            // Try strict left + weak right, then weak left + strict right.
+            let p1a = _la_gcongr_decompose(ln["left"], rn["left"], true, hyps);
+            if p1a["proved"] {
+                let p2a = _la_gcongr_decompose(ln["right"], rn["right"], false, hyps);
+                if p2a["proved"] {
+                    let sgs_a = [];
+                    let ia = 0;
+                    while ia < len(p1a["subgoals"]) { push(sgs_a, p1a["subgoals"][ia]); ia = ia + 1; }
+                    ia = 0;
+                    while ia < len(p2a["subgoals"]) { push(sgs_a, p2a["subgoals"][ia]); ia = ia + 1; }
+                    return map{ proved: true, subgoals: sgs_a, structural: true, engine: "gcongr_structural" };
+                }
+            }
+            let p1b = _la_gcongr_decompose(ln["left"], rn["left"], false, hyps);
+            if p1b["proved"] {
+                let p2b = _la_gcongr_decompose(ln["right"], rn["right"], true, hyps);
+                if p2b["proved"] {
+                    let sgs_b = [];
+                    let ib = 0;
+                    while ib < len(p1b["subgoals"]) { push(sgs_b, p1b["subgoals"][ib]); ib = ib + 1; }
+                    ib = 0;
+                    while ib < len(p2b["subgoals"]) { push(sgs_b, p2b["subgoals"][ib]); ib = ib + 1; }
+                    return map{ proved: true, subgoals: sgs_b, structural: true, engine: "gcongr_structural" };
+                }
+            }
+        }
+    }
+
+    // 2. Subtractive monotonicity (covariant left, contravariant right): `a - c <= b - d`.
+    if lk == "sub" and rk == "sub" {
+        if not strict {
+            let s1 = _la_gcongr_decompose(ln["left"], rn["left"], false, hyps);
+            if s1["proved"] {
+                let s2 = _la_gcongr_decompose(rn["right"], ln["right"], false, hyps);
+                if s2["proved"] {
+                    let sgs_s = [];
+                    let isub = 0;
+                    while isub < len(s1["subgoals"]) { push(sgs_s, s1["subgoals"][isub]); isub = isub + 1; }
+                    isub = 0;
+                    while isub < len(s2["subgoals"]) { push(sgs_s, s2["subgoals"][isub]); isub = isub + 1; }
+                    return map{ proved: true, subgoals: sgs_s, structural: true, engine: "gcongr_structural" };
+                }
+            }
+        }
+    }
+
+    // 3. Antitone unary negation: `-a <= -b` from `b <= a`.
+    if lk == "neg" and rk == "neg" {
+        let pn = _la_gcongr_decompose(rn["arg"], ln["arg"], strict, hyps);
+        if pn["proved"] {
+            return map{ proved: true, subgoals: pn["subgoals"], structural: true, engine: "gcongr_structural" };
+        }
+    }
+
+    // 4. Multiplicative monotonicity: `k * a <= k * b`, `a * k <= b * k`, and `a * c <= b * d`.
+    if lk == "mul" and rk == "mul" {
+        let ll_s = _la_pos_node_str(ln["left"]);
+        let rl_s = _la_pos_node_str(rn["left"]);
+        let lr_s = _la_pos_node_str(ln["right"]);
+        let rr_s = _la_pos_node_str(rn["right"]);
+
+        // 4a. Common left factor `k * a <= k * b` (requires `k >= 0`, or `k > 0` for strict).
+        if ll_s == rl_s and _la_gcongr_check_pos(ln["left"], strict, hyps) {
+            let pr_m = _la_gcongr_decompose(ln["right"], rn["right"], strict, hyps);
+            if pr_m["proved"] {
+                let k_rel = if strict { " > 0" } else { " >= 0" };
+                let sgs_ml = [ll_s + k_rel];
+                let im = 0;
+                while im < len(pr_m["subgoals"]) { push(sgs_ml, pr_m["subgoals"][im]); im = im + 1; }
+                return map{ proved: true, subgoals: sgs_ml, structural: true, engine: "gcongr_structural" };
+            }
+        }
+
+        // 4b. Common right factor `a * k <= b * k`.
+        if lr_s == rr_s and _la_gcongr_check_pos(ln["right"], strict, hyps) {
+            let pl_m = _la_gcongr_decompose(ln["left"], rn["left"], strict, hyps);
+            if pl_m["proved"] {
+                let k_rel2 = if strict { " > 0" } else { " >= 0" };
+                let sgs_mr = [lr_s + k_rel2];
+                let im2 = 0;
+                while im2 < len(pl_m["subgoals"]) { push(sgs_mr, pl_m["subgoals"][im2]); im2 = im2 + 1; }
+                return map{ proved: true, subgoals: sgs_mr, structural: true, engine: "gcongr_structural" };
+            }
+        }
+
+        // 4c. General nonnegative product `a * c <= b * d` (from `0 <= a <= b` and `0 <= c <= d`).
+        if not strict {
+            let a_nn = _la_gcongr_check_pos(ln["left"], false, hyps);
+            let c_nn = _la_gcongr_check_pos(ln["right"], false, hyps);
+            let b_nn = _la_gcongr_check_pos(rn["left"], false, hyps);
+            let d_nn = _la_gcongr_check_pos(rn["right"], false, hyps);
+            let sign_ok = (a_nn and c_nn) or (b_nn and c_nn) or (a_nn and d_nn);
+            if sign_ok {
+                let pm1 = _la_gcongr_decompose(ln["left"], rn["left"], false, hyps);
+                if pm1["proved"] {
+                    let pm2 = _la_gcongr_decompose(ln["right"], rn["right"], false, hyps);
+                    if pm2["proved"] {
+                        let sgs_p = [];
+                        push(sgs_p, (if a_nn { ll_s } else { rl_s }) + " >= 0");
+                        push(sgs_p, (if c_nn { lr_s } else { rr_s }) + " >= 0");
+                        let ip = 0;
+                        while ip < len(pm1["subgoals"]) { push(sgs_p, pm1["subgoals"][ip]); ip = ip + 1; }
+                        ip = 0;
+                        while ip < len(pm2["subgoals"]) { push(sgs_p, pm2["subgoals"][ip]); ip = ip + 1; }
+                        return map{ proved: true, subgoals: sgs_p, structural: true, engine: "gcongr_structural" };
+                    }
+                }
+            }
+        } else {
+            // Strict product `a * c < b * d` when `0 <= a < b` and `0 <= c < d` (implies `b > 0`).
+            if _la_gcongr_check_pos(ln["left"], false, hyps) and _la_gcongr_check_pos(ln["right"], false, hyps) {
+                let pms1 = _la_gcongr_decompose(ln["left"], rn["left"], true, hyps);
+                let pms2 = _la_gcongr_decompose(ln["right"], rn["right"], true, hyps);
+                if pms1["proved"] and pms2["proved"] {
+                    let sgs_ps = [ll_s + " >= 0", lr_s + " >= 0"];
+                    let ips = 0;
+                    while ips < len(pms1["subgoals"]) { push(sgs_ps, pms1["subgoals"][ips]); ips = ips + 1; }
+                    ips = 0;
+                    while ips < len(pms2["subgoals"]) { push(sgs_ps, pms2["subgoals"][ips]); ips = ips + 1; }
+                    return map{ proved: true, subgoals: sgs_ps, structural: true, engine: "gcongr_structural" };
+                }
+            }
+        }
+    }
+
+    // 5. Power monotonicity: `a^n <= b^n` (even `n >= 2` requires `a >= 0`; odd `n >= 1` is globally monotone).
+    if lk == "pow" and rk == "pow" and ln["exp"] == rn["exp"] and ln["exp"] >= 1 {
+        let e = ln["exp"];
+        if e % 2 == 1 {
+            let po = _la_gcongr_decompose(ln["base"], rn["base"], strict, hyps);
+            if po["proved"] {
+                return map{ proved: true, subgoals: po["subgoals"], structural: true, engine: "gcongr_structural" };
+            }
+        } else {
+            if _la_gcongr_check_pos(ln["base"], false, hyps) {
+                let pe = _la_gcongr_decompose(ln["base"], rn["base"], strict, hyps);
+                if pe["proved"] {
+                    let sgs_pw = [_la_pos_node_str(ln["base"]) + " >= 0"];
+                    let ipw = 0;
+                    while ipw < len(pe["subgoals"]) { push(sgs_pw, pe["subgoals"][ipw]); ipw = ipw + 1; }
+                    return map{ proved: true, subgoals: sgs_pw, structural: true, engine: "gcongr_structural" };
+                }
+            }
+        }
+    }
+
+    // 6. Leaf discharge fallback (`refl`, `ring`, `norm_num`, `linarith`, `omega`, `nlinarith`).
+    let leaf = _la_gcongr_leaf_prove(ls, rs, strict, hyps);
+    if leaf["proved"] {
+        return map{
+            proved: true,
+            subgoals: [ls + " " + rel + " " + rs + " [by " + leaf["engine"] + "]"],
+            structural: false,
+            engine: leaf["engine"]
+        };
+    }
+
+    return map{ proved: false, subgoals: [], structural: false, engine: "none" };
+}
+
+// Lean 4 `gcongr` generalized monotonicity congruence tactic: proves monotonic inequalities
+// `lhs rel rhs` (`<=`, `<`, `>=`, `>`) by structural decomposition over sums, differences,
+// scalar/general nonnegative products, and powers, falling back to `linarith`/`omega`/`nlinarith`.
+// Complexity: O(ast_size * leaf_cost).
+fn tac_gcongr(lhs_str, rhs_str = nil, rel_str = nil, hyps_arr = nil) {
+    let lhs = "";
+    let rhs = "";
+    let rel = "";
+    let hyps = [];
+
+    if rhs_str == nil or rel_str == nil {
+        let seq = _la_parse_sequent_str(lhs_str, if is_array(rhs_str) { rhs_str } else { hyps_arr });
+        let seq_hyps = seq["hyps"];
+        let shi = 0;
+        while shi < len(seq_hyps) { push(hyps, seq_hyps[shi]); shi = shi + 1; }
+        let g = seq["goal"];
+        let ops = ["<=", ">=", "<", ">"];
+        let oi = 0;
+        while oi < len(ops) {
+            let sp = _la_split_top_once(g, ops[oi]);
+            if sp != nil {
+                lhs = sp[0];
+                rhs = sp[1];
+                rel = ops[oi];
+                break;
+            }
+            oi = oi + 1;
+        }
+    } else {
+        lhs = str_trim(str(lhs_str));
+        rhs = str_trim(str(rhs_str));
+        rel = str_trim(str(rel_str));
+        if is_array(hyps_arr) {
+            let hi = 0;
+            while hi < len(hyps_arr) { push(hyps, hyps_arr[hi]); hi = hi + 1; }
+        }
+    }
+
+    let goal_str = lhs + " " + rel + " " + rhs;
+    if len(lhs) == 0 or len(rhs) == 0 or (rel != "<=" and rel != "<" and rel != ">=" and rel != ">") {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "gcongr",
+            goal: goal_str,
+            subgoals_proved: 0,
+            engine_used: "none",
+            certificate_verified: false,
+            error: "gcongr requires lhs, rhs, and relation in {<=, <, >=, >}"
+        };
+    }
+
+    let eff_lhs = lhs;
+    let eff_rhs = rhs;
+    let strict = rel == "<" or rel == ">";
+    if rel == ">=" or rel == ">" {
+        eff_lhs = rhs;
+        eff_rhs = lhs;
+    }
+
+    try {
+        let ln = _la_pos_parse(eff_lhs);
+        let rn = _la_pos_parse(eff_rhs);
+        let dec = _la_gcongr_decompose(ln, rn, strict, hyps);
+        if dec["proved"] {
+            return map{
+                ok: true,
+                proved: true,
+                tactic: "gcongr",
+                goal: goal_str,
+                subgoals_proved: len(dec["subgoals"]),
+                subgoals: dec["subgoals"],
+                engine_used: dec["engine"],
+                certificate_verified: true
+            };
+        }
+    } catch _ge {}
+
+    // Direct monolithic arithmetic fallback when expression syntax exceeds structural AST.
+    let fb = _la_gcongr_leaf_prove(eff_lhs, eff_rhs, strict, hyps);
+    if fb["proved"] {
+        return map{
+            ok: true,
+            proved: true,
+            tactic: "gcongr",
+            goal: goal_str,
+            subgoals_proved: 1,
+            subgoals: [goal_str + " [by " + fb["engine"] + "]"],
+            engine_used: fb["engine"],
+            certificate_verified: true
+        };
+    }
+
+    return map{
+        ok: true,
+        proved: false,
+        tactic: "gcongr",
+        goal: goal_str,
+        subgoals_proved: 0,
+        subgoals: [],
+        engine_used: "none",
+        certificate_verified: false
+    };
+}
+
+// Discovers candidate `by_cases` split propositions from explicit `opts`, disjunctive hypotheses,
+// or arithmetic/propositional atoms appearing in `hyps` and `goal`.
+// Complexity: O(len(hyps) + len(goal)).
+fn _la_aesop_discover_split_props(goal, hyps, opts) {
+    let cands = [];
+    if is_map(opts) and map_has(opts, "case_prop") {
+        let cp = str_trim(str(opts["case_prop"]));
+        if len(cp) > 0 { push(cands, cp); }
+    }
+    let hi = 0;
+    while hi < len(hyps) {
+        let hs = str_trim(str(hyps[hi]));
+        let sp_or = _la_split_top_once(hs, " or ");
+        if sp_or != nil {
+            if not _la_vec_has(cands, sp_or[0]) { push(cands, sp_or[0]); }
+        }
+        hi = hi + 1;
+    }
+    // Collect up to 2 variable sign-split candidates `v >= 0` for arithmetic goals.
+    if not _la_is_prop_only(goal) {
+        let combined = goal + " " + _la_join_sep(hyps, " ");
+        let n = len(combined);
+        let i = 0;
+        let var_cnt = 0;
+        while i < n and var_cnt < 2 {
+            let cc = strcharcodeat(combined, i);
+            if _la_char_ident_start(cc) {
+                let st = i;
+                while i < n and _la_char_ident_part(strcharcodeat(combined, i)) { i = i + 1; }
+                let wd = str_slice(combined, st, i);
+                let low = str_lower(wd);
+                if low != "and" and low != "or" and low != "not" and low != "true" and low != "false" and low != "forall" and low != "exists" {
+                    let cand_ge = wd + " >= 0";
+                    if not _la_vec_has(cands, cand_ge) {
+                        push(cands, cand_ge);
+                        var_cnt = var_cnt + 1;
+                    }
+                }
+            } else {
+                i = i + 1;
+            }
+        }
+    }
+    return cands;
+}
+
+// Lean 4 `aesop`-style prioritized multi-stage automated proof search orchestrator.
+// Executes safe & unsafe stages in priority order:
+//   `simp` -> `exfalso` -> `tauto` -> `norm_num` -> `ring`/`field_simp` ->
+//   `positivity` -> `omega`/`linarith`/`nlinarith` -> `gcongr` -> `grind` ->
+//   `contrapose` -> `by_cases`,
+// returning the exact `proof_trace`, `tactic_used`, `proved`, and `certificate_verified`.
+// Complexity: O(sum of attempted stages until first proof).
+fn tac_aesop_lite(goal_str, hyps_arr = nil, opts = nil) {
+    let seq = _la_parse_sequent_str(goal_str, hyps_arr);
+    let goal = seq["goal"];
+    let hyps = seq["hyps"];
+    let trace = [];
+
+    if len(goal) == 0 {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "aesop_lite",
+            goal: "",
+            tactic_used: "none",
+            proof_trace: trace,
+            certificate_verified: false,
+            result: nil,
+            error: "aesop_lite requires a non-empty goal"
+        };
+    }
+
+    // Stage 1: `simp` normalization & direct simplification closure.
+    let custom_lemmas = if is_map(opts) and map_has(opts, "lemmas") { opts["lemmas"] } else { nil };
+    push(trace, "simp");
+    let r_sp = tac_simp_query(goal, custom_lemmas);
+    if r_sp["ok"] and r_sp["proved"] {
+        push(trace, "simp:proved");
+        return map{
+            ok: true,
+            proved: true,
+            tactic: "aesop_lite",
+            goal: goal,
+            tactic_used: "simp",
+            proof_trace: trace,
+            certificate_verified: true,
+            result: r_sp
+        };
+    }
+
+    let is_eq_goal = (_la_split_top_once(goal, "==") != nil or _la_split_top_once(goal, "=") != nil)
+        and _la_split_top_once(goal, "<=") == nil and _la_split_top_once(goal, ">=") == nil and _la_split_top_once(goal, "!=") == nil;
+
+    // Stage 2: `exfalso` contradiction check over hypotheses.
+    if len(hyps) > 0 {
+        push(trace, "exfalso");
+        let r_ex = tac_exfalso(hyps, goal);
+        if r_ex["ok"] and r_ex["proved"] {
+            push(trace, "exfalso:proved(" + r_ex["engine_used"] + ")");
+            return map{
+                ok: true,
+                proved: true,
+                tactic: "aesop_lite",
+                goal: goal,
+                tactic_used: "exfalso",
+                proof_trace: trace,
+                certificate_verified: r_ex["certificate_verified"],
+                result: r_ex
+            };
+        }
+    }
+
+    // Stage 3: `tauto` propositional logic solver.
+    let all_prop = _la_is_prop_only(goal);
+    let phi = 0;
+    while all_prop and phi < len(hyps) {
+        if not _la_is_prop_only(hyps[phi]) { all_prop = false; }
+        phi = phi + 1;
+    }
+    if all_prop {
+        push(trace, "tauto");
+        let prop_goal = goal;
+        if len(hyps) > 0 {
+            let wrapped = [];
+            let wi = 0;
+            while wi < len(hyps) {
+                push(wrapped, "(" + str_trim(str(hyps[wi])) + ")");
+                wi = wi + 1;
+            }
+            prop_goal = "(" + str_join(wrapped, " and ") + ") -> (" + goal + ")";
+        }
+        let r_tt = tac_tauto(prop_goal);
+        if r_tt["ok"] and r_tt["proved"] {
+            push(trace, "tauto:proved");
+            return map{
+                ok: true,
+                proved: true,
+                tactic: "aesop_lite",
+                goal: goal,
+                tactic_used: "tauto",
+                proof_trace: trace,
+                certificate_verified: true,
+                result: r_tt
+            };
+        }
+    }
+
+    // Stage 4: `norm_num` ground arbitrary-precision arithmetic.
+    if len(hyps) == 0 {
+        push(trace, "norm_num");
+        let r_nn = tac_norm_num(goal);
+        if r_nn["ok"] and r_nn["proved"] and r_nn["rel"] != "eval" {
+            push(trace, "norm_num:proved");
+            return map{
+                ok: true,
+                proved: true,
+                tactic: "aesop_lite",
+                goal: goal,
+                tactic_used: "norm_num",
+                proof_trace: trace,
+                certificate_verified: true,
+                result: r_nn
+            };
+        }
+    }
+
+    // Stage 5: `ring` / `field_simp` algebraic identity provers.
+    if is_eq_goal {
+        if not str_contains(goal, "/") {
+            push(trace, "ring");
+            let r_rg = tac_ring(goal);
+            if r_rg["ok"] and r_rg["proved"] {
+                push(trace, "ring:proved");
+                return map{
+                    ok: true,
+                    proved: true,
+                    tactic: "aesop_lite",
+                    goal: goal,
+                    tactic_used: "ring",
+                    proof_trace: trace,
+                    certificate_verified: true,
+                    result: r_rg
+                };
+            }
+        } else {
+            push(trace, "field_simp");
+            let r_fs = tac_field_simp(goal);
+            if r_fs["ok"] and r_fs["proved"] {
+                push(trace, "field_simp:proved");
+                return map{
+                    ok: true,
+                    proved: true,
+                    tactic: "aesop_lite",
+                    goal: goal,
+                    tactic_used: "field_simp",
+                    proof_trace: trace,
+                    certificate_verified: r_fs["certificate_verified"],
+                    result: r_fs
+                };
+            }
+        }
+    }
+
+    // Stage 6: `positivity` sign inference for `E >= 0`, `E > 0`, `0 <= E`, `0 < E`.
+    let pos_chk = _la_pos_strip_goal(goal);
+    if pos_chk["had_rel"] {
+        push(trace, "positivity");
+        let r_pos = tac_positivity(goal, hyps);
+        if r_pos["ok"] and r_pos["proved"] {
+            push(trace, "positivity:proved(" + r_pos["engine_used"] + ":" + r_pos["sign"] + ")");
+            return map{
+                ok: true,
+                proved: true,
+                tactic: "aesop_lite",
+                goal: goal,
+                tactic_used: "positivity",
+                proof_trace: trace,
+                certificate_verified: r_pos["certificate_verified"],
+                result: r_pos
+            };
+        }
+    }
+
+    // Stage 7: `omega`, `linarith`, `nlinarith` arithmetic decision procedures.
+    let lin_hyps = _la_filter_linear_hyps(hyps);
+    push(trace, "omega");
+    let r_om = tac_omega(hyps, goal);
+    if not r_om["ok"] and len(lin_hyps) > 0 {
+        r_om = tac_omega(lin_hyps, goal);
+    }
+    if r_om["ok"] and r_om["proved"] {
+        push(trace, "omega:proved(" + str(map_get(r_om, "certificate_type", "")) + ")");
+        return map{
+            ok: true,
+            proved: true,
+            tactic: "aesop_lite",
+            goal: goal,
+            tactic_used: "omega",
+            proof_trace: trace,
+            certificate_verified: r_om["certificate_verified"],
+            result: r_om
+        };
+    }
+
+    push(trace, "linarith");
+    let r_la = tac_linarith(hyps, goal);
+    if not r_la["ok"] and len(lin_hyps) > 0 {
+        r_la = tac_linarith(lin_hyps, goal);
+    }
+    if r_la["ok"] and r_la["proved"] {
+        push(trace, "linarith:proved");
+        return map{
+            ok: true,
+            proved: true,
+            tactic: "aesop_lite",
+            goal: goal,
+            tactic_used: "linarith",
+            proof_trace: trace,
+            certificate_verified: r_la["certificate_verified"],
+            result: r_la
+        };
+    }
+
+    push(trace, "nlinarith");
+    let r_nl = tac_nlinarith(hyps, goal);
+    if r_nl["ok"] and r_nl["proved"] {
+        push(trace, "nlinarith:proved(" + str(map_get(r_nl, "method", "")) + ")");
+        return map{
+            ok: true,
+            proved: true,
+            tactic: "aesop_lite",
+            goal: goal,
+            tactic_used: "nlinarith",
+            proof_trace: trace,
+            certificate_verified: r_nl["certificate_verified"],
+            result: r_nl
+        };
+    }
+
+    // Stage 8: `gcongr` generalized monotonicity congruence.
+    let g_ops = ["<=", ">=", "<", ">"];
+    let gi = 0;
+    while gi < len(g_ops) {
+        let gsp = _la_split_top_once(goal, g_ops[gi]);
+        if gsp != nil and _la_split_top_once(goal, "->") == nil {
+            push(trace, "gcongr");
+            let r_gc = tac_gcongr(gsp[0], gsp[1], g_ops[gi], hyps);
+            if r_gc["ok"] and r_gc["proved"] {
+                push(trace, "gcongr:proved(" + str(r_gc["subgoals_proved"]) + "_subgoals)");
+                return map{
+                    ok: true,
+                    proved: true,
+                    tactic: "aesop_lite",
+                    goal: goal,
+                    tactic_used: "gcongr",
+                    proof_trace: trace,
+                    certificate_verified: r_gc["certificate_verified"],
+                    result: r_gc
+                };
+            }
+            break;
+        }
+        gi = gi + 1;
+    }
+
+    // Stage 9: `grind` congruence closure E-graph + bounded E-matching.
+    push(trace, "grind");
+    let r_gr = tac_grind(goal, hyps, opts);
+    if r_gr["ok"] and r_gr["proved"] {
+        push(trace, "grind:proved(" + r_gr["engine_used"] + ")");
+        return map{
+            ok: true,
+            proved: true,
+            tactic: "aesop_lite",
+            goal: goal,
+            tactic_used: "grind",
+            proof_trace: trace,
+            certificate_verified: true,
+            result: r_gr
+        };
+    }
+
+    // Stage 10: `contrapose` implication discharge (`P -> Q`).
+    let sp_imp = _la_split_top_once(goal, "->");
+    if sp_imp != nil {
+        push(trace, "contrapose");
+        let r_cp = tac_contrapose(sp_imp[0], sp_imp[1], hyps);
+        if r_cp["ok"] and r_cp["proved"] {
+            push(trace, "contrapose:proved(" + r_cp["engine_used"] + ")");
+            return map{
+                ok: true,
+                proved: true,
+                tactic: "aesop_lite",
+                goal: goal,
+                tactic_used: "contrapose",
+                proof_trace: trace,
+                certificate_verified: r_cp["certificate_verified"],
+                result: r_cp
+            };
+        }
+    }
+
+    // Stage 11: `by_cases` classical case split search.
+    let split_cands = _la_aesop_discover_split_props(goal, hyps, opts);
+    let sci = 0;
+    while sci < len(split_cands) {
+        let sc = split_cands[sci];
+        push(trace, "by_cases(" + sc + ")");
+        let r_bc = tac_by_cases(sc, goal, hyps);
+        if r_bc["ok"] and r_bc["proved"] {
+            push(trace, "by_cases:proved(" + sc + ")");
+            return map{
+                ok: true,
+                proved: true,
+                tactic: "aesop_lite",
+                goal: goal,
+                tactic_used: "by_cases",
+                proof_trace: trace,
+                certificate_verified: r_bc["certificate_verified"],
+                result: r_bc
+            };
+        }
+        sci = sci + 1;
+    }
+
+    return map{
+        ok: true,
+        proved: false,
+        tactic: "aesop_lite",
+        goal: goal,
+        tactic_used: "none",
+        proof_trace: trace,
+        certificate_verified: false,
+        result: nil
+    };
+}
+
+// ============================================================================
 // SECTION 14: AUTOMATED MATHLIB VERIFICATION SUITE (`pbmathlib_auto_suite`)
 // ============================================================================
 
@@ -6186,10 +7450,10 @@ fn _la_klein4_add(a, b) {
     return [(a[0] + b[0]) % 2, (a[1] + b[1]) % 2];
 }
 
-// Runs and verifies 145 named mathematical theorems across `ring`, `linarith`, `omega`,
+// Runs and verifies 184 named mathematical theorems across `ring`, `linarith`, `omega`,
 // `grind`, `#grind_lint`, `simp`/`simp?`, `norm_num`, `tauto`, `decide`, `termination_by`,
 // finite algebraic structures, `field_simp`, `nlinarith`, `auto_super`, `calc`, `by_cases`,
-// `induction_poly`, `contrapose`, `exfalso`, and `congr`.
+// `induction_poly`, `contrapose`, `exfalso`, `congr`, `positivity`, `gcongr`, and `aesop_lite`.
 // Complexity: O(suite).
 fn pbmathlib_auto_suite() {
     let t0 = clock() * 1000.0;
@@ -6712,6 +7976,143 @@ fn pbmathlib_auto_suite() {
     let cg4_neq = tac_congr("f", ["a + 1", "b"], ["a + 2", "b"]);
     _la_record_thm(thms, "congr_refute_mismatch_and_unequal", "congr", cg4_arity["ok"] and (not cg4_arity["proved"]) and cg4_neq["ok"] and (not cg4_neq["proved"]), "fail_closed_verified");
 
+    // --- Category 20: `positivity` Sign Inference & SOS Fallback (7 theorems) ---
+    let pos1 = tac_positivity("x^2 + 1");
+    _la_record_thm(thms, "positivity_sq_plus_one", "positivity", pos1["proved"] and pos1["sign"] == "strict_pos" and pos1["certificate_verified"], pos1["sign"] + ":" + pos1["engine_used"]);
+
+    let pos2 = tac_positivity("a^2 + b^2 + c^2");
+    _la_record_thm(thms, "positivity_sum_three_squares", "positivity", pos2["proved"] and pos2["sign"] == "nonneg" and pos2["certificate_verified"], pos2["sign"] + ":" + pos2["engine_used"]);
+
+    let pos3 = tac_positivity("(a - b)^2 + (b - c)^2 + 1");
+    _la_record_thm(thms, "positivity_diff_squares_strict", "positivity", pos3["proved"] and pos3["sign"] == "strict_pos" and pos3["certificate_verified"], pos3["sign"] + ":" + pos3["engine_used"]);
+
+    let pos4 = tac_positivity("x^4 + 2*x^2 + 1");
+    _la_record_thm(thms, "positivity_quartic_poly_strict", "positivity", pos4["proved"] and pos4["sign"] == "strict_pos" and pos4["certificate_verified"], pos4["sign"] + ":" + pos4["engine_used"]);
+
+    let pos5 = tac_positivity("x + y", ["x > 0", "y >= 0"]);
+    _la_record_thm(thms, "positivity_hyp_sum_strict", "positivity", pos5["proved"] and pos5["sign"] == "strict_pos" and pos5["certificate_verified"], pos5["sign"] + ":" + pos5["engine_used"]);
+
+    let pos6 = tac_positivity("2*x^2 - 2*x*y + y^2");
+    _la_record_thm(thms, "positivity_sos_quadratic_nonneg", "positivity", pos6["proved"] and pos6["sign"] == "nonneg" and pos6["certificate_verified"], pos6["sign"] + ":" + pos6["engine_used"]);
+
+    let pos7_x = tac_positivity("x");
+    let pos7_sub = tac_positivity("x - y");
+    _la_record_thm(thms, "positivity_refute_indefinite", "positivity", pos7_x["ok"] and (not pos7_x["proved"]) and pos7_x["sign"] == "unknown" and pos7_sub["ok"] and (not pos7_sub["proved"]) and pos7_sub["sign"] == "unknown", "fail_closed_verified");
+
+    // --- Category 21: `gcongr` Generalized Monotonicity Congruence (7 theorems) ---
+    let gc1 = tac_gcongr("a + c", "b + d", "<=", ["a <= b", "c <= d"]);
+    _la_record_thm(thms, "gcongr_add_monotonicity", "gcongr", gc1["proved"] and gc1["subgoals_proved"] >= 2 and gc1["certificate_verified"], gc1["engine_used"] + ":" + str(gc1["subgoals_proved"]));
+
+    let gc2 = tac_gcongr("3*a", "3*b", "<=", ["a <= b"]);
+    _la_record_thm(thms, "gcongr_scaled_monotonicity", "gcongr", gc2["proved"] and gc2["subgoals_proved"] >= 2 and gc2["certificate_verified"], gc2["engine_used"] + ":" + str(gc2["subgoals_proved"]));
+
+    let gc3 = tac_gcongr("a + 1", "b + 2", "<", ["a <= b"]);
+    _la_record_thm(thms, "gcongr_strict_add_monotonicity", "gcongr", gc3["proved"] and gc3["subgoals_proved"] >= 2 and gc3["certificate_verified"], gc3["engine_used"] + ":" + str(gc3["subgoals_proved"]));
+
+    let gc4 = tac_gcongr("a^2", "b^2", "<=", ["a >= 0", "b >= 0", "a <= b"]);
+    _la_record_thm(thms, "gcongr_square_monotonicity", "gcongr", gc4["proved"] and gc4["subgoals_proved"] >= 2 and gc4["certificate_verified"], gc4["engine_used"] + ":" + str(gc4["subgoals_proved"]));
+
+    let gc5 = tac_gcongr("a*c", "b*d", "<=", ["a >= 0", "a <= b", "c >= 0", "c <= d"]);
+    _la_record_thm(thms, "gcongr_product_monotonicity", "gcongr", gc5["proved"] and gc5["subgoals_proved"] >= 4 and gc5["certificate_verified"], gc5["engine_used"] + ":" + str(gc5["subgoals_proved"]));
+
+    let gc6 = tac_gcongr("a + c + e", "b + d + f", "<=", ["a <= b", "c <= d", "e <= f"]);
+    _la_record_thm(thms, "gcongr_three_term_sum_monotonicity", "gcongr", gc6["proved"] and gc6["subgoals_proved"] >= 3 and gc6["certificate_verified"], gc6["engine_used"] + ":" + str(gc6["subgoals_proved"]));
+
+    let gc7 = tac_gcongr("a^2", "b^2", "<=", ["a <= b"]);
+    _la_record_thm(thms, "gcongr_refute_unsigned_square", "gcongr", gc7["ok"] and (not gc7["proved"]) and (not gc7["certificate_verified"]), "fail_closed_verified");
+
+    // --- Category 22: `aesop_lite` Multi-Stage Automated Proof Search (7 theorems) ---
+    let ae1 = tac_aesop_lite("(x + y)^3 = x^3 + 3*x^2*y + 3*x*y^2 + y^3");
+    _la_record_thm(thms, "aesop_lite_ring_identity", "aesop_lite", ae1["proved"] and ae1["tactic_used"] == "ring" and ae1["certificate_verified"], ae1["tactic_used"]);
+
+    let ae2 = tac_aesop_lite("x = 7", ["x > 6", "x < 8"]);
+    _la_record_thm(thms, "aesop_lite_omega_presburger", "aesop_lite", ae2["proved"] and ae2["tactic_used"] == "omega" and ae2["certificate_verified"], ae2["tactic_used"]);
+
+    let ae3 = tac_aesop_lite("x^2 + y^2 + 1 > 0");
+    _la_record_thm(thms, "aesop_lite_positivity_strict", "aesop_lite", ae3["proved"] and ae3["tactic_used"] == "positivity" and ae3["certificate_verified"], ae3["tactic_used"]);
+
+    let ae4 = tac_aesop_lite("a = b", ["x > 5", "x < 3"]);
+    _la_record_thm(thms, "aesop_lite_exfalso_contradiction", "aesop_lite", ae4["proved"] and ae4["tactic_used"] == "exfalso" and ae4["certificate_verified"], ae4["tactic_used"]);
+
+    let ae5 = tac_aesop_lite("x > 5 -> 2*x > 10");
+    _la_record_thm(thms, "aesop_lite_contrapose_implication", "aesop_lite", ae5["proved"] and ae5["tactic_used"] == "contrapose" and ae5["certificate_verified"], ae5["tactic_used"]);
+
+    let ae6 = tac_aesop_lite("g(f(a)) = d", ["a = b", "f(b) = c", "g(c) = d"]);
+    _la_record_thm(thms, "aesop_lite_grind_congruence", "aesop_lite", ae6["proved"] and ae6["tactic_used"] == "grind" and ae6["certificate_verified"], ae6["tactic_used"]);
+
+    let ae7 = tac_aesop_lite("x > 10", ["x > 0"]);
+    _la_record_thm(thms, "aesop_lite_refute_unprovable", "aesop_lite", ae7["ok"] and (not ae7["proved"]) and ae7["tactic_used"] == "none", "fail_closed_verified");
+
+    // --- Category 23: Number Theory, Cryptographic & Polynomial Classics (10 theorems) ---
+    let nt_fib_cas = tac_norm_num("34 * 89 - 55^2 = 1");
+    let nt_fib_doc = tac_norm_num("55 * 13 - 89 * 8 = 3");
+    _la_record_thm(thms, "norm_num_fibonacci_cassini_docagne", "norm_num", nt_fib_cas["proved"] and nt_fib_doc["proved"], "F9*F11-F10^2=1,F10*F7-F11*F6=F4");
+
+    let r26 = tac_ring(
+        "(a1^2 + a2^2 + a3^2 + a4^2)*(b1^2 + b2^2 + b3^2 + b4^2) - (a1*b1 + a2*b2 + a3*b3 + a4*b4)^2",
+        "(a1*b2 - a2*b1)^2 + (a1*b3 - a3*b1)^2 + (a1*b4 - a4*b1)^2 + (a2*b3 - a3*b2)^2 + (a2*b4 - a4*b2)^2 + (a3*b4 - a4*b3)^2"
+    );
+    _la_record_thm(thms, "ring_lagrange_4d_norm", "ring", r26["proved"], r26["diff_nf"]);
+
+    let nt_pell1 = tac_norm_num("3^2 - 2*2^2 = 1");
+    let nt_pell2 = tac_norm_num("17^2 - 2*12^2 = 1");
+    _la_record_thm(thms, "norm_num_pell_eq_d2_solutions", "norm_num", nt_pell1["proved"] and nt_pell2["proved"], "(3,2)_and_(17,12)");
+
+    let r27 = tac_ring("(x^2 - 2*y^2)*(u^2 - 2*v^2)", "(x*u + 2*y*v)^2 - 2*(x*v + y*u)^2");
+    _la_record_thm(thms, "ring_pell_d2_composition", "ring", r27["proved"], r27["diff_nf"]);
+
+    let nt_m19_p = tac_norm_num("is_prime(524287) = 1");
+    let nt_m19_v = tac_norm_num("2^19 - 1 = 524287");
+    _la_record_thm(thms, "norm_num_mersenne_prime_m19_524287", "norm_num", nt_m19_p["proved"] and nt_m19_v["proved"], "M19=524287_prime");
+
+    let nt_rsa = tac_norm_num("mod_pow(mod_pow(42, 7, 143), 103, 143) = 42");
+    _la_record_thm(thms, "norm_num_rsa_roundtrip_n143", "norm_num", nt_rsa["proved"], nt_rsa["lhs_val"]);
+
+    let r28 = tac_ring("(a - b)^3", "a^3 - 3*a^2*b + 3*a*b^2 - b^3");
+    _la_record_thm(thms, "ring_binomial_cube_diff", "ring", r28["proved"], r28["diff_nf"]);
+
+    let r29 = tac_ring("(a - b)^4", "a^4 - 4*a^3*b + 6*a^2*b^2 - 4*a*b^3 + b^4");
+    _la_record_thm(thms, "ring_binomial_fourth_diff", "ring", r29["proved"], r29["diff_nf"]);
+
+    let r30 = tac_ring("2*(x^4 + y^4 + (x + y)^4)", "(x^2 + y^2 + (x + y)^2)^2");
+    _la_record_thm(thms, "ring_candido_sum_fourth_powers", "ring", r30["proved"], r30["diff_nf"]);
+
+    let r31_a = tac_ring("3*(5*x^3 - 3*x)", "5*x*(3*x^2 - 1) - 4*x");
+    let r31_b = tac_ring("4*(35*x^4 - 30*x^2 + 3)", "28*x*(5*x^3 - 3*x) - 12*(3*x^2 - 1)");
+    _la_record_thm(thms, "ring_legendre_p2_p3_bonnet", "ring", r31_a["proved"] and r31_b["proved"], "P2_P3_P4_Bonnet");
+
+    // --- Category 24: Quartic SOS Inequalities, Induction & Finite Algebra (8 theorems) ---
+    let nl17 = tac_nlinarith([], "a^4 + b^4 + c^4 >= a^2*b^2 + b^2*c^2 + c^2*a^2");
+    _la_record_thm(thms, "nlinarith_quartic_schur_sos", "nlinarith", nl17["proved"] and nl17["certificate_verified"], nl17["sos_expression"]);
+
+    let nl18 = tac_nlinarith([], "a^2*b^2 + b^2*c^2 + c^2*a^2 >= a*b*c*(a + b + c)");
+    _la_record_thm(thms, "nlinarith_cyclic_product_sos", "nlinarith", nl18["proved"] and nl18["certificate_verified"], nl18["sos_expression"]);
+
+    let c8 = tac_calc([
+        map{ lhs: "3*(a^2 + b^2 + c^2)", op: ">=", rhs: "(a + b + c)^2", by: "nlinarith" },
+        map{ lhs: "(a + b + c)^2", op: ">=", rhs: "3*(a*b + b*c + c*a)", by: "nlinarith" }
+    ]);
+    _la_record_thm(thms, "calc_weighted_3var_am_gm", "calc", c8["proved"] and c8["steps_verified"] == 2 and c8["conclusion"] == "3*(a^2 + b^2 + c^2) >= 3*(a*b + b*c + c*a)", c8["conclusion"]);
+
+    let ind10 = tac_induction_poly("n", "sum(i, 1, n, 2*i - 1)", "n^2", 0);
+    _la_record_thm(thms, "induction_sum_odd_1_to_n", "induction_poly", ind10["proved"] and ind10["base_case"]["proved"] and ind10["inductive_step"]["proved"], "base=norm_num,step=ring");
+
+    let ind11 = tac_induction_poly("n", "4*sum(i, 0, n, i*(i + 1)*(i + 2))", "n*(n + 1)*(n + 2)*(n + 3)", 0);
+    _la_record_thm(thms, "induction_sum_tetrahedral_triple", "induction_poly", ind11["proved"] and ind11["base_case"]["proved"] and ind11["inductive_step"]["proved"], "base=norm_num,step=ring");
+
+    let z13 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    let alg12 = verify_algebraic_laws("field", z13, fn(a, b) { return (a + b) % 13; }, map{ mul: fn(a, b) { return (a * b) % 13; } });
+    _la_record_thm(thms, "algebra_z13_is_field", "algebra", alg12["ok"], "laws=" + str(len(alg12["laws_checked"])));
+
+    let z10 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    let alg13_r = verify_algebraic_laws("ring", z10, fn(a, b) { return (a + b) % 10; }, map{ mul: fn(a, b) { return (a * b) % 10; } });
+    let alg13_f = verify_algebraic_laws("field", z10, fn(a, b) { return (a + b) % 10; }, map{ mul: fn(a, b) { return (a * b) % 10; } });
+    _la_record_thm(thms, "algebra_z10_ring_nonfield", "algebra", alg13_r["ok"] and (not alg13_f["ok"]) and alg13_f["counterexample"] != nil, "z10_ring_ok_field_cex");
+
+    let z12 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    let alg14 = verify_algebraic_laws("abelian_group", z12, fn(a, b) { return (a + b) % 12; });
+    _la_record_thm(thms, "algebra_z12_abelian_group", "algebra", alg14["ok"], "laws=" + str(len(alg14["laws_checked"])));
+
     let proved_cnt = 0;
     let i = 0;
     while i < len(thms) {
@@ -6759,4 +8160,7 @@ export tac_induction_poly;
 export tac_contrapose;
 export tac_exfalso;
 export tac_congr;
+export tac_positivity;
+export tac_gcongr;
+export tac_aesop_lite;
 export pbmathlib_auto_suite;

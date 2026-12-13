@@ -1,6 +1,6 @@
 # PBLang Cheat Sheet (for Humans & LLMs)
 
-> **Version:** `PBLang 5.28.0` · **File extension:** `.sapp` · **Zero external runtime dependencies**  
+> **Version:** `PBLang 5.29.0` · **File extension:** `.sapp` · **Zero external runtime dependencies**  
 > Designed as a single-page, high-signal reference so both **human developers** and **LLMs / AI coding agents** can write idiomatic, decoupled, compile-clean `.sapp` code on the first try.
 
 ---
@@ -15,8 +15,8 @@ pblang repl                                 # Launch interactive REPL
 pblang check app.sapp                       # Static type, safety & @nogc check (0 errors = ready)
 pblang lint app.sapp                        # Pure-PBLang strict static lint + Levenshtein hints (tools/pblint.sapp)
 pblang test tests/                          # Run test suite (--coverage for HTML/JSON coverage)
-pblang run tools/pbprove.sapp -- mathlib --json  # PBMathlib 167+ Lean-4.36-class prover (167+ verified theorems, 0 sorry)
-pblang run tools/pbprove.sapp -- bench --json    # Automated tactic latency benchmark (contrapose/exfalso/congr/calc/by_cases/induct/grind/ring/omega/linarith/nlinarith/simp/norm_num/tauto/decide)
+pblang run tools/pbprove.sapp -- mathlib --json  # PBMathlib 217+ Lean-4.36-class prover (221 verified theorems, 0 sorry)
+pblang run tools/pbprove.sapp -- bench --json    # Automated tactic latency benchmark (positivity/gcongr/aesop/contrapose/exfalso/congr/calc/by_cases/induct/grind/ring/omega/linarith/nlinarith/simp/norm_num/tauto/decide)
 pblang run tools/pbtest_isolated.sapp --allow-all -- --root . --workers 4 --changed --json  # Smart isolated least-privilege test runner
 pblang run tools/pbflow.sapp -- test --workers 4   # Human-first isolated test runner via pbflow (headless DISPLAY, auto-cleaned TMPDIR)
 pblang fmt --write app.sapp                 # Format .sapp source files
@@ -153,7 +153,7 @@ Choose the **lightest tier** that solves your task so modules stay fast, auditab
 | Tier | Coupling & Load Cost | When to Use | Canonical Entrypoints |
 | :--- | :--- | :--- | :--- |
 | **Tier 1: Zero-Cost VM Builtins** | `0` imports · native C/SIMD speed | Everyday hashing, JSON, clamping, array/map queries, contiguous SIMD math | `sha256()`, `json_parse()`, `num_clamp()`, `array_contains()`, `map_keys()`, `f64buf_*`, `hpc_gemm()`, `bitnet_matvec()` |
-| **Tier 2: 0-Import Leaf Micro-Kernels** | `1` leaf import · `0` transitive deps | `PBMathlib 167+` Lean-4.36-class automated theorem proving (`contrapose`/`exfalso`/`congr`/`calc`/`by_cases`/`induction`/`grind`/`ring`/`field_simp`/`omega`/`linarith`/`nlinarith`/`simp`/`norm_num`/`tauto`/`decide`/`verify_termination`/`verify_algebraic_laws`), 3-Tier engine contracts / fault containment / dual-mode differential verifier, smart isolated least-privilege test runner, binary wire framing, ASCII/escape/edit-distance helpers, CLI args/boxes, civil dates | `stdlib:math/sovereign_lean_auto_tactics.sapp` · `stdlib:core/sovereign_engine_contracts.sapp` · `stdlib:testing/sovereign_isolated_test_runner.sapp` · `stdlib:core/binary_codec.sapp` · `stdlib:core/text_primitives.sapp` · `stdlib:core/cli_common.sapp` · `stdlib:civil_date.sapp` |
+| **Tier 2: 0-Import Leaf Micro-Kernels** | `1` leaf import · `0` transitive deps | `PBMathlib 217+` Lean-4.36-class automated theorem proving (`positivity`/`gcongr`/`aesop_lite`/`contrapose`/`exfalso`/`congr`/`calc`/`by_cases`/`induction`/`grind`/`ring`/`field_simp`/`omega`/`linarith`/`nlinarith`/`simp`/`norm_num`/`tauto`/`decide`/`verify_termination`/`verify_algebraic_laws`), 3-Tier engine contracts / fault containment / dual-mode differential verifier, smart isolated least-privilege test runner, binary wire framing, ASCII/escape/edit-distance helpers, CLI args/boxes, civil dates | `stdlib:math/sovereign_lean_auto_tactics.sapp` · `stdlib:core/sovereign_engine_contracts.sapp` · `stdlib:testing/sovereign_isolated_test_runner.sapp` · `stdlib:core/binary_codec.sapp` · `stdlib:core/text_primitives.sapp` · `stdlib:core/cli_common.sapp` · `stdlib:civil_date.sapp` |
 | **Tier 3A: Ergonomic / Functional Layers** | `1` self-contained `0`-import module | Batteries-included files/CSV/config/BM25/redact/TUI (`easy.sapp`) vs monadic `ok`/`err`/combinators/formatters (`prelude.sapp`) | `stdlib:easy.sapp` vs `stdlib:prelude.sapp` |
 | **Tier 3B: Full-Stack Domain Engines** | `0`-import domain engines (no cross-engine tangle) | Full RFC-3339/IANA TZ/Base32/58/Glob, multi-core governance/rate-limiting, SQL-Lite DataFrames, B-Tree/LRU/Deque collections, synthetic data generation | `stdlib:core/sovereign_datetime_tz_codec_kit.sapp` · `stdlib:core/sovereign_multicore_resource_governor.sapp` · `stdlib:data/sovereign_dataframe_sql_engine.sapp` · `stdlib:collections/sovereign_collections.sapp` |
 | **Tier 3C: Disambiguating Similar Names** | Pick exact domain engine — never import both blindly | `ai/sovereign_synthetic_data_generator.sapp` = ML training/curriculum corpus generator (`AI`-focused); `data/sovereign_synthetic_data_generator.sapp` = universal 64-lang / 28-script / 12-modality structured dataset & `sdg_audit_quality` generator | `stdlib:ai/sovereign_synthetic_data_generator.sapp` vs `stdlib:data/sovereign_synthetic_data_generator.sapp` |
@@ -164,14 +164,14 @@ Choose the **lightest tier** that solves your task so modules stay fast, auditab
 
 | Runtime / Layer | Source Location | Static / Linked Dependencies | Optional Lazy `dlopen` | Rust / Shell-Out |
 | :--- | :--- | :--- | :--- | :--- |
-| **Stage-3 Host Runtime (`pblang`)** | `runtime_stage3/` (Pure C99 host VM + x64 JIT/OSR + AVX2/FMA/SHA-NI + CLI; `0` C LOC changed in `v5.28.0`) | **ONLY `libc.so.6` + `libm.so.6`** (`ldd` verified) | OpenSSL, SQLite3, X11, FreeType, zlib, OpenCL (lazy `zr_ocl_get()` avoids ~90 MB cold RSS on CPU `hpc_gemm`) | **`0` Rust** (`0` `_ZN` symbols in active `pblang`), **`0` `system()` / `popen()`** |
-| **Stage-4 Native ELF64 (`sovereign_pure_runtime` + `codegen_x64`)** | `stdlib/devtools/sovereign_pure_runtime.sapp` · `stdlib/native/codegen_x64.sapp` | **`0` C, `0` Rust, `0` libc, `0` `.so`** (static x86-64 ELF64 using direct Linux syscalls + **Automatic Leaf Inlining**, **Branchless `CMOV` Lowering**, **Loop-Invariant 64-bit Constant Hoisting**, **Frame-Pointer-Free Recursive Prologues**, **256-bit AVX2+FMA & Bit-Op 0-Libc Intrinsics (`s4_f64_dot/sum/axpy/gemm/transpose/matvec`, `s4_bytes_count/xor`, `s4_i64_popcnt/ctz/clz`)**, **8–9 GPR Register Allocator**, **Branchless Conditional Increments**, **Tail Call Optimization (TCO)**, **Leaf XMM-Pinning (`xmm8..xmm15`)**, **`f64_gt/ge/min/max`**, **0-Libc Native Heap Buffers (`s4_bytes_*`/`s4_i64_*`/`s4_f64_*`)**, **Direct XMM `f64` Lowering** & **Signed Power-of-2 Strength Reduction**) | None (100% freestanding static ELF64) | **`0` Rust**, **`0` C**, **`0` external deps** |
+| **Stage-3 Host Runtime (`pblang`)** | `runtime_stage3/` (Pure C99 host VM + x64 JIT/OSR + AVX2/FMA/SHA-NI + CLI; `0` C LOC changed in `v5.29.0`) | **ONLY `libc.so.6` + `libm.so.6`** (`ldd` verified) | OpenSSL, SQLite3, X11, FreeType, zlib, OpenCL (lazy `zr_ocl_get()` avoids ~90 MB cold RSS on CPU `hpc_gemm`) | **`0` Rust** (`0` `_ZN` symbols in active `pblang`), **`0` `system()` / `popen()`** |
+| **Stage-4 Native ELF64 (`sovereign_pure_runtime` + `codegen_x64`)** | `stdlib/devtools/sovereign_pure_runtime.sapp` · `stdlib/native/codegen_x64.sapp` | **`0` C, `0` Rust, `0` libc, `0` `.so`** (static x86-64 ELF64 using direct Linux syscalls + **Universal Granlund-Montgomery Magic-Multiplier `/` & `%`**, **Hardware 32-bit `rol`/`ror` & Mask Elision**, **SIB `disp8` Folding**, **Branchless `min3`/`max3` `CMOV` Chains**, **256-bit AVX2+FMA / SSE4.2 CRC32C / Stencil5 / FFT & Zero-Libc Linux `clone`+`futex` Multi-Core Intrinsics (`s4_bytes_fill/fill_linear/fill_lut4/crc32_ieee/crc32c`, `s4_f64_stencil5/fft_stage`, `s4_nproc`, `s4_parallel_gemm`, `s4_parallel_for`, `s4_f64_dot/sum/axpy/gemm/transpose/matvec`, `s4_bytes_count/xor`, `s4_i64_popcnt/ctz/clz`)**, **Automatic Leaf Inlining**, **Loop-Invariant 64-bit Constant Hoisting**, **Frame-Pointer-Free Recursive Prologues**, **8–9 GPR Register Allocator**, **Tail Call Optimization (TCO)**, **Leaf XMM-Pinning (`xmm8..xmm15`)**, **`f64_gt/ge/min/max`**, **0-Libc Native Heap Buffers (`s4_bytes_*`/`s4_i64_*`/`s4_f64_*`)**, **Direct XMM `f64` Lowering** & **Signed Power-of-2 Strength Reduction**) | None (100% freestanding static ELF64) | **`0` Rust**, **`0` C**, **`0` external deps** |
 | **Standard Library & `60` CLI Tools** | `stdlib/`, `tools/` | **100% Pure `PBLang` (`.sapp`)** | None | **`0` Python, `0` Node.js, `0` Rust** |
 | **Legacy Rust Workspace** | `crates/` + `Cargo.toml` | Archived reference bootstrap workspace only (not used by active `pblang` binary or releases) | — | Reference only |
 
 ---
 
-## 6. Hardware-Near-Peak Optimization, Stage-4 Leaf Inlining / Branchless `CMOV` / AVX2+FMA & `PBMathlib 167+` Prover
+## 6. Hardware-Near-Peak Optimization, Stage-4 Magic-Div / `rol` / AVX2 / 0-Libc Multi-Core & `PBMathlib 217+` Prover
 
 ### Zero-Copy SIMD `f64buf` (`hpc_gemm`, `f64buf_matvec`, `bitnet_matvec` & Runtime `SHA-NI`)
 
@@ -185,15 +185,28 @@ let c = hpc_gemm(a, b, 2, 2, 2);                   // 2x2 * 2x2 dense GEMM
 let y = f64buf_matvec(a, f64buf_from_array([1.0, 1.0]), 2, 2);
 ```
 
-### Stage-4 Leaf Auto-Inlining, Branchless `CMOV`, Loop Hoisting, Frame-Free Recursion & 256-bit AVX2+FMA / Bit-Op 0-Libc Intrinsics (`stdlib:native/codegen_x64.sapp`)
+### Stage-4 Universal Magic-Div, `rol`/`ror`, SIB `disp8`, `min3`/`max3` `CMOV`, 256-bit AVX2 / SSE4.2 CRC32C / FFT & 0-Libc Multi-Core Intrinsics (`stdlib:native/codegen_x64.sapp`)
 
-When compiling standalone static zero-libc x86-64 ELF64 binaries via `codegen_x64.compile_fns(...)`, Stage-4 automatically **inlines small side-effect-free leaf functions** (excluding recursive/loop helpers), lowers dual-var and same-var `if/else` assignments to **branchless `CMOV`** (`cmovcc`), **hoists loop-invariant 64-bit constants** out of hot inner loops (FNV-1a, ChaCha ARX), emits **frame-pointer-free recursive prologues** (`ack`/`tak`/`fib`), strength-reduces power-of-2 multiplications (including negative operands) while preserving strict overflow traps under `set_overflow_check(true)`, packs **8–9 hot integer locals into GPR registers**, pins hot `f64` locals of leaf functions in dedicated SSE2 registers (`xmm8..xmm15`), eliminates stack growth on self-tail-recursive calls via **TCO**, provides **0-libc native heap buffers** backed by direct Linux `mmap`, and emits **256-bit AVX2+FMA & hardware bit-op kernels** (`ymm0..ymm15`, `popcnt`/`tzcnt`/`lzcnt`, with exact scalar tails on any unaligned length):
+When compiling standalone static zero-libc x86-64 ELF64 binaries via `codegen_x64.compile_fns(...)`, Stage-4 automatically lowers arbitrary compile-time constant signed `/` & `%` via **Granlund-Montgomery magic multipliers**, emits **hardware 32-bit `rol`/`ror` & 32-bit mask elision** (ChaCha20 ARX), performs **SIB `disp8` address folding** and **branchless `min3`/`max3` `CMOV` chains** (Levenshtein, Dijkstra), **inlines small side-effect-free leaf functions** (excluding recursive/loop helpers), **hoists loop-invariant 64-bit constants** out of hot inner loops (FNV-1a), emits **frame-pointer-free recursive prologues** (`ack`/`tak`/`fib`), preserves strict overflow traps under `set_overflow_check(true)`, packs **8–9 hot integer locals into GPR registers**, pins hot `f64` locals of leaf functions in dedicated SSE2 registers (`xmm8..xmm15`), eliminates stack growth on self-tail-recursive calls via **TCO**, provides **0-libc native heap buffers** backed by direct Linux `mmap`, and emits **256-bit AVX2+FMA, Slice-by-8 / SSE4.2 CRC32C, Stencil5, FFT, bit-op & zero-libc Linux `clone`+`futex` multi-core kernels**:
 
 | Intrinsic / Optimization | Hardware / Syscall Operation | Description |
 | :--- | :--- | :--- |
-| Automatic Leaf Function Inlining | Call-site AST/IR expansion (leaf-only) | Inlines small pure leaf helpers directly into callers (e.g., Spectral-Norm `N=100` `1274219` & `N=500` `1274224`) while preserving recursive & loop helpers un-inlined |
-| Branchless `CMOV` Lowering | `cmp` + `cmovcc` (dual-var & same-var) | Lowers `if a < k { lo = mid + 1; } else { hi = mid; }` and `if x < y { m = x; } else { m = y; }` branchlessly (Binary Search 10k hits/misses/boundaries; respects `set_overflow_check(true)`) |
-| Loop-Invariant 64-bit Constant Hoisting | Pre-header `movabs` into preserved GPR | Hoists large 64-bit immediates out of hot inner loops (FNV-1a 1 MiB exact hash, ChaCha ARX quarter-round) |
+| Universal Granlund-Montgomery Magic `/` & `%` | `imul` high-half + `sar` + sign-correction (no `idiv`) | Replaces signed constant division & modulo for arbitrary divisors (`3, 5, 7, 10, 13, 17, 26, 97, 997, 1000000`, incl. negatives & 50-bit ints; respects `set_overflow_check(true)`) |
+| Hardware 32-bit `rol`/`ror` & Mask Elision | `rol r32, imm8` / `ror r32, imm8` / 32-bit `add` | Lowers 32-bit rotate idioms and modular 32-bit adds directly to hardware instructions (RFC 8439 ChaCha20 1-round, 20-round & 100k quarter-rounds) |
+| SIB `disp8` Folding & Branchless `min3`/`max3` `CMOV` | `[base + idx*scale + disp8]` + chained `cmp`/`cmovcc` | Folds constant offsets into SIB addressing and lowers 3-way min/max to branchless `cmov` chains (Levenshtein `200×200`, Dijkstra `V=100`) |
+| `s4_bytes_fill(dst, n, val_u8)` | 256-bit AVX2 `vpbroadcastb` 64B/iter + ERMS `rep stosb` | 0-libc byte buffer fill with exact unaligned scalar tail (`[0, 1, 31, 32, 65, 4099]`) |
+| `s4_bytes_fill_linear(dst, n, mul_u8, add_u8)` | 256-bit AVX2 `vpaddb` 64B/iter + scalar tail | 0-libc linear byte pattern fill `dst[i] = (i * mul_u8 + add_u8) & 255` |
+| `s4_bytes_fill_lut4(dst, n, packed4_u32)` | 256-bit AVX2 `vpbroadcastd` 64B/iter + 4B/1B tail | 0-libc repeating 4-byte pattern fill (little-endian `packed4_u32`) |
+| `s4_bytes_crc32_ieee(ptr, n)` | Slice-by-8 with cached 8 KiB `mmap` table (0-libc) | Exact unsigned IEEE 802.3 CRC-32 (`0xEDB88320`, `"123456789"` == `3421780262` = `0xCBF43926`) |
+| `s4_bytes_crc32c(ptr, n)` | CPUID-guarded SSE4.2 4×-unrolled `crc32` + scalar fallback | Exact unsigned Castagnoli CRC-32C (`0x82F63B78`, `"123456789"` == `3808858755` = `0xE3069283`) |
+| `s4_f64_stencil5(dst, src, rows, cols, weight_f64)` | 8-wide 256-bit AVX2 `vaddpd`/`vmulpd` + 4-wide/scalar tail & SSE2 | 0-libc 5-point 2D Jacobi/Laplace stencil `dst[r,c] = (up+down+left+right)*weight_f64` (`17×19`, `64×64×10`) |
+| `s4_f64_fft_stage(re, im, n, flen, wlen_r, wlen_i)` | 4-wide 256-bit AVX2+FMA radix-2 butterfly + SSE2 fallback | 0-libc in-place Cooley-Tukey radix-2 FFT stage (`N=64`, `N=1024`) |
+| `s4_nproc()` | Linux `SYS_sched_getaffinity` (`204`, 0-libc) | Returns online CPU hardware thread count clamped to `[1..64]` |
+| `s4_parallel_gemm(A, B, C, m, k, n, nthreads)` | `SYS_mmap` + `SYS_clone` + `SYS_futex` + `SYS_munmap` + 4×8 AVX2+FMA | 0-libc multi-core dense FP64 GEMM across `1..nthreads` Linux OS threads with zero stack leak |
+| `s4_parallel_for(start, end, threads, fn_ptr, ctx_ptr)` | `SYS_clone` + `SYS_futex` worker dispatch (0-libc) | Calls `fn_ptr(chunk_start, chunk_end, ctx_ptr, thread_id)` across parallel OS threads |
+| Automatic Leaf Function Inlining | Call-site AST/IR expansion (leaf-only) | Inlines small pure leaf helpers directly into callers (Spectral-Norm `N=100` `1274219` & `N=500` `1274224`) while preserving recursive & loop helpers un-inlined |
+| Branchless `CMOV` Lowering | `cmp` + `cmovcc` (dual-var & same-var) | Lowers `if a < k { lo = mid + 1; } else { hi = mid; }` and `if x < y { m = x; } else { m = y; }` branchlessly (Binary Search 10k; respects `set_overflow_check(true)`) |
+| Loop-Invariant 64-bit Constant Hoisting | Pre-header `movabs` into preserved GPR | Hoists large 64-bit immediates out of hot inner loops (FNV-1a 1 MiB exact hash) |
 | Frame-Pointer-Free Recursive Prologues | Minimal `sub rsp` / `add rsp` + register args | Eliminates redundant `rbp` frame-pointer traffic in recursive calls (`ack(3,6)==509`, `tak(18,12,6)==7`, `fib(28)==317811`) |
 | `s4_f64_transpose(dst, src, rows, cols)` | 32×32 blocked 256-bit AVX2 4×4 transpose + scalar tail | 0-libc AVX2 matrix transpose with exact parity on unaligned `13×17`, `33×65`, and `128×128` matrices |
 | `s4_f64_matvec(a, x, y, rows, cols)` | 4-row-unrolled 256-bit `vmovupd` + `vfmadd231pd` + tail | 0-libc AVX2+FMA matrix-vector multiply `y = A * x` (exact parity on unaligned `13×17` & `128×128`) |
@@ -215,26 +228,29 @@ When compiling standalone static zero-libc x86-64 ELF64 binaries via `codegen_x6
 | `s4_i64_alloc(n)` / `s4_i64_get(buf, i)` / `s4_i64_set(buf, i, v)` | `mmap` + scaled `[reg + idx*8]` | 0-libc native `i64` arrays (e.g., native Quicksort `10,000` ints + binary search, zero `libc`) |
 | `s4_f64_alloc(n)` / `s4_f64_get(buf, i)` / `s4_f64_set(buf, i, v)` | `mmap` + direct `movsd` XMM load/store | 0-libc native `f64` arrays (N-Body, Mandelbrot & 256-bit AVX2+FMA vector kernels, zero `libc`) |
 
-### `PBMathlib 167+` Lean-4.36-Class Automated Theorem Prover (`stdlib:math/sovereign_lean_auto_tactics.sapp` & `tools/pbprove.sapp`)
+### `PBMathlib 217+` Lean-4.36-Class Automated Theorem Prover (`stdlib:math/sovereign_lean_auto_tactics.sapp` & `tools/pbprove.sapp`)
 
-Zero-import automated decision procedures and tactic engine (`0` external imports, `0` C LOC, `167+` combined CIC + auto-proved theorems with `0 sorry`, covering classical identities, linear algebra, inequalities, number theory, algebra, induction & structured proof chains):
+Zero-import automated decision procedures and tactic engine (`0` external imports, `0` C LOC, `221` combined CIC + auto-proved theorems with `0 sorry`, covering positivity, generalized monotonicity congruence, `aesop_lite` proof search, classical identities, linear algebra, inequalities, number theory, algebra, induction & structured proof chains):
 
 | Export / CLI | Lean-4.36 Equivalent | Capabilities |
 | :--- | :--- | :--- |
+| `tac_positivity` | `positivity` | Structural sign inference (`strict_pos` `x^2+1`, `nonneg` `a^2+b^2`, hyps `x>0, y>=0 |- x+y>0`) + exact SOS fallback (`2*x^2-2*x*y+y^2`), failing closed on sign-indefinite `x - y` |
+| `tac_gcongr` | `gcongr` | Generalized monotonicity congruence over sums, differences, scaled/nonnegative products, strict inequalities & powers (`a<=b, c<=d |- a+c <= b+d`), failing closed on reversed inequalities |
+| `tac_aesop_lite` | `aesop` | Prioritized multi-stage Lean 4 proof search (`simp -> exfalso -> tauto -> norm_num -> ring/field_simp -> positivity -> omega/linarith/nlinarith -> gcongr -> grind -> contrapose -> by_cases`) returning exact `proof_trace` & `tactic_used` |
 | `tac_contrapose` | `contrapose` | Proves propositional & arithmetic implications via contraposition (`P -> Q` via `not Q -> not P`) and rejects invalid implications fail-closed |
 | `tac_exfalso` | `exfalso` | Proves arbitrary goals from contradictory hypotheses (linear/integer/propositional) and rejects consistent hypotheses fail-closed |
 | `tac_congr` | `congr` | Proves multi-argument structural congruence (`f(a+b, c*1) = f(b+a, c)`) by discharging each argument subgoal and rejecting arity mismatch or unproven args fail-closed |
 | `tac_calc` | `calc` | Fail-closed multi-step equational & inequality chains (e.g., `(a+b)^2 = a^2+2*a*b+b^2 >= 4*a*b`, AM-GM-QM), rejecting any broken link |
 | `tac_by_cases` | `by_cases` | Automated arithmetic (`x >= 0` / `x < 0`) and propositional case-splitting prover, rejecting unprovable goals |
-| `tac_induction_poly` | `induction n with` | Symbolic polynomial mathematical induction prover (Gauss sum, sum of squares, sum of cubes, sum of odds), rejecting false formulas |
+| `tac_induction_poly` | `induction n with` | Symbolic polynomial mathematical induction prover (Gauss sum, sum of squares, sum of cubes, sum of odds, `sum i*(i+1)*(i+2)`), rejecting false formulas |
 | `tac_grind` / `grind_lint` | `grind` / `#grind_lint` | E-graph congruence closure (`a = b, f(b) = c ⊢ f(a) = c`) + satellite `ring` & `omega` + non-terminating rewrite linter (`f(x) → f(f(x))`) |
 | `tac_ring` / `tac_field_simp` | `ring` / `field_simp` | Multivariate polynomial ring normalizer (Sophie Germain, Chebyshev $T_4$, Heron, Vieta cubic, `det(AB)=det(A)det(B)`, Lagrange 3D, Euler 4-square) & rational denominator clearing with side-conditions |
 | `tac_omega` / `tac_linarith` / `tac_nlinarith` | `omega` / `linarith` / `nlinarith` | Integer Presburger + GCD divisibility (`2x + 4y = 3 ⊢ false`), Farkas-certified rational linear arithmetic, and SOS nonlinear inequalities (3-var Jensen, 3-var AM-GM, 3D Cauchy-Schwarz) |
 | `tac_simp` / `tac_simp_query` | `simp` / `simp?` | Algebraic/rewrite simplifier returning exact `"Try this: simp only [...]"` lemma traces |
-| `tac_norm_num` | `norm_num` | Exact arbitrary-precision `bigint` normalization (`2^64`, `gcd`, `is_prime(8191)=1`, Diffie-Hellman `mod_pow` commutativity) |
+| `tac_norm_num` | `norm_num` | Exact arbitrary-precision `bigint` normalization (`2^64`, `gcd`, RSA `mod_pow` round-trip, Pell `17^2-2*12^2=1`, Mersenne `is_prime(524287)=1` & `8191`, Diffie-Hellman `mod_pow` commutativity) |
 | `tac_tauto` / `tac_decide` | `tauto` / `decide` | Classical propositional tautology prover with countermodels & finite-domain `forall`/`exists` decision procedure |
-| `verify_termination` / `verify_algebraic_laws` | `termination_by` / `Mathlib` laws | Lexicographic well-founded termination verifier (Ackermann) & finite Group/Ring/Field/Lattice axiom verifier (`Z/11Z`, `Z/8Z`, `Z/7Z`, `Z/4Z`, Klein-4, Boolean Lattice, `S3`) |
-| `tools/pbprove.sapp` | `lake build` / CLI prover | `pblang run tools/pbprove.sapp -- mathlib --json` (`167+` theorems, `0 sorry`), `contrapose`, `exfalso`, `congr`, `calc`, `by_cases`, `induct`, and `bench --json` |
+| `verify_termination` / `verify_algebraic_laws` | `termination_by` / `Mathlib` laws | Lexicographic well-founded termination verifier (Ackermann) & finite Group/Ring/Field/Lattice axiom verifier (`Z/13Z`, `Z/10Z`, `Z/11Z`, `Z/8Z`, `Z/7Z`, `Z/4Z`, Klein-4, Boolean Lattice, `S3`) |
+| `tools/pbprove.sapp` | `lake build` / CLI prover | `pblang run tools/pbprove.sapp -- mathlib --json` (`221` theorems, `0 sorry`), `positivity`, `gcongr`, `aesop`, `contrapose`, `exfalso`, `congr`, `calc`, `by_cases`, `induct`, and `bench --json` |
 
 ### Multi-Core OS Threads, Memory Tuning & Zero-GC Hot Loops
 
