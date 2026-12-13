@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
 //
-// stdlib/math/sovereign_lean_auto_tactics.sapp — PBLang v5.29.0
+// stdlib/math/sovereign_lean_auto_tactics.sapp — PBLang v6.0.0
 // Lean-4.36-Class Automated Theorem Prover & Proof-Producing Tactic Engine.
 //
 // 100% Pure PBLang (.sapp). Zero external `stdlib:` imports (0-import leaf module).
@@ -34,12 +34,15 @@
 //      `tac_by_cases` /        automated polynomial/summation induction `induction_poly`,
 //      `tac_induction_poly` /  classical `contrapose`, explosion `exfalso`, structural congruence
 //      `tac_contrapose` /      `congr`, sign inference `positivity`, generalized monotonicity
-//      `tac_exfalso` /         congruence `gcongr`, and prioritized `aesop_lite` proof search.
-//      `tac_congr` /
-//      `tac_positivity` /
+//      `tac_exfalso` /         congruence `gcongr`, prioritized `aesop_lite` proof search,
+//      `tac_congr` /           negation normalizer `push_neg`, explicit algebraic ideal witness
+//      `tac_positivity` /      `linear_combination`, and PB-NooGraph v6.0 `proof_carry_ir`.
 //      `tac_gcongr` /
-//      `tac_aesop_lite`
-//  14. `pbmathlib_auto_suite` — 184 verified mathematical theorems across all automated tactics.
+//      `tac_aesop_lite` /
+//      `tac_push_neg` /
+//      `tac_linear_combination` /
+//      `tac_proof_carry_ir`
+//  14. `pbmathlib_auto_suite` — 224 verified mathematical theorems across all automated tactics.
 //
 // Usage:
 //   let AUTO = import("stdlib:math/sovereign_lean_auto_tactics.sapp");
@@ -50,9 +53,12 @@
 //   let p = AUTO.tac_positivity("x^2 + 1");
 //   let g = AUTO.tac_gcongr("a + c", "b + d", "<=", ["a <= b", "c <= d"]);
 //   let a = AUTO.tac_aesop_lite("x^2 + y^2 + 1 > 0");
+//   let pn = AUTO.tac_push_neg("not (p and q)");
+//   let lc = AUTO.tac_linear_combination("2*a + 2*b = 10", [map{ eq: "a + b = 5", weight: "2" }]);
+//   let pc = AUTO.tac_proof_carry_ir("bounds", map{ idx_var: "i", lo: "0", hi: "n", cap: "cap", hyps: ["n <= cap"] });
 //   let s = AUTO.pbmathlib_auto_suite();
 
-let LEAN_AUTO_VERSION = "5.29.0";
+let LEAN_AUTO_VERSION = "6.0.0";
 
 let _BI0 = bigint(0);
 let _BI1 = bigint(1);
@@ -7424,6 +7430,882 @@ fn tac_aesop_lite(goal_str, hyps_arr = nil, opts = nil) {
 }
 
 // ============================================================================
+// SECTION 13C: LEAN 4 `push_neg`, `linear_combination`, & `proof_carry_ir`
+// ============================================================================
+
+// Strips redundant matching outer parentheses from a formula string without
+// breaking split expressions like `(a) and (b)`.
+// Complexity: O(len(raw)).
+fn _la_pn_strip_parens(raw) {
+    let s = str_trim(str(raw));
+    while len(s) >= 2 and str_slice(s, 0, 1) == "(" and str_slice(s, len(s) - 1, len(s)) == ")" {
+        let depth = 0;
+        let wraps_all = true;
+        let i = 0;
+        let n = len(s);
+        while i < n {
+            let ch = str_slice(s, i, i + 1);
+            if ch == "(" { depth = depth + 1; }
+            elif ch == ")" {
+                depth = depth - 1;
+                if depth == 0 and i < n - 1 {
+                    wraps_all = false;
+                    break;
+                }
+            }
+            i = i + 1;
+        }
+        if not wraps_all or depth != 0 { break; }
+        s = str_trim(str_slice(s, 1, n - 1));
+    }
+    return s;
+}
+
+// Finds a top-level binary connective (`iff`, `imp`, `or`, `and`) outside parentheses.
+// Returns [left_str, right_str] or nil. Right-associative for `iff`/`imp`, left-associative for `or`/`and`.
+// Complexity: O(len(s)).
+fn _la_pn_split_connective(s, conn_kind) {
+    let txt = str(s);
+    let low = str_lower(txt);
+    let n = len(txt);
+    let depth = 0;
+    let found_pos = -1;
+    let found_len = 0;
+    let pick_first = conn_kind == "iff" or conn_kind == "imp";
+    let i = 0;
+    while i < n {
+        let ch = str_slice(txt, i, i + 1);
+        if ch == "(" { depth = depth + 1; i = i + 1; continue; }
+        if ch == ")" { if depth > 0 { depth = depth - 1; } i = i + 1; continue; }
+        if depth == 0 {
+            let matched_len = 0;
+            if conn_kind == "iff" {
+                if i + 3 <= n and str_slice(txt, i, i + 3) == "<->" { matched_len = 3; }
+                elif ch == "↔" { matched_len = 1; }
+            } elif conn_kind == "imp" {
+                if i + 2 <= n and str_slice(txt, i, i + 2) == "->" {
+                    let prev_lt = i > 0 and str_slice(txt, i - 1, i) == "<";
+                    if not prev_lt { matched_len = 2; }
+                } elif ch == "→" { matched_len = 1; }
+            } elif conn_kind == "or" {
+                if i + 2 <= n and (str_slice(txt, i, i + 2) == "||" or str_slice(txt, i, i + 2) == "\\/") {
+                    matched_len = 2;
+                } elif ch == "∨" {
+                    matched_len = 1;
+                } elif i + 2 <= n and str_slice(low, i, i + 2) == "or" {
+                    let before_ok = i == 0 or (not _la_char_ident_part(strcharcodeat(txt, i - 1)));
+                    let after_ok = (i + 2 == n) or (not _la_char_ident_part(strcharcodeat(txt, i + 2)));
+                    if before_ok and after_ok { matched_len = 2; }
+                }
+            } elif conn_kind == "and" {
+                if i + 2 <= n and (str_slice(txt, i, i + 2) == "&&" or str_slice(txt, i, i + 2) == "/\\") {
+                    matched_len = 2;
+                } elif ch == "∧" {
+                    matched_len = 1;
+                } elif i + 3 <= n and str_slice(low, i, i + 3) == "and" {
+                    let before_ok = i == 0 or (not _la_char_ident_part(strcharcodeat(txt, i - 1)));
+                    let after_ok = (i + 3 == n) or (not _la_char_ident_part(strcharcodeat(txt, i + 3)));
+                    if before_ok and after_ok { matched_len = 3; }
+                }
+            }
+            if matched_len > 0 {
+                found_pos = i;
+                found_len = matched_len;
+                if pick_first { break; }
+                i = i + matched_len;
+                continue;
+            }
+        }
+        i = i + 1;
+    }
+    if found_pos < 0 { return nil; }
+    let lhs = str_trim(str_slice(txt, 0, found_pos));
+    let rhs = str_trim(str_slice(txt, found_pos + found_len, n));
+    if len(lhs) == 0 or len(rhs) == 0 { return nil; }
+    return [lhs, rhs];
+}
+
+// Parses a formula with quantifiers, propositional connectives, negation, and
+// relational atoms (`<`, `<=`, `>`, `>=`, `=`, `==`, `!=`) into an AST for `tac_push_neg`.
+// Complexity: O(len(raw)^2) worst-case on nested formulas.
+fn _la_pn_parse(raw) {
+    let s = _la_pn_strip_parens(raw);
+    if len(s) == 0 {
+        throw "push_neg parser: empty formula";
+    }
+    let low = str_lower(s);
+
+    // 1. Quantifiers: `forall x, P` / `exists x, P`.
+    if str_starts_with(low, "forall ") or str_starts_with(low, "exists ") {
+        let qk = if str_starts_with(low, "forall ") { "forall" } else { "exists" };
+        let sp_comma = _la_split_top_once(str_slice(s, 7, len(s)), ",");
+        if sp_comma != nil and len(sp_comma[0]) > 0 and len(sp_comma[1]) > 0 {
+            return map{
+                kind: qk,
+                qvar: sp_comma[0],
+                body: _la_pn_parse(sp_comma[1])
+            };
+        }
+    }
+
+    // 2. Binary connectives in ascending precedence: `<->`, `->`, `or`, `and`.
+    let sp_iff = _la_pn_split_connective(s, "iff");
+    if sp_iff != nil {
+        return map{ kind: "iff", left: _la_pn_parse(sp_iff[0]), right: _la_pn_parse(sp_iff[1]) };
+    }
+    let sp_imp = _la_pn_split_connective(s, "imp");
+    if sp_imp != nil {
+        return map{ kind: "imp", left: _la_pn_parse(sp_imp[0]), right: _la_pn_parse(sp_imp[1]) };
+    }
+    let sp_or = _la_pn_split_connective(s, "or");
+    if sp_or != nil {
+        return map{ kind: "or", left: _la_pn_parse(sp_or[0]), right: _la_pn_parse(sp_or[1]) };
+    }
+    let sp_and = _la_pn_split_connective(s, "and");
+    if sp_and != nil {
+        return map{ kind: "and", left: _la_pn_parse(sp_and[0]), right: _la_pn_parse(sp_and[1]) };
+    }
+
+    // 3. Prefix negation (`not`, `~`, `!`, `¬`).
+    if str_starts_with(low, "not ") or str_starts_with(low, "not(") {
+        let rest = str_trim(str_slice(s, 3, len(s)));
+        return map{ kind: "not", arg: _la_pn_parse(rest) };
+    }
+    if str_starts_with(s, "~") or str_starts_with(s, "¬") {
+        let rest = str_trim(str_slice(s, 1, len(s)));
+        return map{ kind: "not", arg: _la_pn_parse(rest) };
+    }
+    if str_starts_with(s, "!") and not str_starts_with(s, "!=") {
+        let rest = str_trim(str_slice(s, 1, len(s)));
+        return map{ kind: "not", arg: _la_pn_parse(rest) };
+    }
+
+    // 4. Boolean constants.
+    if low == "true" or s == "⊤" {
+        return map{ kind: "const", val: true };
+    }
+    if low == "false" or s == "⊥" {
+        return map{ kind: "const", val: false };
+    }
+
+    // 5. Relational comparison atoms (`<=`, `>=`, `!=`, `==`, `<`, `>`, `=`).
+    let rel_ops = ["<=", ">=", "!=", "==", "<", ">", "="];
+    let ri = 0;
+    while ri < len(rel_ops) {
+        let rop = rel_ops[ri];
+        let sp_rel = _la_split_top_once(s, rop);
+        if sp_rel != nil and len(sp_rel[0]) > 0 and len(sp_rel[1]) > 0 {
+            let norm_op = if rop == "==" { "=" } else { rop };
+            return map{ kind: "rel", lhs: sp_rel[0], op: norm_op, rhs: sp_rel[1] };
+        }
+        ri = ri + 1;
+    }
+
+    return map{ kind: "atom", text: s };
+}
+
+// Flips a comparison operator under classical negation (`<` <-> `>=`, `<=` <-> `>`, `=` <-> `!=`).
+// Complexity: O(1).
+fn _la_pn_flip_rel(op) {
+    if op == "<" { return ">="; }
+    if op == "<=" { return ">"; }
+    if op == ">" { return "<="; }
+    if op == ">=" { return "<"; }
+    if op == "=" or op == "==" { return "!="; }
+    if op == "!=" { return "="; }
+    return op;
+}
+
+// Recursively pushes logical negation inward across connectives, double negations,
+// quantifiers, boolean constants, and arithmetic comparisons, recording applied rules.
+// Complexity: O(size(node)).
+fn _la_pn_transform(node, neg_flag, steps) {
+    let k = node["kind"];
+    if not neg_flag {
+        if k == "not" {
+            return _la_pn_transform(node["arg"], true, steps);
+        }
+        if k == "const" or k == "atom" or k == "rel" {
+            return node;
+        }
+        if k == "forall" or k == "exists" {
+            return map{ kind: k, qvar: node["qvar"], body: _la_pn_transform(node["body"], false, steps) };
+        }
+        return map{
+            kind: k,
+            left: _la_pn_transform(node["left"], false, steps),
+            right: _la_pn_transform(node["right"], false, steps)
+        };
+    }
+
+    // neg_flag == true: push `not` inward!
+    if k == "const" {
+        push(steps, "not_const");
+        return map{ kind: "const", val: not node["val"] };
+    }
+    if k == "atom" {
+        return map{ kind: "not", arg: node };
+    }
+    if k == "rel" {
+        let flipped = _la_pn_flip_rel(node["op"]);
+        push(steps, "not_rel(" + node["op"] + "->" + flipped + ")");
+        return map{ kind: "rel", lhs: node["lhs"], op: flipped, rhs: node["rhs"] };
+    }
+    if k == "not" {
+        push(steps, "double_neg_elim");
+        return _la_pn_transform(node["arg"], false, steps);
+    }
+    if k == "and" {
+        push(steps, "de_morgan_and");
+        return map{
+            kind: "or",
+            left: _la_pn_transform(node["left"], true, steps),
+            right: _la_pn_transform(node["right"], true, steps)
+        };
+    }
+    if k == "or" {
+        push(steps, "de_morgan_or");
+        return map{
+            kind: "and",
+            left: _la_pn_transform(node["left"], true, steps),
+            right: _la_pn_transform(node["right"], true, steps)
+        };
+    }
+    if k == "imp" {
+        push(steps, "not_imp");
+        return map{
+            kind: "and",
+            left: _la_pn_transform(node["left"], false, steps),
+            right: _la_pn_transform(node["right"], true, steps)
+        };
+    }
+    if k == "iff" {
+        push(steps, "not_iff");
+        let c1 = map{
+            kind: "and",
+            left: _la_pn_transform(node["left"], false, steps),
+            right: _la_pn_transform(node["right"], true, steps)
+        };
+        let c2 = map{
+            kind: "and",
+            left: _la_pn_transform(node["left"], true, steps),
+            right: _la_pn_transform(node["right"], false, steps)
+        };
+        return map{ kind: "or", left: c1, right: c2 };
+    }
+    if k == "forall" {
+        push(steps, "not_forall_to_exists");
+        return map{ kind: "exists", qvar: node["qvar"], body: _la_pn_transform(node["body"], true, steps) };
+    }
+    if k == "exists" {
+        push(steps, "not_exists_to_forall");
+        return map{ kind: "forall", qvar: node["qvar"], body: _la_pn_transform(node["body"], true, steps) };
+    }
+    return map{ kind: "not", arg: node };
+}
+
+// Renders a `push_neg` AST back into canonical minimal-parentheses formula syntax.
+// Complexity: O(size(node)).
+fn _la_pn_render(node, parent_prec) {
+    let k = node["kind"];
+    if k == "const" {
+        return if node["val"] { "true" } else { "false" };
+    }
+    if k == "atom" {
+        return node["text"];
+    }
+    if k == "rel" {
+        return node["lhs"] + " " + node["op"] + " " + node["rhs"];
+    }
+    if k == "not" {
+        let inner_k = node["arg"]["kind"];
+        let inner_s = _la_pn_render(node["arg"], 5);
+        let out = if inner_k == "atom" or inner_k == "const" or inner_k == "not" {
+            "not " + inner_s
+        } else {
+            "not (" + inner_s + ")"
+        };
+        return if parent_prec > 5 { "(" + out + ")" } else { out };
+    }
+    if k == "forall" or k == "exists" {
+        let out = k + " " + node["qvar"] + ", " + _la_pn_render(node["body"], 0);
+        return if parent_prec > 0 { "(" + out + ")" } else { out };
+    }
+    let prec = 1;
+    let sep = " <-> ";
+    if k == "imp" { prec = 2; sep = " -> "; }
+    elif k == "or" { prec = 3; sep = " or "; }
+    elif k == "and" { prec = 4; sep = " and "; }
+    let l_prec = prec;
+    let r_prec = if k == "imp" or k == "iff" { prec } else { prec + 1 };
+    let out = _la_pn_render(node["left"], l_prec) + sep + _la_pn_render(node["right"], r_prec);
+    return if parent_prec > prec { "(" + out + ")" } else { out };
+}
+
+// Abstracts a quantifier-free `push_neg` AST into a pure propositional string over
+// fresh atoms `r0, r1, ...` for relations while tracking canonical order pairs for
+// arithmetic dichotomy certification.
+// Complexity: O(size(node)).
+fn _la_pn_abstract_qfree(node, state) {
+    let k = node["kind"];
+    if k == "const" {
+        return if node["val"] { "true" } else { "false" };
+    }
+    if k == "atom" {
+        let nm = node["text"];
+        if not map_has(state["atoms"], nm) {
+            let aid = "p" + str(state["next_id"]);
+            state["next_id"] = state["next_id"] + 1;
+            state["atoms"][nm] = aid;
+        }
+        return state["atoms"][nm];
+    }
+    if k == "rel" {
+        let op = node["op"];
+        let pos_op = op;
+        let neg_op = _la_pn_flip_rel(op);
+        let is_pos = true;
+        if op == ">=" { pos_op = "<"; neg_op = ">="; is_pos = false; }
+        elif op == ">" { pos_op = "<="; neg_op = ">"; is_pos = false; }
+        elif op == "!=" { pos_op = "="; neg_op = "!="; is_pos = false; }
+        let key = node["lhs"] + "||" + pos_op + "||" + node["rhs"];
+        if not map_has(state["rels"], key) {
+            let rid = "r" + str(state["next_id"]);
+            state["next_id"] = state["next_id"] + 1;
+            state["rels"][key] = map{
+                id: rid,
+                lhs: node["lhs"],
+                pos_op: pos_op,
+                neg_op: neg_op,
+                rhs: node["rhs"]
+            };
+        }
+        let rid_str = state["rels"][key]["id"];
+        return if is_pos { rid_str } else { "(not " + rid_str + ")" };
+    }
+    if k == "not" {
+        return "(not " + _la_pn_abstract_qfree(node["arg"], state) + ")";
+    }
+    if k == "and" {
+        return "(" + _la_pn_abstract_qfree(node["left"], state) + " and " + _la_pn_abstract_qfree(node["right"], state) + ")";
+    }
+    if k == "or" {
+        return "(" + _la_pn_abstract_qfree(node["left"], state) + " or " + _la_pn_abstract_qfree(node["right"], state) + ")";
+    }
+    if k == "imp" {
+        return "(" + _la_pn_abstract_qfree(node["left"], state) + " -> " + _la_pn_abstract_qfree(node["right"], state) + ")";
+    }
+    if k == "iff" {
+        return "(" + _la_pn_abstract_qfree(node["left"], state) + " <-> " + _la_pn_abstract_qfree(node["right"], state) + ")";
+    }
+    throw "push_neg verifier: nested quantifier outside prenex prefix";
+}
+
+// Strips matched prenex quantifier prefixes across an original (possibly negated) AST
+// and its pushed AST to verify inner quantifier-free equivalence + De Morgan duality.
+// Complexity: O(depth(orig)).
+fn _la_pn_strip_prenex(orig_node, neg_parity, pushed_node) {
+    let ok_node = orig_node;
+    let pk_node = pushed_node;
+    let par = neg_parity;
+    let q_count = 0;
+    while true {
+        if ok_node["kind"] == "not" {
+            ok_node = ok_node["arg"];
+            par = not par;
+            continue;
+        }
+        if ok_node["kind"] == "forall" or ok_node["kind"] == "exists" {
+            let exp_kind = if par {
+                if ok_node["kind"] == "forall" { "exists" } else { "forall" }
+            } else {
+                ok_node["kind"]
+            };
+            if pk_node["kind"] != exp_kind or pk_node["qvar"] != ok_node["qvar"] {
+                return map{ ok: false, quantifiers: q_count, orig_core: ok_node, pushed_core: pk_node };
+            }
+            ok_node = ok_node["body"];
+            pk_node = pk_node["body"];
+            q_count = q_count + 1;
+            continue;
+        }
+        break;
+    }
+    let final_orig = if par { map{ kind: "not", arg: ok_node } } else { ok_node };
+    return map{ ok: true, quantifiers: q_count, orig_core: final_orig, pushed_core: pk_node };
+}
+
+// Lean 4 `push_neg` quantifier/connective negation normalizer.
+// Pushes `not` inward across `and`/`or`/`->`/`<->`/`not`/`forall`/`exists` and
+// arithmetic comparisons (`<`/`<=`/`>`/`>=`/`=`/`!=`), independently verifying equivalence
+// via `tac_tauto` and `tac_linarith` order-dichotomy checks.
+// Complexity: O(size(formula) + tac_tauto + linarith_checks).
+fn tac_push_neg(formula_str) {
+    let s = str_trim(str(formula_str));
+    if len(s) == 0 {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "push_neg",
+            original: s,
+            result: "",
+            changed: false,
+            equivalence: "",
+            engine_used: "none",
+            certificate_verified: false,
+            steps: [],
+            error: "push_neg requires a non-empty formula string"
+        };
+    }
+
+    try {
+        let ast = _la_pn_parse(s);
+        let steps = [];
+        let pushed_ast = _la_pn_transform(ast, false, steps);
+        let out_str = _la_pn_render(pushed_ast, 0);
+        let equiv_str = "(" + s + ") <-> (" + out_str + ")";
+
+        // 1. Direct propositional equivalence certification via `tac_tauto`.
+        if _la_is_prop_only(s) and _la_is_prop_only(out_str) {
+            let tt = tac_tauto(equiv_str);
+            let verified = tt["ok"] and tt["proved"];
+            return map{
+                ok: true,
+                proved: verified,
+                tactic: "push_neg",
+                original: s,
+                result: out_str,
+                changed: out_str != s,
+                equivalence: equiv_str,
+                engine_used: "tauto",
+                certificate_verified: verified,
+                steps: steps,
+                verification: tt
+            };
+        }
+
+        // 2. Arithmetic relations & prenex quantifiers: verify matrix via abstracted `tac_tauto`
+        //    plus `tac_linarith` mutual-exclusion dichotomy for every order relation.
+        let stripped = _la_pn_strip_prenex(ast, false, pushed_ast);
+        if not stripped["ok"] {
+            return map{
+                ok: true,
+                proved: false,
+                tactic: "push_neg",
+                original: s,
+                result: out_str,
+                changed: out_str != s,
+                equivalence: equiv_str,
+                engine_used: "none",
+                certificate_verified: false,
+                steps: steps
+            };
+        }
+        let state = map{ atoms: map{}, rels: map{}, next_id: 0 };
+        let abs_orig = _la_pn_abstract_qfree(stripped["orig_core"], state);
+        let abs_res = _la_pn_abstract_qfree(stripped["pushed_core"], state);
+        let tt_abs = tac_tauto("(" + abs_orig + ") <-> (" + abs_res + ")");
+        let rel_checks_ok = true;
+        let arith_checked = 0;
+        let rks = map_keys(state["rels"]);
+        let ri = 0;
+        while ri < len(rks) {
+            let rinfo = state["rels"][rks[ri]];
+            if rinfo["pos_op"] == "<" or rinfo["pos_op"] == "<=" {
+                let r_pos = rinfo["lhs"] + " " + rinfo["pos_op"] + " " + rinfo["rhs"];
+                let r_neg = rinfo["lhs"] + " " + rinfo["neg_op"] + " " + rinfo["rhs"];
+                let lin_chk = tac_linarith([r_pos, r_neg], "false");
+                if lin_chk["ok"] {
+                    arith_checked = arith_checked + 1;
+                    if not lin_chk["proved"] {
+                        rel_checks_ok = false;
+                    }
+                }
+            }
+            ri = ri + 1;
+        }
+        let verified = tt_abs["ok"] and tt_abs["proved"] and rel_checks_ok;
+        let eng = if stripped["quantifiers"] > 0 {
+            "quantifier_duality+tauto"
+        } elif arith_checked > 0 {
+            "arith_dichotomy+tauto"
+        } else {
+            "eq_dichotomy+tauto"
+        };
+        return map{
+            ok: true,
+            proved: verified,
+            tactic: "push_neg",
+            original: s,
+            result: out_str,
+            changed: out_str != s,
+            equivalence: equiv_str,
+            engine_used: eng,
+            arith_relations_checked: arith_checked,
+            quantifiers_pushed: stripped["quantifiers"],
+            certificate_verified: verified,
+            steps: steps,
+            verification: tt_abs
+        };
+    } catch e {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "push_neg",
+            original: s,
+            result: "",
+            changed: false,
+            equivalence: "",
+            engine_used: "none",
+            certificate_verified: false,
+            steps: [],
+            error: str(e)
+        };
+    }
+}
+
+// Lean 4 `linear_combination` explicit algebraic witness verifier.
+// Given `goal_str = "lhs = rhs"` and `hyps_with_weights = [map{ eq: "a + b = 5", weight: "2" }, ...]`,
+// algebraically verifies via `tac_ring` that `lhs_goal - rhs_goal = sum_i weight_i * (lhs_i - rhs_i)`
+// (exact polynomial ideal membership proof certificate). Fails closed if the witness does not cancel.
+// Complexity: O(len(hyps_with_weights) + tac_ring).
+fn tac_linear_combination(goal_str, hyps_with_weights) {
+    let g = str_trim(str(goal_str));
+    if len(g) == 0 {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "linear_combination",
+            goal: g,
+            certificate_verified: false,
+            error: "linear_combination requires a non-empty equality goal"
+        };
+    }
+    let g_sp = _la_split_top_once(g, "==");
+    if g_sp == nil { g_sp = _la_split_top_once(g, "="); }
+    if g_sp == nil or len(g_sp[0]) == 0 or len(g_sp[1]) == 0 {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "linear_combination",
+            goal: g,
+            certificate_verified: false,
+            error: "linear_combination goal must be an equality 'lhs = rhs'"
+        };
+    }
+    if not is_array(hyps_with_weights) {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "linear_combination",
+            goal: g,
+            certificate_verified: false,
+            error: "linear_combination requires an array of map{ eq, weight } witnesses"
+        };
+    }
+
+    let terms = [];
+    let i = 0;
+    while i < len(hyps_with_weights) {
+        let entry = hyps_with_weights[i];
+        if not is_map(entry) {
+            return map{
+                ok: false,
+                proved: false,
+                tactic: "linear_combination",
+                goal: g,
+                certificate_verified: false,
+                error: "witness at index " + str(i) + " must be a map{ eq, weight }"
+            };
+        }
+        let eq_s = str_trim(str(map_get(entry, "eq", "")));
+        let w_s = str_trim(str(map_get(entry, "weight", "1")));
+        if len(eq_s) == 0 or len(w_s) == 0 {
+            return map{
+                ok: false,
+                proved: false,
+                tactic: "linear_combination",
+                goal: g,
+                certificate_verified: false,
+                error: "witness at index " + str(i) + " missing non-empty eq or weight"
+            };
+        }
+        let eq_sp = _la_split_top_once(eq_s, "==");
+        if eq_sp == nil { eq_sp = _la_split_top_once(eq_s, "="); }
+        if eq_sp == nil or len(eq_sp[0]) == 0 or len(eq_sp[1]) == 0 {
+            return map{
+                ok: false,
+                proved: false,
+                tactic: "linear_combination",
+                goal: g,
+                certificate_verified: false,
+                error: "witness eq at index " + str(i) + " must be an equality 'lhs = rhs'"
+            };
+        }
+        push(terms, "((" + w_s + ") * ((" + eq_sp[0] + ") - (" + eq_sp[1] + ")))");
+        i = i + 1;
+    }
+
+    let goal_diff = "(" + g_sp[0] + ") - (" + g_sp[1] + ")";
+    let witness_sum = if len(terms) == 0 { "0" } else { str_join(terms, " + ") };
+    let ring_res = tac_ring(goal_diff, witness_sum);
+    let proved = ring_res["ok"] and ring_res["proved"];
+    return map{
+        ok: true,
+        proved: proved,
+        tactic: "linear_combination",
+        goal: g,
+        goal_diff: goal_diff,
+        witness_sum: witness_sum,
+        terms_used: len(terms),
+        remainder_nf: map_get(ring_res, "diff_nf", ""),
+        counterexample: map_get(ring_res, "counterexample", nil),
+        engine_used: if proved { "ring" } else { "none" },
+        certificate: if proved {
+            map{
+                method: "polynomial_ideal_membership",
+                identity: goal_diff + " = " + witness_sum,
+                verified_by: "tac_ring",
+                witness_count: len(terms)
+            }
+        } else { nil },
+        certificate_verified: proved,
+        result: ring_res
+    };
+}
+
+// Discharges a linear compiler proof obligation via `tac_omega` first (integer semantics),
+// falling back to `tac_linarith` (rational semantics) if needed.
+// Complexity: O(tac_omega + tac_linarith).
+fn _la_pc_prove_linear(hyps, goal_str) {
+    let r_om = tac_omega(hyps, goal_str);
+    if r_om["ok"] and r_om["proved"] and r_om["certificate_verified"] {
+        return map{ proved: true, engine: "omega", result: r_om };
+    }
+    let r_la = tac_linarith(hyps, goal_str);
+    if r_la["ok"] and r_la["proved"] and r_la["certificate_verified"] {
+        return map{ proved: true, engine: "linarith", result: r_la };
+    }
+    return map{ proved: false, engine: "none", result: r_om };
+}
+
+// Compiler Proof-Carrying Certificate Engine (`tac_proof_carry_ir`) for PB-NooGraph v6.0.
+// Supports:
+//   - `kind == "bounds"`   : proves `0 <= idx_var < cap` -> `safe_to_elide_bounds_check`
+//   - `kind == "disjoint"` : proves `start_a + len_a <= start_b` OR `start_b + len_b <= start_a`
+//                            -> `safe_to_vectorize_disjoint`
+//   - `kind == "rewrite"`  : proves `old_expr = new_expr` identically via `tac_ring`
+//                            -> `rewrite_sound`
+// Fails closed whenever any obligation cannot be formally certified.
+// Complexity: O(selected solver: omega/linarith/ring).
+fn tac_proof_carry_ir(kind, spec_map) {
+    let k = str_lower(str_trim(str(kind)));
+    if not is_map(spec_map) {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "proof_carry_ir",
+            kind: k,
+            certificate_verified: false,
+            engine_used: "none",
+            error: "proof_carry_ir requires spec_map to be a map"
+        };
+    }
+
+    if k == "bounds" {
+        let idx_var = str_trim(str(map_get(spec_map, "idx_var", map_get(spec_map, "idx", ""))));
+        let cap = str_trim(str(map_get(spec_map, "cap", "")));
+        if len(idx_var) == 0 or len(cap) == 0 {
+            return map{
+                ok: false,
+                proved: false,
+                tactic: "proof_carry_ir",
+                kind: "bounds",
+                safe_to_elide_bounds_check: false,
+                certificate_verified: false,
+                engine_used: "none",
+                error: "bounds proof_carry_ir requires non-empty idx_var and cap"
+            };
+        }
+        let all_hyps = [];
+        let raw_hyps = map_get(spec_map, "hyps", []);
+        if is_array(raw_hyps) {
+            let hi = 0;
+            while hi < len(raw_hyps) {
+                let hs = str_trim(str(raw_hyps[hi]));
+                if len(hs) > 0 { push(all_hyps, hs); }
+                hi = hi + 1;
+            }
+        }
+        let lo_val = map_get(spec_map, "lo", nil);
+        if lo_val != nil {
+            let lo_s = str_trim(str(lo_val));
+            if len(lo_s) > 0 {
+                let lo_hyp = idx_var + " >= " + lo_s;
+                if not _la_vec_has(all_hyps, lo_hyp) { push(all_hyps, lo_hyp); }
+            }
+        }
+        let hi_val = map_get(spec_map, "hi", nil);
+        if hi_val != nil {
+            let hi_s = str_trim(str(hi_val));
+            if len(hi_s) > 0 {
+                let hi_hyp = idx_var + " < " + hi_s;
+                if not _la_vec_has(all_hyps, hi_hyp) { push(all_hyps, hi_hyp); }
+            }
+        }
+
+        let ob_lo = idx_var + " >= 0";
+        let ob_hi = idx_var + " < " + cap;
+        let r_lo = _la_pc_prove_linear(all_hyps, ob_lo);
+        let r_hi = _la_pc_prove_linear(all_hyps, ob_hi);
+        let proved = r_lo["proved"] and r_hi["proved"];
+        let eng = if proved {
+            if r_lo["engine"] == r_hi["engine"] { r_lo["engine"] } else { r_lo["engine"] + "+" + r_hi["engine"] }
+        } else { "none" };
+        return map{
+            ok: true,
+            proved: proved,
+            tactic: "proof_carry_ir",
+            kind: "bounds",
+            idx_var: idx_var,
+            cap: cap,
+            obligations: [ob_lo, ob_hi],
+            lower_proved: r_lo["proved"],
+            upper_proved: r_hi["proved"],
+            safe_to_elide_bounds_check: proved,
+            certificate_verified: proved,
+            engine_used: eng,
+            certificate: if proved {
+                map{
+                    kind: "bounds_elision",
+                    lower: r_lo["result"],
+                    upper: r_hi["result"]
+                }
+            } else { nil }
+        };
+    }
+
+    if k == "disjoint" {
+        let start_a = str_trim(str(map_get(spec_map, "start_a", "")));
+        let len_a = str_trim(str(map_get(spec_map, "len_a", "")));
+        let start_b = str_trim(str(map_get(spec_map, "start_b", "")));
+        let len_b = str_trim(str(map_get(spec_map, "len_b", "")));
+        if len(start_a) == 0 or len(len_a) == 0 or len(start_b) == 0 or len(len_b) == 0 {
+            return map{
+                ok: false,
+                proved: false,
+                tactic: "proof_carry_ir",
+                kind: "disjoint",
+                safe_to_vectorize_disjoint: false,
+                certificate_verified: false,
+                engine_used: "none",
+                error: "disjoint proof_carry_ir requires start_a, len_a, start_b, len_b"
+            };
+        }
+        let all_hyps = [];
+        let raw_hyps = map_get(spec_map, "hyps", []);
+        if is_array(raw_hyps) {
+            let hi = 0;
+            while hi < len(raw_hyps) {
+                let hs = str_trim(str(raw_hyps[hi]));
+                if len(hs) > 0 { push(all_hyps, hs); }
+                hi = hi + 1;
+            }
+        }
+        let neg_a = _la_pc_prove_linear(all_hyps, "(" + len_a + ") < 0");
+        let neg_b = _la_pc_prove_linear(all_hyps, "(" + len_b + ") < 0");
+        if neg_a["proved"] or neg_b["proved"] {
+            return map{
+                ok: true,
+                proved: false,
+                tactic: "proof_carry_ir",
+                kind: "disjoint",
+                direction: "negative_length_rejected",
+                obligations: ["(" + len_a + ") >= 0", "(" + len_b + ") >= 0"],
+                safe_to_vectorize_disjoint: false,
+                certificate_verified: false,
+                engine_used: "none",
+                certificate: nil
+            };
+        }
+        let ob_ab = "(" + start_a + ") + (" + len_a + ") <= (" + start_b + ")";
+        let ob_ba = "(" + start_b + ") + (" + len_b + ") <= (" + start_a + ")";
+        let r_ab = _la_pc_prove_linear(all_hyps, ob_ab);
+        let r_ba = if r_ab["proved"] { map{ proved: false, engine: "none", result: nil } } else { _la_pc_prove_linear(all_hyps, ob_ba) };
+        let proved = r_ab["proved"] or r_ba["proved"];
+        let dir = if r_ab["proved"] { "a_before_b" } elif r_ba["proved"] { "b_before_a" } else { "overlap_possible" };
+        let eng = if r_ab["proved"] { r_ab["engine"] } elif r_ba["proved"] { r_ba["engine"] } else { "none" };
+        return map{
+            ok: true,
+            proved: proved,
+            tactic: "proof_carry_ir",
+            kind: "disjoint",
+            direction: dir,
+            obligations: [ob_ab, ob_ba],
+            safe_to_vectorize_disjoint: proved,
+            certificate_verified: proved,
+            engine_used: eng,
+            certificate: if proved {
+                map{
+                    kind: "disjoint_slices",
+                    direction: dir,
+                    proof: if r_ab["proved"] { r_ab["result"] } else { r_ba["result"] }
+                }
+            } else { nil }
+        };
+    }
+
+    if k == "rewrite" {
+        let old_expr = str_trim(str(map_get(spec_map, "old_expr", "")));
+        let new_expr = str_trim(str(map_get(spec_map, "new_expr", "")));
+        if len(old_expr) == 0 or len(new_expr) == 0 {
+            return map{
+                ok: false,
+                proved: false,
+                tactic: "proof_carry_ir",
+                kind: "rewrite",
+                rewrite_sound: false,
+                certificate_verified: false,
+                engine_used: "none",
+                error: "rewrite proof_carry_ir requires non-empty old_expr and new_expr"
+            };
+        }
+        let r_rg = tac_ring(old_expr, new_expr);
+        let proved = r_rg["ok"] and r_rg["proved"];
+        return map{
+            ok: true,
+            proved: proved,
+            tactic: "proof_carry_ir",
+            kind: "rewrite",
+            old_expr: old_expr,
+            new_expr: new_expr,
+            diff_nf: map_get(r_rg, "diff_nf", ""),
+            counterexample: map_get(r_rg, "counterexample", nil),
+            rewrite_sound: proved,
+            certificate_verified: proved,
+            engine_used: if proved { "ring" } else { "none" },
+            certificate: if proved {
+                map{
+                    kind: "egraph_rewrite_soundness",
+                    identity: old_expr + " = " + new_expr,
+                    verified_by: "tac_ring"
+                }
+            } else { nil }
+        };
+    }
+
+    return map{
+        ok: false,
+        proved: false,
+        tactic: "proof_carry_ir",
+        kind: k,
+        certificate_verified: false,
+        engine_used: "none",
+        error: "unknown proof_carry_ir kind '" + k + "' (expected 'bounds', 'disjoint', or 'rewrite')"
+    };
+}
+
+// ============================================================================
 // SECTION 14: AUTOMATED MATHLIB VERIFICATION SUITE (`pbmathlib_auto_suite`)
 // ============================================================================
 
@@ -7450,10 +8332,29 @@ fn _la_klein4_add(a, b) {
     return [(a[0] + b[0]) % 2, (a[1] + b[1]) % 2];
 }
 
-// Runs and verifies 184 named mathematical theorems across `ring`, `linarith`, `omega`,
+// Group multiplication on the dihedral group D4 (order 8) with elements `[r, s]`
+// representing `R^r * S^s` where `R^4 = 1`, `S^2 = 1`, `S*R = R^(-1)*S`.
+// Complexity: O(1).
+fn _la_d4_mul(a, b) {
+    let r1 = a[0];
+    let s1 = a[1];
+    let r2 = b[0];
+    let s2 = b[1];
+    let r_out = if s1 == 0 { (r1 + r2) % 4 } else { (r1 + (4 - r2)) % 4 };
+    return [r_out, (s1 + s2) % 2];
+}
+
+// Componentwise mod-3 addition on the elementary abelian group Z/3Z x Z/3Z (order 9).
+// Complexity: O(1).
+fn _la_z3xz3_add(a, b) {
+    return [(a[0] + b[0]) % 3, (a[1] + b[1]) % 3];
+}
+
+// Runs and verifies 224 named mathematical theorems across `ring`, `linarith`, `omega`,
 // `grind`, `#grind_lint`, `simp`/`simp?`, `norm_num`, `tauto`, `decide`, `termination_by`,
 // finite algebraic structures, `field_simp`, `nlinarith`, `auto_super`, `calc`, `by_cases`,
-// `induction_poly`, `contrapose`, `exfalso`, `congr`, `positivity`, `gcongr`, and `aesop_lite`.
+// `induction_poly`, `contrapose`, `exfalso`, `congr`, `positivity`, `gcongr`, `aesop_lite`,
+// `push_neg`, `linear_combination`, and `proof_carry_ir`.
 // Complexity: O(suite).
 fn pbmathlib_auto_suite() {
     let t0 = clock() * 1000.0;
@@ -8113,6 +9014,152 @@ fn pbmathlib_auto_suite() {
     let alg14 = verify_algebraic_laws("abelian_group", z12, fn(a, b) { return (a + b) % 12; });
     _la_record_thm(thms, "algebra_z12_abelian_group", "algebra", alg14["ok"], "laws=" + str(len(alg14["laws_checked"])));
 
+    // --- Category 25: `push_neg` Quantifier & Connective Negation Normalizer (6 theorems) ---
+    let pn1 = tac_push_neg("not (p and q)");
+    _la_record_thm(thms, "push_neg_de_morgan_and", "push_neg", pn1["ok"] and pn1["proved"] and pn1["certificate_verified"] and pn1["result"] == "not p or not q", pn1["result"]);
+
+    let pn2 = tac_push_neg("not (p or q)");
+    _la_record_thm(thms, "push_neg_de_morgan_or", "push_neg", pn2["ok"] and pn2["proved"] and pn2["certificate_verified"] and pn2["result"] == "not p and not q", pn2["result"]);
+
+    let pn3 = tac_push_neg("not (p -> q)");
+    _la_record_thm(thms, "push_neg_implication_neg", "push_neg", pn3["ok"] and pn3["proved"] and pn3["certificate_verified"] and pn3["result"] == "p and not q", pn3["result"]);
+
+    let pn4 = tac_push_neg("not (not p)");
+    _la_record_thm(thms, "push_neg_double_negation", "push_neg", pn4["ok"] and pn4["proved"] and pn4["certificate_verified"] and pn4["result"] == "p", pn4["result"]);
+
+    let pn5 = tac_push_neg("not (x < y)");
+    _la_record_thm(thms, "push_neg_strict_lt_to_ge", "push_neg", pn5["ok"] and pn5["proved"] and pn5["certificate_verified"] and pn5["result"] == "x >= y", pn5["result"]);
+
+    let pn6 = tac_push_neg("not (x <= y)");
+    _la_record_thm(thms, "push_neg_le_to_strict_gt", "push_neg", pn6["ok"] and pn6["proved"] and pn6["certificate_verified"] and pn6["result"] == "x > y", pn6["result"]);
+
+    // --- Category 26: `linear_combination` Polynomial Ideal Witness Verifier (6 theorems) ---
+    let lc1 = tac_linear_combination("2*a + 2*b = 10", [map{ eq: "a + b = 5", weight: "2" }]);
+    _la_record_thm(thms, "linear_combination_scaled_sum", "linear_combination", lc1["ok"] and lc1["proved"] and lc1["certificate_verified"], lc1["engine_used"]);
+
+    let lc2 = tac_linear_combination("2*x = 14", [map{ eq: "x + y = 10", weight: "1" }, map{ eq: "x - y = 4", weight: "1" }]);
+    _la_record_thm(thms, "linear_combination_2x2_elimination", "linear_combination", lc2["ok"] and lc2["proved"] and lc2["certificate_verified"], lc2["engine_used"]);
+
+    let lc3 = tac_linear_combination("a^2 - b^2 = 0", [map{ eq: "a - b = 0", weight: "a + b" }]);
+    _la_record_thm(thms, "linear_combination_quadratic_diff_ideal", "linear_combination", lc3["ok"] and lc3["proved"] and lc3["certificate_verified"], lc3["engine_used"]);
+
+    let lc4 = tac_linear_combination("2*x + 4*y + 7*z = 22", [
+        map{ eq: "x + 2*y = 5", weight: "3" },
+        map{ eq: "3*z - y = 4", weight: "2" },
+        map{ eq: "x - z = 1", weight: "-1" }
+    ]);
+    _la_record_thm(thms, "linear_combination_3var_weighted", "linear_combination", lc4["ok"] and lc4["proved"] and lc4["certificate_verified"], lc4["engine_used"]);
+
+    let lc5 = tac_linear_combination("x^3 - y^3 = 0", [map{ eq: "x - y = 0", weight: "x^2 + x*y + y^2" }]);
+    _la_record_thm(thms, "linear_combination_cubic_ideal_membership", "linear_combination", lc5["ok"] and lc5["proved"] and lc5["certificate_verified"], lc5["engine_used"]);
+
+    let lc6 = tac_linear_combination("2*a + 2*b = 10", [map{ eq: "a + b = 5", weight: "3" }]);
+    _la_record_thm(thms, "linear_combination_refute_bad_weight", "linear_combination", lc6["ok"] and (not lc6["proved"]) and (not lc6["certificate_verified"]) and lc6["counterexample"] != nil, "fail_closed_bad_weight");
+
+    // --- Category 27: `proof_carry_ir` PB-NooGraph v6.0 Compiler Proof Certificates (9 theorems) ---
+    let pc1 = tac_proof_carry_ir("bounds", map{ idx_var: "i", lo: "0", hi: "n", cap: "cap", hyps: ["n <= cap"] });
+    _la_record_thm(thms, "proof_carry_bounds_standard_elision", "proof_carry_ir", pc1["ok"] and pc1["proved"] and pc1["safe_to_elide_bounds_check"] and pc1["certificate_verified"], pc1["engine_used"]);
+
+    let pc2 = tac_proof_carry_ir("bounds", map{ idx_var: "r", lo: "1", hi: "n - 1", cap: "cap", hyps: ["n <= cap"] });
+    _la_record_thm(thms, "proof_carry_bounds_shifted_interior", "proof_carry_ir", pc2["ok"] and pc2["proved"] and pc2["safe_to_elide_bounds_check"] and pc2["certificate_verified"], pc2["engine_used"]);
+
+    let pc3 = tac_proof_carry_ir("bounds", map{ idx_var: "i", lo: "0", hi: "n", cap: "cap", hyps: ["n <= cap + 1"] });
+    _la_record_thm(thms, "proof_carry_bounds_refute_oob", "proof_carry_ir", pc3["ok"] and (not pc3["proved"]) and (not pc3["safe_to_elide_bounds_check"]), "fail_closed_oob");
+
+    let pc4 = tac_proof_carry_ir("disjoint", map{ start_a: "a_ptr", len_a: "n", start_b: "b_ptr", len_b: "n", hyps: ["b_ptr >= a_ptr + n"] });
+    _la_record_thm(thms, "proof_carry_disjoint_slice_aliasing", "proof_carry_ir", pc4["ok"] and pc4["proved"] and pc4["safe_to_vectorize_disjoint"] and pc4["certificate_verified"], pc4["direction"] + ":" + pc4["engine_used"]);
+
+    let pc5 = tac_proof_carry_ir("disjoint", map{ start_a: "a_ptr", len_a: "16", start_b: "b_ptr", len_b: "16", hyps: ["b_ptr = a_ptr + 8"] });
+    _la_record_thm(thms, "proof_carry_disjoint_refute_overlap", "proof_carry_ir", pc5["ok"] and (not pc5["proved"]) and (not pc5["safe_to_vectorize_disjoint"]), "fail_closed_overlap");
+
+    let pc6 = tac_proof_carry_ir("rewrite", map{ old_expr: "(a + b) * 2", new_expr: "a * 2 + b * 2" });
+    _la_record_thm(thms, "proof_carry_rewrite_mul2_dist", "proof_carry_ir", pc6["ok"] and pc6["proved"] and pc6["rewrite_sound"] and pc6["certificate_verified"], pc6["engine_used"]);
+
+    let pc7 = tac_proof_carry_ir("rewrite", map{ old_expr: "(x + 1)^2", new_expr: "x^2 + 2*x + 1" });
+    _la_record_thm(thms, "proof_carry_rewrite_square_expand", "proof_carry_ir", pc7["ok"] and pc7["proved"] and pc7["rewrite_sound"] and pc7["certificate_verified"], pc7["engine_used"]);
+
+    let pc8 = tac_proof_carry_ir("rewrite", map{ old_expr: "a * (b + c)", new_expr: "a * b + a * c" });
+    _la_record_thm(thms, "proof_carry_rewrite_left_dist", "proof_carry_ir", pc8["ok"] and pc8["proved"] and pc8["rewrite_sound"] and pc8["certificate_verified"], pc8["engine_used"]);
+
+    let pc9 = tac_proof_carry_ir("rewrite", map{ old_expr: "(x + 1)^2", new_expr: "x^2 + 1" });
+    _la_record_thm(thms, "proof_carry_rewrite_refute_unsound", "proof_carry_ir", pc9["ok"] and (not pc9["proved"]) and (not pc9["rewrite_sound"]) and pc9["counterexample"] != nil, "fail_closed_unsound_rewrite");
+
+    // --- Category 28: Advanced Number Theory, Linear Algebra, Chebyshev, Dihedral & Analysis (19 theorems) ---
+    let nt_tax1 = tac_norm_num("1^3 + 12^3 = 1729");
+    let nt_tax2 = tac_norm_num("9^3 + 10^3 = 1729");
+    _la_record_thm(thms, "norm_num_ramanujan_taxicab_1729", "norm_num", nt_tax1["proved"] and nt_tax2["proved"], "1^3+12^3=9^3+10^3=1729");
+
+    let r32 = tac_ring("2*(a^2 + b^2)", "(a + b)^2 + (a - b)^2");
+    _la_record_thm(thms, "ring_fermat_two_square_doubling", "ring", r32["proved"], r32["diff_nf"]);
+
+    let nt_f2s_1 = tac_norm_num("4^2 + 5^2 = 41");
+    let nt_f2s_2 = tac_norm_num("5^2 + 6^2 = 61");
+    let nt_f2s_p1 = tac_norm_num("is_prime(41) = 1");
+    let nt_f2s_p2 = tac_norm_num("is_prime(61) = 1");
+    _la_record_thm(thms, "norm_num_fermat_two_square_primes", "norm_num", nt_f2s_1["proved"] and nt_f2s_2["proved"] and nt_f2s_p1["proved"] and nt_f2s_p2["proved"], "41=4^2+5^2,61=5^2+6^2");
+
+    let r33 = tac_ring("a1*(a2*b3 - a3*b2) + a2*(a3*b1 - a1*b3) + a3*(a1*b2 - a2*b1)", "0");
+    _la_record_thm(thms, "ring_cross_product_3d_orthogonality", "ring", r33["proved"], r33["diff_nf"]);
+
+    let det3_a = "a1*(b2*c3 - b3*c2) - a2*(b1*c3 - b3*c1) + a3*(b1*c2 - b2*c1)";
+    let det3_swap = "b1*(a2*c3 - a3*c2) - b2*(a1*c3 - a3*c1) + b3*(a1*c2 - a2*c1)";
+    let r34 = tac_ring(det3_a, "-(" + det3_swap + ")");
+    _la_record_thm(thms, "ring_det_3x3_row_swap_antisymmetry", "ring", r34["proved"], r34["diff_nf"]);
+
+    let det3_ka = "(k*a1)*((k*b2)*(k*c3) - (k*b3)*(k*c2)) - (k*a2)*((k*b1)*(k*c3) - (k*b3)*(k*c1)) + (k*a3)*((k*b1)*(k*c2) - (k*b2)*(k*c1))";
+    let r35 = tac_ring(det3_ka, "k^3*(" + det3_a + ")");
+    _la_record_thm(thms, "ring_det_3x3_scalar_cube_homog", "ring", r35["proved"], r35["diff_nf"]);
+
+    let r36 = tac_ring("(a + b)^4 + (a - b)^4", "2*a^4 + 12*a^2*b^2 + 2*b^4");
+    _la_record_thm(thms, "ring_binomial_fourth_sum_pair", "ring", r36["proved"], r36["diff_nf"]);
+
+    let r37 = tac_ring("16*x^5 - 20*x^3 + 5*x", "2*x*(8*x^4 - 8*x^2 + 1) - (4*x^3 - 3*x)");
+    _la_record_thm(thms, "ring_chebyshev_t5_recurrence", "ring", r37["proved"], r37["diff_nf"]);
+
+    let nt_w13 = tac_norm_num("fact(12) % 13 = 12");
+    let nt_w17 = tac_norm_num("fact(16) % 17 = 16");
+    _la_record_thm(thms, "norm_num_wilson_p13_and_p17", "norm_num", nt_w13["proved"] and nt_w17["proved"], "12!%13=12,16!%17=16");
+
+    let z17 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    let alg15 = verify_algebraic_laws("field", z17, fn(a, b) { return (a + b) % 17; }, map{ mul: fn(a, b) { return (a * b) % 17; } });
+    _la_record_thm(thms, "algebra_z17_is_field", "algebra", alg15["ok"], "laws=" + str(len(alg15["laws_checked"])));
+
+    let z14 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+    let alg16_r = verify_algebraic_laws("ring", z14, fn(a, b) { return (a + b) % 14; }, map{ mul: fn(a, b) { return (a * b) % 14; } });
+    let alg16_f = verify_algebraic_laws("field", z14, fn(a, b) { return (a + b) % 14; }, map{ mul: fn(a, b) { return (a * b) % 14; } });
+    _la_record_thm(thms, "algebra_z14_ring_nonfield", "algebra", alg16_r["ok"] and (not alg16_f["ok"]) and alg16_f["counterexample"] != nil, "z14_ring_ok_field_cex");
+
+    let d4_elems = [[0, 0], [1, 0], [2, 0], [3, 0], [0, 1], [1, 1], [2, 1], [3, 1]];
+    let alg17_g = verify_algebraic_laws("group", d4_elems, _la_d4_mul);
+    let alg17_ab = verify_algebraic_laws("abelian_group", d4_elems, _la_d4_mul);
+    _la_record_thm(thms, "algebra_d4_dihedral_nonabelian_group", "algebra", alg17_g["ok"] and (not alg17_ab["ok"]) and alg17_ab["counterexample"] != nil, "d4_group_ok_ab_cex");
+
+    let z3xz3 = [[0, 0], [0, 1], [0, 2], [1, 0], [1, 1], [1, 2], [2, 0], [2, 1], [2, 2]];
+    let alg18 = verify_algebraic_laws("abelian_group", z3xz3, _la_z3xz3_add);
+    _la_record_thm(thms, "algebra_z3xz3_abelian_group", "algebra", alg18["ok"], "laws=" + str(len(alg18["laws_checked"])));
+
+    let nl19 = tac_nlinarith([], "a^2 + 2*b^2 + 3*c^2 + 4*d^2 >= 2*a*b + 2*b*c + 2*c*d");
+    _la_record_thm(thms, "nlinarith_weighted_4var_sos", "nlinarith", nl19["proved"] and nl19["certificate_verified"], nl19["sos_expression"]);
+
+    let c9 = tac_calc([
+        map{ lhs: "4*(a^2 + b^2)", op: "=", rhs: "2*(a + b)^2 + 2*(a - b)^2", by: "ring" },
+        map{ lhs: "2*(a + b)^2 + 2*(a - b)^2", op: ">=", rhs: "2*(a + b)^2", by: "nlinarith" },
+        map{ lhs: "2*(a + b)^2", op: ">=", rhs: "8*a*b", by: "nlinarith" }
+    ]);
+    _la_record_thm(thms, "calc_3step_sq_sum_am_gm_chain", "calc", c9["proved"] and c9["steps_verified"] == 3 and c9["conclusion"] == "4*(a^2 + b^2) >= 8*a*b", c9["conclusion"]);
+
+    let ae8 = tac_aesop_lite("a^2 + b^2 + c^2 + d^2 + 1 > 0");
+    _la_record_thm(thms, "aesop_lite_4var_positivity", "aesop_lite", ae8["proved"] and ae8["certificate_verified"], ae8["tactic_used"]);
+
+    let gc8 = tac_gcongr("2*a + 3*c", "2*b + 3*d", "<=", ["a <= b", "c <= d"]);
+    _la_record_thm(thms, "gcongr_weighted_sum_monotonicity", "gcongr", gc8["proved"] and gc8["subgoals_proved"] >= 2 and gc8["certificate_verified"], gc8["engine_used"] + ":" + str(gc8["subgoals_proved"]));
+
+    let pos8 = tac_positivity("a^2 + 2*b^2 + 3*c^2 + 4*d^2 - 2*a*b - 2*b*c - 2*c*d");
+    _la_record_thm(thms, "positivity_weighted_4var_sos_nonneg", "positivity", pos8["proved"] and pos8["sign"] == "nonneg" and pos8["certificate_verified"], pos8["sign"] + ":" + pos8["engine_used"]);
+
+    let pos9 = tac_positivity("x^2 + 2*y^2 + z^4 + 5");
+    _la_record_thm(thms, "positivity_quartic_3var_strict", "positivity", pos9["proved"] and pos9["sign"] == "strict_pos" and pos9["certificate_verified"], pos9["sign"] + ":" + pos9["engine_used"]);
+
     let proved_cnt = 0;
     let i = 0;
     while i < len(thms) {
@@ -8163,4 +9210,7 @@ export tac_congr;
 export tac_positivity;
 export tac_gcongr;
 export tac_aesop_lite;
+export tac_push_neg;
+export tac_linear_combination;
+export tac_proof_carry_ir;
 export pbmathlib_auto_suite;

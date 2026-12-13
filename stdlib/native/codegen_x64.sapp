@@ -634,6 +634,600 @@ fn _inline_ast_stmts(stmts, inlines, self_name, shadowed) {
     return out;
 }
 
+// ── v6.0.0 Compile-Time FP64 Constant Folding, Local Constant Propagation & Multi-Stmt Leaf Auto-Inliner ──
+fn _f64_bytes_key(bs) {
+    return str(bs[0]) + "," + str(bs[1]) + "," + str(bs[2]) + "," + str(bs[3])
+         + "," + str(bs[4]) + "," + str(bs[5]) + "," + str(bs[6]) + "," + str(bs[7]);
+}
+fn _f64_const_pack(v, bs) {
+    let all0 = bs[0] == 0 and bs[1] == 0 and bs[2] == 0 and bs[3] == 0
+           and bs[4] == 0 and bs[5] == 0 and bs[6] == 0;
+    let is_pz = all0 and bs[7] == 0;
+    let is_nz = all0 and bs[7] == 128;
+    return map{ val: v, bytes: bs, key: _f64_bytes_key(bs), is_pos_zero: is_pz, is_neg_zero: is_nz };
+}
+// Compile-time exact IEEE-754 binary64 evaluation for pure constant f64_* trees (f64_from_i64, f64_div, f64_mul, etc.).
+fn _const_f64_eval(node0) {
+    if not is_map(node0) { return nil; }
+    let n = _fold(node0);
+    if (try n.kind catch nil) != "call" { return nil; }
+    if (try n.func.kind catch nil) != "ident" { return nil; }
+    let nm = n.func.name;
+    let na = len(n.args);
+    if nm == "f64_from_i64" and na == 1 {
+        let a0 = _fold(n.args[0]);
+        if a0.kind == "number" {
+            let v = parse_number(a0.value);
+            if v == num_floor(v) and v >= 0 - 9007199254740991 and v <= 9007199254740991 {
+                return _f64_const_pack(v, num_to_le_bytes(v));
+            }
+        }
+        return nil;
+    }
+    if nm == "f64_neg" and na == 1 {
+        let c0 = _const_f64_eval(n.args[0]);
+        if c0 == nil { return nil; }
+        let bs = [c0.bytes[0], c0.bytes[1], c0.bytes[2], c0.bytes[3], c0.bytes[4], c0.bytes[5], c0.bytes[6], bit_xor(c0.bytes[7], 128)];
+        return _f64_const_pack(0.0 - c0.val, bs);
+    }
+    if nm == "f64_abs" and na == 1 {
+        let c0 = _const_f64_eval(n.args[0]);
+        if c0 == nil { return nil; }
+        let bs = [c0.bytes[0], c0.bytes[1], c0.bytes[2], c0.bytes[3], c0.bytes[4], c0.bytes[5], c0.bytes[6], bit_and(c0.bytes[7], 127)];
+        return _f64_const_pack(num_abs(c0.val), bs);
+    }
+    if nm == "f64_sqrt" and na == 1 {
+        let c0 = _const_f64_eval(n.args[0]);
+        if c0 == nil or c0.val < 0 or c0.is_neg_zero { return nil; }
+        let r = num_sqrt(c0.val);
+        if not num_isfinite(r) { return nil; }
+        return _f64_const_pack(r, num_to_le_bytes(r));
+    }
+    if na == 2 and (nm == "f64_add" or nm == "f64_sub" or nm == "f64_mul" or nm == "f64_div" or nm == "f64_min" or nm == "f64_max") {
+        let c0 = _const_f64_eval(n.args[0]);
+        if c0 == nil or c0.is_neg_zero { return nil; }
+        let c1 = _const_f64_eval(n.args[1]);
+        if c1 == nil or c1.is_neg_zero { return nil; }
+        let r = 0.0;
+        if nm == "f64_add" { r = c0.val + c1.val; }
+        elif nm == "f64_sub" { r = c0.val - c1.val; }
+        elif nm == "f64_mul" { r = c0.val * c1.val; }
+        elif nm == "f64_div" { if c1.val == 0 { return nil; } r = c0.val / c1.val; }
+        elif nm == "f64_min" { r = if c0.val < c1.val { c0.val } else { c1.val }; }
+        else { r = if c0.val > c1.val { c0.val } else { c1.val }; }
+        if not num_isfinite(r) { return nil; }
+        return _f64_const_pack(r, num_to_le_bytes(r));
+    }
+    if nm == "f64_fma" and na == 3 {
+        let c0 = _const_f64_eval(n.args[0]); if c0 == nil or c0.is_neg_zero { return nil; }
+        let c1 = _const_f64_eval(n.args[1]); if c1 == nil or c1.is_neg_zero { return nil; }
+        let c2 = _const_f64_eval(n.args[2]); if c2 == nil or c2.is_neg_zero { return nil; }
+        let r = c0.val * c1.val + c2.val;
+        if not num_isfinite(r) { return nil; }
+        return _f64_const_pack(r, num_to_le_bytes(r));
+    }
+    return nil;
+}
+
+// Local Constant Propagation (Int + Pure Const FP64) with Dead Constant Store Elimination.
+fn _cp_scan_expr(node, assigned, fnlit_refs) {
+    if not is_map(node) { return; }
+    let k = try node.kind catch nil; if k == nil { return; }
+    if k == "assign" { assigned[node.name] = true; _cp_scan_expr(node.value, assigned, fnlit_refs); return; }
+    if k == "assign_to" { _cp_scan_expr(node.target, assigned, fnlit_refs); _cp_scan_expr(node.value, assigned, fnlit_refs); return; }
+    if k == "binary" { _cp_scan_expr(node.left, assigned, fnlit_refs); _cp_scan_expr(node.right, assigned, fnlit_refs); return; }
+    if k == "unary" { _cp_scan_expr(node.operand, assigned, fnlit_refs); return; }
+    if k == "index" { _cp_scan_expr(node.obj, assigned, fnlit_refs); _cp_scan_expr(node.index, assigned, fnlit_refs); return; }
+    if k == "member" { _cp_scan_expr(node.obj, assigned, fnlit_refs); return; }
+    if k == "call" { _cp_scan_expr(node.func, assigned, fnlit_refs); let i = 0; while i < len(node.args) { _cp_scan_expr(node.args[i], assigned, fnlit_refs); i = i + 1; } return; }
+    if k == "array" { let i = 0; while i < len(node.items) { _cp_scan_expr(node.items[i], assigned, fnlit_refs); i = i + 1; } return; }
+    if k == "map" { let i = 0; while i < len(node.entries) { _cp_scan_expr(node.entries[i].value, assigned, fnlit_refs); i = i + 1; } return; }
+    if k == "try" { _cp_scan_expr(node.body, assigned, fnlit_refs); _cp_scan_expr(try node.handler catch nil, assigned, fnlit_refs); return; }
+    if k == "throw" { _cp_scan_expr(try node.value catch nil, assigned, fnlit_refs); _cp_scan_expr(try node.expr catch nil, assigned, fnlit_refs); return; }
+    if k == "if_expr" {
+        _cp_scan_expr(node.cond, assigned, fnlit_refs);
+        _cp_scan_stmts(_stmts_of2(node.then), assigned, map{}, fnlit_refs);
+        let el = try node.else catch nil; if el != nil { _cp_scan_stmts(_stmts_of2(el), assigned, map{}, fnlit_refs); }
+        return;
+    }
+    if k == "fn_lit" {
+        _ai_stmts(_stmts_of2(node.body), fnlit_refs);
+        _cp_scan_stmts(_stmts_of2(node.body), assigned, map{}, fnlit_refs);
+        return;
+    }
+}
+fn _cp_scan_stmts(stmts, assigned, decl_count, fnlit_refs) {
+    let i = 0;
+    while i < len(stmts) {
+        let s = stmts[i]; let k = s.kind;
+        if k == "let" or k == "const" {
+            decl_count[s.name] = (try decl_count[s.name] catch 0) + 1;
+            _cp_scan_expr(try s.value catch nil, assigned, fnlit_refs);
+        } elif k == "assign" {
+            assigned[s.name] = true;
+            _cp_scan_expr(try s.value catch nil, assigned, fnlit_refs);
+        } elif k == "expr_stmt" {
+            _cp_scan_expr(s.expr, assigned, fnlit_refs);
+        } elif k == "return" or k == "print" {
+            _cp_scan_expr(try s.value catch nil, assigned, fnlit_refs);
+        } elif k == "while" {
+            _cp_scan_expr(s.cond, assigned, fnlit_refs);
+            _cp_scan_stmts(_stmts_of2(s.body), assigned, decl_count, fnlit_refs);
+        } elif k == "if" {
+            _cp_scan_expr(s.cond, assigned, fnlit_refs);
+            _cp_scan_stmts(_stmts_of2(s.then), assigned, decl_count, fnlit_refs);
+            let el = try s.elifs catch nil;
+            if el != nil { let z = 0; while z < len(el) { _cp_scan_expr(el[z].cond, assigned, fnlit_refs); _cp_scan_stmts(_stmts_of2(el[z].body), assigned, decl_count, fnlit_refs); z = z + 1; } }
+            let e = try s.else catch nil;
+            if e != nil { _cp_scan_stmts(_stmts_of2(e), assigned, decl_count, fnlit_refs); }
+        } elif k == "block" {
+            _cp_scan_stmts(_stmts_of2(s), assigned, decl_count, fnlit_refs);
+        } elif k == "for" or k == "for_range" or k == "for_in" or k == "for_map" {
+            let fnm = try s.name catch nil; if fnm != nil { assigned[fnm] = true; }
+            let fky = try s.key catch nil; if fky != nil { assigned[fky] = true; }
+            let fvl = try s.val catch nil; if fvl != nil { assigned[fvl] = true; }
+            _cp_scan_expr(try s.iter catch nil, assigned, fnlit_refs);
+            _cp_scan_expr(try s.start catch nil, assigned, fnlit_refs);
+            _cp_scan_expr(try s.end catch nil, assigned, fnlit_refs);
+            _cp_scan_stmts(_stmts_of2(s.body), assigned, decl_count, fnlit_refs);
+        }
+        i = i + 1;
+    }
+}
+fn _cp_copy_map(m) {
+    let o = map{}; let ks = map_keys(m); let i = 0;
+    while i < len(ks) { o[ks[i]] = m[ks[i]]; i = i + 1; }
+    return o;
+}
+fn _cp_rewrite_expr(node, cmap) {
+    if not is_map(node) or len(cmap) == 0 { return node; }
+    let k = try node.kind catch nil;
+    if k == nil or k == "number" or k == "string" or k == "bool" or k == "nil" or k == "fn_lit" { return node; }
+    if k == "ident" {
+        let cv = try cmap[node.name] catch nil;
+        if cv != nil { return cv; }
+        return node;
+    }
+    if k == "unary" { return map{ kind: "unary", op: node.op, operand: _cp_rewrite_expr(node.operand, cmap) }; }
+    if k == "binary" { return map{ kind: "binary", op: node.op, left: _cp_rewrite_expr(node.left, cmap), right: _cp_rewrite_expr(node.right, cmap) }; }
+    if k == "assign" { return map{ kind: "assign", name: node.name, value: _cp_rewrite_expr(node.value, cmap) }; }
+    if k == "assign_to" { return map{ kind: "assign_to", target: _cp_rewrite_expr(node.target, cmap), value: _cp_rewrite_expr(node.value, cmap) }; }
+    if k == "index" { return map{ kind: "index", obj: _cp_rewrite_expr(node.obj, cmap), index: _cp_rewrite_expr(node.index, cmap) }; }
+    if k == "member" { return map{ kind: "member", obj: _cp_rewrite_expr(node.obj, cmap), name: node.name }; }
+    if k == "call" {
+        let na = []; let i = 0; while i < len(node.args) { push(na, _cp_rewrite_expr(node.args[i], cmap)); i = i + 1; }
+        return map{ kind: "call", func: node.func, args: na };
+    }
+    if k == "array" { let it = []; let i = 0; while i < len(node.items) { push(it, _cp_rewrite_expr(node.items[i], cmap)); i = i + 1; } return map{ kind: "array", items: it }; }
+    if k == "map" { let es = []; let i = 0; while i < len(node.entries) { push(es, map{ key: node.entries[i].key, value: _cp_rewrite_expr(node.entries[i].value, cmap) }); i = i + 1; } return map{ kind: "map", entries: es }; }
+    if k == "try" { return map{ kind: "try", body: _cp_rewrite_expr(node.body, cmap), handler: _cp_rewrite_expr(try node.handler catch nil, cmap) }; }
+    if k == "throw" { let tv = try node.value catch nil; if tv == nil { tv = try node.expr catch nil; } return map{ kind: "throw", value: _cp_rewrite_expr(tv, cmap) }; }
+    if k == "if_expr" {
+        let el = try node.else catch nil;
+        return map{ kind: "if_expr", cond: _cp_rewrite_expr(node.cond, cmap),
+            then: map{ kind: "block", stmts: _cp_rewrite_stmts(_stmts_of2(node.then), _cp_copy_map(cmap), map{}, map{}, map{}, map{}, map{}) },
+            else: if el != nil { map{ kind: "block", stmts: _cp_rewrite_stmts(_stmts_of2(el), _cp_copy_map(cmap), map{}, map{}, map{}, map{}, map{}) } } else { nil } };
+    }
+    return node;
+}
+fn _cp_rewrite_stmts(stmts, cmap_in, forbidden, assigned, decl_count, fnlit_refs, propagated) {
+    let cmap = _cp_copy_map(cmap_in);
+    let out = [];
+    let i = 0;
+    while i < len(stmts) {
+        let s = stmts[i]; let k = s.kind;
+        if k == "let" or k == "const" {
+            let nv = if (try s.value catch nil) != nil { _cp_rewrite_expr(s.value, cmap) } else { nil };
+            if nv != nil and not map_has(forbidden, s.name) and not map_has(assigned, s.name)
+               and not map_has(fnlit_refs, s.name) and (try decl_count[s.name] catch 0) == 1 {
+                let fnv = _fold(nv);
+                if fnv.kind == "number" {
+                    let iv = parse_number(fnv.value);
+                    if iv == num_floor(iv) and iv >= 0 - 9007199254740991 and iv <= 9007199254740991 {
+                        cmap[s.name] = fnv;
+                        propagated[s.name] = true;
+                    }
+                } elif _const_f64_eval(fnv) != nil {
+                    cmap[s.name] = fnv;
+                    propagated[s.name] = true;
+                }
+            }
+            push(out, map{ kind: k, name: s.name, value: nv });
+        } elif k == "assign" {
+            push(out, map{ kind: "assign", name: s.name, value: _cp_rewrite_expr(try s.value catch nil, cmap) });
+        } elif k == "expr_stmt" {
+            push(out, map{ kind: "expr_stmt", expr: _cp_rewrite_expr(s.expr, cmap) });
+        } elif k == "return" {
+            let rv = try s.value catch nil;
+            push(out, map{ kind: "return", value: if rv != nil { _cp_rewrite_expr(rv, cmap) } else { nil } });
+        } elif k == "print" {
+            push(out, map{ kind: "print", value: _cp_rewrite_expr(s.value, cmap) });
+        } elif k == "while" {
+            push(out, map{ kind: "while", cond: _cp_rewrite_expr(s.cond, cmap),
+                body: map{ kind: "block", stmts: _cp_rewrite_stmts(_stmts_of2(s.body), cmap, forbidden, assigned, decl_count, fnlit_refs, propagated) } });
+        } elif k == "if" {
+            let new_elifs = nil; let el = try s.elifs catch nil;
+            if el != nil {
+                new_elifs = []; let z = 0;
+                while z < len(el) {
+                    push(new_elifs, map{ cond: _cp_rewrite_expr(el[z].cond, cmap),
+                        body: map{ kind: "block", stmts: _cp_rewrite_stmts(_stmts_of2(el[z].body), cmap, forbidden, assigned, decl_count, fnlit_refs, propagated) } });
+                    z = z + 1;
+                }
+            }
+            let els = try s.else catch nil;
+            push(out, map{ kind: "if", cond: _cp_rewrite_expr(s.cond, cmap),
+                then: map{ kind: "block", stmts: _cp_rewrite_stmts(_stmts_of2(s.then), cmap, forbidden, assigned, decl_count, fnlit_refs, propagated) },
+                elifs: new_elifs,
+                else: if els != nil { map{ kind: "block", stmts: _cp_rewrite_stmts(_stmts_of2(els), cmap, forbidden, assigned, decl_count, fnlit_refs, propagated) } } else { nil } });
+        } elif k == "block" {
+            push(out, map{ kind: "block", stmts: _cp_rewrite_stmts(_stmts_of2(s), cmap, forbidden, assigned, decl_count, fnlit_refs, propagated) });
+        } elif k == "for" {
+            push(out, map{ kind: "for", name: s.name, end: _cp_rewrite_expr(s.end, cmap),
+                body: map{ kind: "block", stmts: _cp_rewrite_stmts(_stmts_of2(s.body), cmap, forbidden, assigned, decl_count, fnlit_refs, propagated) } });
+        } elif k == "for_range" {
+            push(out, map{ kind: "for_range", name: s.name, start: _cp_rewrite_expr(s.start, cmap), end: _cp_rewrite_expr(s.end, cmap),
+                body: map{ kind: "block", stmts: _cp_rewrite_stmts(_stmts_of2(s.body), cmap, forbidden, assigned, decl_count, fnlit_refs, propagated) } });
+        } elif k == "for_in" {
+            push(out, map{ kind: "for_in", name: s.name, iter: _cp_rewrite_expr(s.iter, cmap),
+                body: map{ kind: "block", stmts: _cp_rewrite_stmts(_stmts_of2(s.body), cmap, forbidden, assigned, decl_count, fnlit_refs, propagated) } });
+        } elif k == "for_map" {
+            push(out, map{ kind: "for_map", key: s.key, val: s.val, iter: _cp_rewrite_expr(s.iter, cmap),
+                body: map{ kind: "block", stmts: _cp_rewrite_stmts(_stmts_of2(s.body), cmap, forbidden, assigned, decl_count, fnlit_refs, propagated) } });
+        } else {
+            push(out, s);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn _cp_drop_dead_lets(stmts, propagated, reads) {
+    let out = []; let i = 0;
+    while i < len(stmts) {
+        let s = stmts[i]; let k = s.kind;
+        if (k == "let" or k == "const") and map_has(propagated, s.name) and not map_has(reads, s.name) {
+            // Pure constant binding fully propagated with 0 remaining reads -> drop dead store!
+        } elif k == "while" {
+            push(out, map{ kind: "while", cond: s.cond, body: map{ kind: "block", stmts: _cp_drop_dead_lets(_stmts_of2(s.body), propagated, reads) } });
+        } elif k == "if" {
+            let new_elifs = nil; let el = try s.elifs catch nil;
+            if el != nil { new_elifs = []; let z = 0; while z < len(el) { push(new_elifs, map{ cond: el[z].cond, body: map{ kind: "block", stmts: _cp_drop_dead_lets(_stmts_of2(el[z].body), propagated, reads) } }); z = z + 1; } }
+            let els = try s.else catch nil;
+            push(out, map{ kind: "if", cond: s.cond,
+                then: map{ kind: "block", stmts: _cp_drop_dead_lets(_stmts_of2(s.then), propagated, reads) },
+                elifs: new_elifs,
+                else: if els != nil { map{ kind: "block", stmts: _cp_drop_dead_lets(_stmts_of2(els), propagated, reads) } } else { nil } });
+        } elif k == "block" {
+            push(out, map{ kind: "block", stmts: _cp_drop_dead_lets(_stmts_of2(s), propagated, reads) });
+        } elif k == "for" {
+            push(out, map{ kind: "for", name: s.name, end: s.end, body: map{ kind: "block", stmts: _cp_drop_dead_lets(_stmts_of2(s.body), propagated, reads) } });
+        } elif k == "for_range" {
+            push(out, map{ kind: "for_range", name: s.name, start: s.start, end: s.end, body: map{ kind: "block", stmts: _cp_drop_dead_lets(_stmts_of2(s.body), propagated, reads) } });
+        } elif k == "for_in" {
+            push(out, map{ kind: "for_in", name: s.name, iter: s.iter, body: map{ kind: "block", stmts: _cp_drop_dead_lets(_stmts_of2(s.body), propagated, reads) } });
+        } elif k == "for_map" {
+            push(out, map{ kind: "for_map", key: s.key, val: s.val, iter: s.iter, body: map{ kind: "block", stmts: _cp_drop_dead_lets(_stmts_of2(s.body), propagated, reads) } });
+        } else {
+            push(out, s);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn _const_prop_fn_body(stmts, forbidden) {
+    if _ovf_state.on { return stmts; }
+    let assigned = map{};
+    let decl_count = map{};
+    let fnlit_refs = map{};
+    _cp_scan_stmts(stmts, assigned, decl_count, fnlit_refs);
+    let propagated = map{};
+    let rw = _cp_rewrite_stmts(stmts, map{}, forbidden, assigned, decl_count, fnlit_refs, propagated);
+    if len(propagated) == 0 { return rw; }
+    let reads = map{};
+    _ai_stmts(rw, reads);
+    return _cp_drop_dead_lets(rw, propagated, reads);
+}
+
+// Multi-Statement Leaf Auto-Inliner (up to 16+ pure let/assign/if stmts + early/ternary return + 2-pass bottom-up!).
+fn _si_validate_block(stmts, scope_in, fname, st, allow_ret) {
+    let scope = _copy_bmap(scope_in);
+    let i = 0; let n = len(stmts);
+    let did_ret = false;
+    while i < n {
+        if did_ret { return map{ ok: false, ret: false }; }
+        let s = stmts[i]; let k = s.kind;
+        st.count = st.count + 1;
+        if st.count > st.max_stmts { return map{ ok: false, ret: false }; }
+        if k == "let" or k == "const" {
+            let lv = try s.value catch nil;
+            if lv == nil or not _expr_is_pure_leaf_inline(lv, fname) or not _expr_closed_in_params(lv, scope) {
+                return map{ ok: false, ret: false };
+            }
+            scope[s.name] = true;
+            st.locals[s.name] = true;
+        } elif k == "assign" {
+            let av = try s.value catch nil;
+            if av == nil or not map_has(scope, s.name) or not _expr_is_pure_leaf_inline(av, fname) or not _expr_closed_in_params(av, scope) {
+                return map{ ok: false, ret: false };
+            }
+        } elif k == "expr_stmt" {
+            let e = s.expr;
+            if (try e.kind catch nil) != "assign" { return map{ ok: false, ret: false }; }
+            let av = try e.value catch nil;
+            if av == nil or not map_has(scope, e.name) or not _expr_is_pure_leaf_inline(av, fname) or not _expr_closed_in_params(av, scope) {
+                return map{ ok: false, ret: false };
+            }
+        } elif k == "return" {
+            if not allow_ret or i != n - 1 { return map{ ok: false, ret: false }; }
+            let rv = try s.value catch nil;
+            if rv == nil or not _expr_is_pure_leaf_inline(rv, fname) or not _expr_closed_in_params(rv, scope) {
+                return map{ ok: false, ret: false };
+            }
+            did_ret = true;
+        } elif k == "if" {
+            if not _expr_is_pure_leaf_inline(s.cond, fname) or not _expr_closed_in_params(s.cond, scope) {
+                return map{ ok: false, ret: false };
+            }
+            let el = try s.elifs catch nil;
+            if el != nil and len(el) > 0 { return map{ ok: false, ret: false }; }
+            let els = try s.else catch nil;
+            let t_res = _si_validate_block(_stmts_of2(s.then), scope, fname, st, allow_ret);
+            if not t_res.ok { return map{ ok: false, ret: false }; }
+            if els != nil {
+                let e_res = _si_validate_block(_stmts_of2(els), scope, fname, st, allow_ret);
+                if not e_res.ok { return map{ ok: false, ret: false }; }
+                if t_res.ret != e_res.ret { return map{ ok: false, ret: false }; }
+                if t_res.ret {
+                    if i != n - 1 { return map{ ok: false, ret: false }; }
+                    did_ret = true;
+                } else {
+                    let tks = map_keys(t_res.scope); let ti = 0;
+                    while ti < len(tks) {
+                        if map_has(e_res.scope, tks[ti]) { scope[tks[ti]] = true; }
+                        ti = ti + 1;
+                    }
+                }
+            } else {
+                if t_res.ret {
+                    // Early return: remaining statements after this `if` must exist and ALWAYS return!
+                    if i >= n - 1 { return map{ ok: false, ret: false }; }
+                    let rest = []; let ri = i + 1;
+                    while ri < n { push(rest, stmts[ri]); ri = ri + 1; }
+                    let r_res = _si_validate_block(rest, scope, fname, st, allow_ret);
+                    if not r_res.ok or not r_res.ret { return map{ ok: false, ret: false }; }
+                    return map{ ok: true, ret: true, scope: scope };
+                }
+            }
+        } else {
+            return map{ ok: false, ret: false };
+        }
+        i = i + 1;
+    }
+    return map{ ok: true, ret: did_ret, scope: scope };
+}
+fn _check_stmt_inline_fn(fn_node, max_stmts) {
+    if _ovf_state.on { return nil; }
+    if len(fn_node.params) > 6 { return nil; }
+    let body = _stmts_of2(fn_node.body);
+    if len(body) == 0 or len(body) > max_stmts { return nil; }
+    let pset = map{}; let pi = 0;
+    while pi < len(fn_node.params) { pset[_param_name(fn_node.params[pi])] = true; pi = pi + 1; }
+    let st = map{ count: 0, max_stmts: max_stmts, locals: map{} };
+    let res = _si_validate_block(body, pset, fn_node.name, st, true);
+    if not res.ok or not res.ret { return nil; }
+    return map{ params: fn_node.params, body: body, locals: st.locals, cost: st.count + len(fn_node.params) + 1 };
+}
+fn _si_subst_expr(node, ren) {
+    if not is_map(node) { return node; }
+    let k = try node.kind catch nil;
+    if k == "ident" { let r = try ren[node.name] catch nil; if r != nil { return map{ kind: "ident", name: r }; } return node; }
+    if k == "unary" { return map{ kind: "unary", op: node.op, operand: _si_subst_expr(node.operand, ren) }; }
+    if k == "binary" { return map{ kind: "binary", op: node.op, left: _si_subst_expr(node.left, ren), right: _si_subst_expr(node.right, ren) }; }
+    if k == "call" { let a = []; let i = 0; while i < len(node.args) { push(a, _si_subst_expr(node.args[i], ren)); i = i + 1; } return map{ kind: "call", func: node.func, args: a }; }
+    return node;
+}
+fn _si_lower_stmts(stmts, ren, ret_var, out) {
+    let i = 0; let n = len(stmts);
+    while i < n {
+        let s = stmts[i]; let k = s.kind;
+        if k == "let" or k == "const" {
+            let rn = try ren[s.name] catch s.name;
+            push(out, map{ kind: "let", name: rn, value: _si_subst_expr(s.value, ren) });
+        } elif k == "assign" {
+            let rn = try ren[s.name] catch s.name;
+            push(out, map{ kind: "expr_stmt", expr: map{ kind: "assign", name: rn, value: _si_subst_expr(s.value, ren) } });
+        } elif k == "expr_stmt" and (try s.expr.kind catch nil) == "assign" {
+            let rn = try ren[s.expr.name] catch s.expr.name;
+            push(out, map{ kind: "expr_stmt", expr: map{ kind: "assign", name: rn, value: _si_subst_expr(s.expr.value, ren) } });
+        } elif k == "return" {
+            push(out, map{ kind: "let", name: ret_var, value: _si_subst_expr(s.value, ren) });
+            return true;
+        } elif k == "if" {
+            let t_stmts = _stmts_of2(s.then);
+            let els = try s.else catch nil;
+            let t_out = [];
+            let t_ret = _si_lower_stmts(t_stmts, ren, ret_var, t_out);
+            if els != nil {
+                let e_out = [];
+                let e_ret = _si_lower_stmts(_stmts_of2(els), ren, ret_var, e_out);
+                push(out, map{ kind: "if", cond: _si_subst_expr(s.cond, ren),
+                    then: map{ kind: "block", stmts: t_out }, elifs: nil,
+                    else: map{ kind: "block", stmts: e_out } });
+                if t_ret and e_ret { return true; }
+            } elif t_ret {
+                let rest = []; let ri = i + 1;
+                while ri < n { push(rest, stmts[ri]); ri = ri + 1; }
+                let e_out = [];
+                _si_lower_stmts(rest, ren, ret_var, e_out);
+                push(out, map{ kind: "if", cond: _si_subst_expr(s.cond, ren),
+                    then: map{ kind: "block", stmts: t_out }, elifs: nil,
+                    else: map{ kind: "block", stmts: e_out } });
+                return true;
+            } else {
+                push(out, map{ kind: "if", cond: _si_subst_expr(s.cond, ren),
+                    then: map{ kind: "block", stmts: t_out }, elifs: nil, else: nil });
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+fn _expand_stmt_inline(entry, new_args, pfx, pre_stmts) {
+    let ren = map{};
+    let pi = 0;
+    while pi < len(entry.params) {
+        let pnm = _param_name(entry.params[pi]);
+        let rp = pfx + "p" + str(pi) + "_" + pnm;
+        ren[pnm] = rp;
+        push(pre_stmts, map{ kind: "let", name: rp, value: new_args[pi] });
+        pi = pi + 1;
+    }
+    let lks = map_keys(entry.locals); let li = 0;
+    while li < len(lks) {
+        let lnm = lks[li];
+        if not map_has(ren, lnm) { ren[lnm] = pfx + lnm; }
+        li = li + 1;
+    }
+    let ret_var = pfx + "ret";
+    _si_lower_stmts(entry.body, ren, ret_var, pre_stmts);
+    return map{ kind: "ident", name: ret_var };
+}
+fn _inline_stmt_expr(node, sinlines, self_name, shadowed, pre_stmts, state) {
+    if not is_map(node) { return node; }
+    let k = try node.kind catch nil;
+    if k == nil or k == "number" or k == "string" or k == "bool" or k == "nil" or k == "ident" or k == "fn_lit" { return node; }
+    if k == "unary" {
+        return map{ kind: "unary", op: node.op, operand: _inline_stmt_expr(node.operand, sinlines, self_name, shadowed, pre_stmts, state) };
+    }
+    if k == "binary" {
+        let l = _inline_stmt_expr(node.left, sinlines, self_name, shadowed, pre_stmts, state);
+        let r_pre = if node.op == "and" or node.op == "or" { nil } else { pre_stmts };
+        let r = _inline_stmt_expr(node.right, sinlines, self_name, shadowed, r_pre, state);
+        return map{ kind: "binary", op: node.op, left: l, right: r };
+    }
+    if k == "assign" {
+        return map{ kind: "assign", name: node.name, value: _inline_stmt_expr(node.value, sinlines, self_name, shadowed, pre_stmts, state) };
+    }
+    if k == "assign_to" {
+        return map{ kind: "assign_to",
+            target: _inline_stmt_expr(node.target, sinlines, self_name, shadowed, pre_stmts, state),
+            value: _inline_stmt_expr(node.value, sinlines, self_name, shadowed, pre_stmts, state) };
+    }
+    if k == "index" {
+        return map{ kind: "index",
+            obj: _inline_stmt_expr(node.obj, sinlines, self_name, shadowed, pre_stmts, state),
+            index: _inline_stmt_expr(node.index, sinlines, self_name, shadowed, pre_stmts, state) };
+    }
+    if k == "member" {
+        return map{ kind: "member", obj: _inline_stmt_expr(node.obj, sinlines, self_name, shadowed, pre_stmts, state), name: node.name };
+    }
+    if k == "array" {
+        let items = []; let i = 0;
+        while i < len(node.items) { push(items, _inline_stmt_expr(node.items[i], sinlines, self_name, shadowed, pre_stmts, state)); i = i + 1; }
+        return map{ kind: "array", items: items };
+    }
+    if k == "map" {
+        let ents = []; let i = 0;
+        while i < len(node.entries) { push(ents, map{ key: node.entries[i].key, value: _inline_stmt_expr(node.entries[i].value, sinlines, self_name, shadowed, pre_stmts, state) }); i = i + 1; }
+        return map{ kind: "map", entries: ents };
+    }
+    if k == "try" or k == "throw" or k == "if_expr" { return node; }
+    if k == "call" {
+        let new_args = []; let i = 0;
+        while i < len(node.args) { push(new_args, _inline_stmt_expr(node.args[i], sinlines, self_name, shadowed, pre_stmts, state)); i = i + 1; }
+        let fn_expr = _inline_stmt_expr(node.func, sinlines, self_name, shadowed, pre_stmts, state);
+        if pre_stmts != nil and fn_expr.kind == "ident" {
+            let cname = fn_expr.name;
+            if cname != self_name and not map_has(shadowed, cname) and map_has(sinlines, cname) {
+                let entry = sinlines[cname];
+                if len(new_args) == len(entry.params) and state.budget >= entry.cost {
+                    let id = state.id; state.id = id + 1;
+                    state.budget = state.budget - entry.cost;
+                    return _expand_stmt_inline(entry, new_args, "__si" + str(id) + "_", pre_stmts);
+                }
+            }
+        }
+        return map{ kind: "call", func: fn_expr, args: new_args };
+    }
+    return node;
+}
+fn _inline_stmt_stmts(stmts, sinlines, self_name, shadowed, state) {
+    let sh = _copy_bmap(shadowed);
+    let out = [];
+    let i = 0;
+    while i < len(stmts) {
+        let s = stmts[i]; let k = s.kind;
+        let pre = [];
+        if k == "let" or k == "const" {
+            let nv = _inline_stmt_expr(try s.value catch nil, sinlines, self_name, sh, pre, state);
+            let pi = 0; while pi < len(pre) { push(out, pre[pi]); pi = pi + 1; }
+            sh[s.name] = true;
+            push(out, map{ kind: k, name: s.name, value: nv });
+        } elif k == "assign" {
+            let nv = _inline_stmt_expr(try s.value catch nil, sinlines, self_name, sh, pre, state);
+            let pi = 0; while pi < len(pre) { push(out, pre[pi]); pi = pi + 1; }
+            push(out, map{ kind: "assign", name: s.name, value: nv });
+        } elif k == "expr_stmt" {
+            let ne = _inline_stmt_expr(s.expr, sinlines, self_name, sh, pre, state);
+            let pi = 0; while pi < len(pre) { push(out, pre[pi]); pi = pi + 1; }
+            push(out, map{ kind: "expr_stmt", expr: ne });
+        } elif k == "return" {
+            let rv = try s.value catch nil;
+            let nr = if rv != nil { _inline_stmt_expr(rv, sinlines, self_name, sh, pre, state) } else { nil };
+            let pi = 0; while pi < len(pre) { push(out, pre[pi]); pi = pi + 1; }
+            push(out, map{ kind: "return", value: nr });
+        } elif k == "print" {
+            let nv = _inline_stmt_expr(s.value, sinlines, self_name, sh, pre, state);
+            let pi = 0; while pi < len(pre) { push(out, pre[pi]); pi = pi + 1; }
+            push(out, map{ kind: "print", value: nv });
+        } elif k == "while" {
+            // Do NOT hoist out of `while` condition (must re-evaluate every iteration!).
+            push(out, map{ kind: "while", cond: s.cond,
+                body: map{ kind: "block", stmts: _inline_stmt_stmts(_stmts_of2(s.body), sinlines, self_name, sh, state) } });
+        } elif k == "if" {
+            let nc = _inline_stmt_expr(s.cond, sinlines, self_name, sh, pre, state);
+            let pi = 0; while pi < len(pre) { push(out, pre[pi]); pi = pi + 1; }
+            let new_elifs = nil; let el = try s.elifs catch nil;
+            if el != nil {
+                new_elifs = []; let ei = 0;
+                while ei < len(el) {
+                    push(new_elifs, map{ cond: el[ei].cond,
+                        body: map{ kind: "block", stmts: _inline_stmt_stmts(_stmts_of2(el[ei].body), sinlines, self_name, sh, state) } });
+                    ei = ei + 1;
+                }
+            }
+            let els = try s.else catch nil;
+            push(out, map{ kind: "if", cond: nc,
+                then: map{ kind: "block", stmts: _inline_stmt_stmts(_stmts_of2(s.then), sinlines, self_name, sh, state) },
+                elifs: new_elifs,
+                else: if els != nil { map{ kind: "block", stmts: _inline_stmt_stmts(_stmts_of2(els), sinlines, self_name, sh, state) } } else { nil } });
+        } elif k == "block" {
+            push(out, map{ kind: "block", stmts: _inline_stmt_stmts(_stmts_of2(s), sinlines, self_name, sh, state) });
+        } elif k == "for" {
+            let fsh = _copy_bmap(sh); fsh[s.name] = true;
+            push(out, map{ kind: "for", name: s.name, end: s.end,
+                body: map{ kind: "block", stmts: _inline_stmt_stmts(_stmts_of2(s.body), sinlines, self_name, fsh, state) } });
+        } elif k == "for_range" {
+            let fsh = _copy_bmap(sh); fsh[s.name] = true;
+            push(out, map{ kind: "for_range", name: s.name, start: s.start, end: s.end,
+                body: map{ kind: "block", stmts: _inline_stmt_stmts(_stmts_of2(s.body), sinlines, self_name, fsh, state) } });
+        } elif k == "for_in" {
+            let fsh = _copy_bmap(sh); fsh[s.name] = true;
+            push(out, map{ kind: "for_in", name: s.name, iter: s.iter,
+                body: map{ kind: "block", stmts: _inline_stmt_stmts(_stmts_of2(s.body), sinlines, self_name, fsh, state) } });
+        } elif k == "for_map" {
+            let fsh = _copy_bmap(sh); fsh[s.key] = true; fsh[s.val] = true;
+            push(out, map{ kind: "for_map", key: s.key, val: s.val, iter: s.iter,
+                body: map{ kind: "block", stmts: _inline_stmt_stmts(_stmts_of2(s.body), sinlines, self_name, fsh, state) } });
+        } else {
+            push(out, s);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+
 // >6 args (SysV): args 0-5 in rdi,rsi,rdx,rcx,r8,r9; args 6+ on the stack at [rsp,#8*(j-6)] at call time.
 // All n arg temps were pushed L→R, so arg j sits at [rsp + 8*(n-1-j)] before carving. Carve the outgoing
 // area below the temps, copy the stack args into place, load the 6 registers from the temps. The caller
@@ -2661,15 +3255,26 @@ fn _ge_rax(node0, code, slots, calls) {
                     return true;
                 }
             }
-            // unsigned division: dividend in rax, divisor in rcx → quotient in rax, remainder in rdx.
-            // (Kept out of the fast paths since div uses the fixed rdx:rax pair; uses rcx so rbx stays free.)
+            // Division: dividend in rax, divisor in rcx → quotient in rax, remainder in rdx.
+            // In checked mode (_ovf_state.on) with a nonzero constant divisor (!= -1), use signed `cqo; idiv rcx`
+            // so negative dividends like `-100 / 7 == -14` work cleanly without magic-div bypass!
             _ge_rax(node.left, code, slots, calls); push(code, 80);          // push left (dividend)
             _ge_rax(node.right, code, slots, calls);                         // rax = right (divisor)
             push(code, 72); push(code, 137); push(code, 193);              // mov rcx, rax
             push(code, 88);                                                 // pop rax (dividend)
-            push(code, 72); push(code, 49); push(code, 210);               // xor rdx, rdx
             _div0(code);                                                    // checked mode: trap div-by-zero (ud2) before the raw #DE
-            push(code, 72); push(code, 247); push(code, 241);              // div rcx
+            let use_signed_const_div = false;
+            if _ovf_state.on and node.right.kind == "number" {
+                let sdv = parse_number(node.right.value);
+                if sdv != 0 and sdv != (0 - 1) { use_signed_const_div = true; }
+            }
+            if use_signed_const_div {
+                push(code, 72); push(code, 153);                           // cqo (sign-extend rax -> rdx:rax)
+                push(code, 72); push(code, 247); push(code, 249);          // idiv rcx
+            } else {
+                push(code, 72); push(code, 49); push(code, 210);           // xor rdx, rdx
+                push(code, 72); push(code, 247); push(code, 241);          // div rcx
+            }
             if op == "%" { push(code, 72); push(code, 137); push(code, 208); }  // mov rax, rdx (remainder)
             return true;
         }
@@ -3563,7 +4168,10 @@ fn _try_emit_sys_or_ffi_call(node, code, slots, calls) {
        or (nm == "s4_bytes_fill" and na == 3) or (nm == "s4_bytes_fill_linear" and na == 4)
        or (nm == "s4_bytes_fill_lut4" and na == 3) or (nm == "s4_bytes_crc32_ieee" and na == 2)
        or (nm == "s4_bytes_crc32c" and na == 2) or (nm == "s4_nproc" and na == 0)
-       or (nm == "s4_parallel_for" and na == 5) {
+       or (nm == "s4_parallel_for" and na == 5)
+       or (nm == "s4_bytes_sobel3x3" and na == 3) or (nm == "s4_f64_layernorm_relu" and na == 5)
+       or (nm == "s4_i64_groupby_sum" and na == 5) or (nm == "s4_i64_radix_sort32" and na == 3)
+       or (nm == "s4_bytes_find_u8" and na == 3) {
         let ai = 0;
         while ai < na {
             _ge_rax(node.args[ai], code, slots, calls);
@@ -3910,8 +4518,29 @@ fn _analyze_xmm_locals(params, stmts, skip_names) {
         while si < len(sks) { info.bad[sks[si]] = true; si = si + 1; }
     }
     _xmm_scan_stmts(stmts, info);
+    // Scan hot loop-invariant compile-time FP64 constants (f64_from_i64(const), f64_div(a,b), f64_mul/add/sub/neg/sqrt).
+    let xconst_scores = map{};
+    let xconst_meta = map{};
+    _scan_loop_f64_consts_stmts(stmts, 0, xconst_scores, xconst_meta);
+    let cks = map_keys(xconst_scores);
     if not info.leaf {
-        return map{ xmmvars: map{}, sign_mask: false, abs_mask: false };
+        let sc_list = [];
+        let sc_seen = map{};
+        let sp = 0;
+        while sp < 12 and len(cks) > 0 {
+            let best = 0; let bi = 0 - 1; let j = 0;
+            while j < len(cks) {
+                let ck = cks[j];
+                if not map_has(sc_seen, ck) and xconst_scores[ck] > best { best = xconst_scores[ck]; bi = j; }
+                j = j + 1;
+            }
+            if bi < 0 { break; }
+            let ck = cks[bi];
+            sc_seen[ck] = true;
+            push(sc_list, map{ key: ck, bytes: xconst_meta[ck].bytes });
+            sp = sp + 1;
+        }
+        return map{ xmmvars: map{}, sign_mask: false, abs_mask: false, xmm_consts: map{}, xmm_const_list: [], xmm_stack_const_list: sc_list };
     }
     // Fixpoint propagation over `x = y` local copies
     let changed = true;
@@ -3933,7 +4562,7 @@ fn _analyze_xmm_locals(params, stmts, skip_names) {
             di = di + 1;
         }
     }
-    // Rank eligible f64-only locals by hotness (loop-weighted) and pin top 6 to xmm8..xmm13.
+    // Rank eligible f64-only locals by hotness (loop-weighted) and pin top 6..8 to xmm8..xmm15.
     let score = map{}; _score_stmts(stmts, 1, score);
     let dks = map_keys(info.decls);
     let cands = [];
@@ -3962,14 +4591,11 @@ fn _analyze_xmm_locals(params, stmts, skip_names) {
         xmmvars[cands[bi]] = avail_xmms[picked];
         picked = picked + 1;
     }
-    // Pin up to 2 hot loop-invariant f64_from_i64(int_const) literals into remaining free leaf XMM regs!
-    let xconst_scores = map{};
-    _scan_loop_f64_consts_stmts(stmts, 0, xconst_scores);
+    // Pin up to 4 hot loop-invariant FP64 constants into remaining free leaf XMM regs!
     let xmm_consts = map{};
     let xmm_const_list = [];
-    let cks = map_keys(xconst_scores);
     let cp = 0;
-    while cp < 2 and picked < len(avail_xmms) and len(cks) > 0 {
+    while cp < 4 and picked < len(avail_xmms) and len(cks) > 0 {
         let best = 0; let bi = 0 - 1; let j = 0;
         while j < len(cks) {
             let ck = cks[j];
@@ -3980,52 +4606,75 @@ fn _analyze_xmm_locals(params, stmts, skip_names) {
         let ck = cks[bi];
         let xreg = avail_xmms[picked];
         xmm_consts[ck] = xreg;
-        push(xmm_const_list, map{ reg: xreg, val: parse_number(ck) });
+        push(xmm_const_list, map{ reg: xreg, bytes: xconst_meta[ck].bytes });
         picked = picked + 1;
         cp = cp + 1;
     }
-    return map{ xmmvars: xmmvars, sign_mask: info.uses_neg, abs_mask: info.uses_abs, xmm_consts: xmm_consts, xmm_const_list: xmm_const_list };
+    // Hoist up to 12 additional hot loop-invariant FP64 constants into prologue stack slots `[rbp+disp]`!
+    let xmm_stack_const_list = [];
+    let sc_seen2 = map{};
+    let sp2 = 0;
+    while sp2 < 12 and len(cks) > 0 {
+        let best = 0; let bi = 0 - 1; let j = 0;
+        while j < len(cks) {
+            let ck = cks[j];
+            if not map_has(xmm_consts, ck) and not map_has(sc_seen2, ck) and xconst_scores[ck] > best { best = xconst_scores[ck]; bi = j; }
+            j = j + 1;
+        }
+        if bi < 0 { break; }
+        let ck = cks[bi];
+        sc_seen2[ck] = true;
+        push(xmm_stack_const_list, map{ key: ck, bytes: xconst_meta[ck].bytes });
+        sp2 = sp2 + 1;
+    }
+    return map{
+        xmmvars: xmmvars, sign_mask: info.uses_neg, abs_mask: info.uses_abs,
+        xmm_consts: xmm_consts, xmm_const_list: xmm_const_list, xmm_stack_const_list: xmm_stack_const_list
+    };
 }
-fn _scan_loop_f64_consts_expr(node, w, out) {
+fn _scan_loop_f64_consts_expr(node, w, out, meta) {
     if not is_map(node) { return; }
     let k = try node.kind catch nil;
     if k == nil { return; }
-    if k == "unary" { _scan_loop_f64_consts_expr(node.operand, w, out); return; }
-    if k == "binary" { _scan_loop_f64_consts_expr(node.left, w, out); _scan_loop_f64_consts_expr(node.right, w, out); return; }
-    if k == "assign" { _scan_loop_f64_consts_expr(node.value, w, out); return; }
+    if k == "unary" { _scan_loop_f64_consts_expr(node.operand, w, out, meta); return; }
+    if k == "binary" { _scan_loop_f64_consts_expr(node.left, w, out, meta); _scan_loop_f64_consts_expr(node.right, w, out, meta); return; }
+    if k == "assign" { _scan_loop_f64_consts_expr(node.value, w, out, meta); return; }
     if k == "call" {
-        if w > 0 and (try node.func.kind catch nil) == "ident" and node.func.name == "f64_from_i64" and len(node.args) == 1 {
-            let a0 = _fold(node.args[0]);
-            if a0.kind == "number" {
-                let v = parse_number(a0.value);
-                if v != 0 and v >= 0 - 2147483648 and v <= 2147483647 {
-                    let ks = str(v);
-                    out[ks] = (try out[ks] catch 0) + w;
+        if w > 0 {
+            let cf = _const_f64_eval(node);
+            if cf != nil {
+                if not cf.is_pos_zero {
+                    out[cf.key] = (try out[cf.key] catch 0) + w;
+                    meta[cf.key] = cf;
                 }
+                return;
             }
-            return;
         }
-        let i = 0; while i < len(node.args) { _scan_loop_f64_consts_expr(node.args[i], w, out); i = i + 1; }
+        let i = 0; while i < len(node.args) { _scan_loop_f64_consts_expr(node.args[i], w, out, meta); i = i + 1; }
     }
 }
-fn _scan_loop_f64_consts_stmts(stmts, w, out) {
+fn _scan_loop_f64_consts_stmts(stmts, w, out, meta) {
     let i = 0;
     while i < len(stmts) {
         let s = stmts[i]; let k = s.kind;
-        if k == "let" or k == "const" or k == "assign" or k == "return" { _scan_loop_f64_consts_expr(try s.value catch nil, w, out); }
-        elif k == "expr_stmt" { _scan_loop_f64_consts_expr(s.expr, w, out); }
+        if k == "let" or k == "const" or k == "assign" or k == "return" { _scan_loop_f64_consts_expr(try s.value catch nil, w, out, meta); }
+        elif k == "expr_stmt" { _scan_loop_f64_consts_expr(s.expr, w, out, meta); }
         elif k == "while" {
             let nw = if w == 0 { 1 } else { w * 32 };
-            _scan_loop_f64_consts_expr(s.cond, nw, out);
-            _scan_loop_f64_consts_stmts(_stmts_of2(s.body), nw, out);
+            _scan_loop_f64_consts_expr(s.cond, nw, out, meta);
+            _scan_loop_f64_consts_stmts(_stmts_of2(s.body), nw, out, meta);
+        }
+        elif k == "for" or k == "for_range" or k == "for_in" or k == "for_map" {
+            let nw = if w == 0 { 1 } else { w * 32 };
+            _scan_loop_f64_consts_stmts(_stmts_of2(s.body), nw, out, meta);
         }
         elif k == "if" {
-            _scan_loop_f64_consts_expr(s.cond, w, out);
-            _scan_loop_f64_consts_stmts(_stmts_of2(s.then), w, out);
-            let el = try s.elifs catch nil; if el != nil { let z = 0; while z < len(el) { _scan_loop_f64_consts_expr(el[z].cond, w, out); _scan_loop_f64_consts_stmts(_stmts_of2(el[z].body), w, out); z = z + 1; } }
-            let e = try s.else catch nil; if e != nil { _scan_loop_f64_consts_stmts(_stmts_of2(e), w, out); }
+            _scan_loop_f64_consts_expr(s.cond, w, out, meta);
+            _scan_loop_f64_consts_stmts(_stmts_of2(s.then), w, out, meta);
+            let el = try s.elifs catch nil; if el != nil { let z = 0; while z < len(el) { _scan_loop_f64_consts_expr(el[z].cond, w, out, meta); _scan_loop_f64_consts_stmts(_stmts_of2(el[z].body), w, out, meta); z = z + 1; } }
+            let e = try s.else catch nil; if e != nil { _scan_loop_f64_consts_stmts(_stmts_of2(e), w, out, meta); }
         }
-        elif k == "block" { _scan_loop_f64_consts_stmts(_stmts_of2(s), w, out); }
+        elif k == "block" { _scan_loop_f64_consts_stmts(_stmts_of2(s), w, out, meta); }
         i = i + 1;
     }
 }
@@ -4309,6 +4958,10 @@ fn _emit_pop_xmm(code, d) {
     push(code, 242); _emit_xmm_rex(code, d >= 8, false); push(code, 15); push(code, 16); push(code, 4 + _xmm_lo(d) * 8); push(code, 36);
     push(code, 72); push(code, 131); push(code, 196); push(code, 8);     // add rsp, 8
 }
+fn _emit_movabs_rax_bytes8(code, bs) {
+    push(code, 72); push(code, 184);
+    let bi = 0; while bi < 8 { push(code, bs[bi]); bi = bi + 1; }
+}
 fn _emit_xmm_masks_init(code, slots) {
     if try slots.xmm_sign_mask catch false {
         push(code, 72); push(code, 184);
@@ -4327,12 +4980,25 @@ fn _emit_xmm_masks_init(code, slots) {
         let i = 0;
         while i < len(xcl) {
             let ent = xcl[i];
-            let v = ent.val;
-            if v >= 0 and v < 4294967296 { push(code, 184); _elf.le(code, v, 4); }
-            else { push(code, 72); push(code, 184); _elf.le(code, v, 8); }
-            _emit_cvtsi2sd_xmm_rax(code, ent.reg);
+            _emit_movabs_rax_bytes8(code, ent.bytes);
+            _emit_movq_xmm_rax(code, ent.reg);
             i = i + 1;
         }
+    }
+    let xscl = try slots.xmm_stack_const_list catch nil;
+    if xscl != nil and len(xscl) > 0 and not (try slots.uses_gc catch false) {
+        let scm = map{};
+        let i = 0;
+        while i < len(xscl) {
+            let ent = xscl[i];
+            let sl = _slot_of(slots, "__f64c_" + ent.key);
+            let disp = _slot_disp(sl);
+            scm[ent.key] = disp;
+            _emit_movabs_rax_bytes8(code, ent.bytes);
+            push(code, 72); push(code, 137); _emit_disp_rbp_modrm(code, 0, disp); // mov [rbp+disp], rax
+            i = i + 1;
+        }
+        slots.xmm_stack_consts = scm;
     }
 }
 fn _f64_bin_opc(nm) {
@@ -4345,20 +5011,35 @@ fn _f64_bin_opc(nm) {
     return 0;
 }
 // Apply `xmm<dst> = xmm<dst> <op> rhs` (with lhs already in xmm<dst>). Direct register-to-register for pinned
-// xmm8..xmm13 locals; direct `[rbp+disp]` for stack locals; xmm0 scratch when dst>=8; xmm<dst+1> when dst<6.
+// xmm8..xmm15 locals/consts; direct `[rbp+disp]` for stack locals/hoisted FP64 consts; xmm0/xmm<dst+1> scratch.
 fn _emit_f64_rhs_apply(opc, rhs0, dst, code, slots, calls) {
     let rhs = _fold(rhs0);
     if rhs.kind == "ident" {
         let rx = _xmm_of(slots, rhs.name);
         if rx >= 0 { _emit_sse2_rr(code, opc, dst, rx); return true; }
     }
-    if rhs.kind == "call" and rhs.func.kind == "ident" and rhs.func.name == "s4_f64_get" and len(rhs.args) == 2 {
-        let rp0 = _fold(rhs.args[0]); let ridx0 = _fold(rhs.args[1]);
-        let rpri = if rp0.kind == "ident" and not _is_cap_or_boxed(rp0.name, slots) { _reg_of(slots, rp0.name) } else { 0 - 1 };
-        let ridm = _match_reg_disp8(ridx0, slots, 8);
-        if rpri >= 0 and ridm != nil {
-            _emit_sse2_sib8_disp(code, opc, dst, _reg_hw(rpri), _reg_hw(ridm.ri), ridm.disp); // <op>sd xmm<dst>, [r_p + r_idx*8 + disp8] (1 insn!)
-            return true;
+    if rhs.kind == "call" and rhs.func.kind == "ident" {
+        let cf = _const_f64_eval(rhs);
+        if cf != nil and not cf.is_pos_zero {
+            let xcm = try slots.xmm_consts catch nil;
+            if xcm != nil {
+                let cxr = try xcm[cf.key] catch nil;
+                if cxr != nil { _emit_sse2_rr(code, opc, dst, cxr); return true; }
+            }
+            let xsm = try slots.xmm_stack_consts catch nil;
+            if xsm != nil {
+                let cdisp = try xsm[cf.key] catch nil;
+                if cdisp != nil { _emit_sse2_rm_rbp(code, opc, dst, cdisp); return true; }
+            }
+        }
+        if rhs.func.name == "s4_f64_get" and len(rhs.args) == 2 {
+            let rp0 = _fold(rhs.args[0]); let ridx0 = _fold(rhs.args[1]);
+            let rpri = if rp0.kind == "ident" and not _is_cap_or_boxed(rp0.name, slots) { _reg_of(slots, rp0.name) } else { 0 - 1 };
+            let ridm = _match_reg_disp8(ridx0, slots, 8);
+            if rpri >= 0 and ridm != nil {
+                _emit_sse2_sib8_disp(code, opc, dst, _reg_hw(rpri), _reg_hw(ridm.ri), ridm.disp); // <op>sd xmm<dst>, [r_p + r_idx*8 + disp8] (1 insn!)
+                return true;
+            }
         }
     }
     let rdisp = _local_stack_slot_disp(rhs, slots);
@@ -4405,6 +5086,33 @@ fn _emit_f64_to_xmm(node0, dst, code, slots, calls) {
         return true;
     }
     if k == "call" and node.func.kind == "ident" {
+        // Compile-time IEEE-754 f64 constant folding & LICM lookup (0-cycle xorpd for +0.0, XMM reg, or [rbp+disp])!
+        let cf = _const_f64_eval(node);
+        if cf != nil {
+            if cf.is_pos_zero {
+                _emit_xorpd_rr(code, dst, dst);                          // 0-cycle FP64 zero idiom (`66 0F 57`)
+                return true;
+            }
+            let xcm = try slots.xmm_consts catch nil;
+            if xcm != nil {
+                let cxr = try xcm[cf.key] catch nil;
+                if cxr != nil {
+                    _emit_movapd_rr(code, dst, cxr);                     // 0-cycle movapd from hoisted leaf XMM const!
+                    return true;
+                }
+            }
+            let xsm = try slots.xmm_stack_consts catch nil;
+            if xsm != nil {
+                let cdisp = try xsm[cf.key] catch nil;
+                if cdisp != nil {
+                    _emit_movsd_xmm_rbp(code, dst, cdisp);               // 1-insn L1-hit load from prologue stack const!
+                    return true;
+                }
+            }
+            _emit_movabs_rax_bytes8(code, cf.bytes);                     // cold constant: direct bit pattern (no cvtsi2sd/divsd!)
+            _emit_movq_xmm_rax(code, dst);
+            return true;
+        }
         let nm = node.func.name;
         let na = len(node.args);
         if nm == "s4_f64_get" and na == 2 {
@@ -4437,21 +5145,6 @@ fn _emit_f64_to_xmm(node0, dst, code, slots, calls) {
         }
         if nm == "f64_from_i64" and na == 1 {
             let a0 = _fold(node.args[0]);
-            if a0.kind == "number" {
-                let nv = parse_number(a0.value);
-                if nv == 0 {
-                    _emit_xorps_self(code, dst);                            // +0.0 in 1 zero-latency op
-                    return true;
-                }
-                let xcm = try slots.xmm_consts catch nil;
-                if xcm != nil {
-                    let xr = try xcm[str(nv)] catch nil;
-                    if xr != nil {
-                        _emit_movapd_rr(code, dst, xr);                     // 0-cycle movapd from hoisted leaf XMM const!
-                        return true;
-                    }
-                }
-            }
             if a0.kind == "ident" and not _is_cap_or_boxed(a0.name, slots) {
                 let ri = _reg_of(slots, a0.name);
                 if ri >= 0 { _emit_cvtsi2sd_xmm_r12plus(code, dst, ri); return true; }
@@ -4536,16 +5229,50 @@ fn _emit_f64_cmp_flags(nm, a_node, b_node, code, slots, calls) {
     let swap = (nm == "f64_lt" or nm == "f64_le");
     let ra = if a.kind == "ident" { _xmm_of(slots, a.name) } else { 0 - 1 };
     let rb = if b.kind == "ident" { _xmm_of(slots, b.name) } else { 0 - 1 };
+    if ra < 0 and a.kind == "call" {
+        let cfa = _const_f64_eval(a);
+        if cfa != nil {
+            let xcm = try slots.xmm_consts catch nil;
+            if xcm != nil { let rx = try xcm[cfa.key] catch nil; if rx != nil { ra = rx; } }
+        }
+    }
+    if rb < 0 and b.kind == "call" {
+        let cfb = _const_f64_eval(b);
+        if cfb != nil {
+            let xcm = try slots.xmm_consts catch nil;
+            if xcm != nil { let rx = try xcm[cfb.key] catch nil; if rx != nil { rb = rx; } }
+        }
+    }
     if ra >= 0 and rb >= 0 {
         if swap { _emit_ucomisd_rr(code, rb, ra); } else { _emit_ucomisd_rr(code, ra, rb); }
         return;
     }
     if ra >= 0 and not _has_non_f64_call(b) {
+        if not swap {
+            let cfb2 = _const_f64_eval(b);
+            if cfb2 != nil {
+                let xsm = try slots.xmm_stack_consts catch nil;
+                if xsm != nil {
+                    let cd = try xsm[cfb2.key] catch nil;
+                    if cd != nil { _emit_ucomisd_rm_rbp(code, ra, cd); return; }
+                }
+            }
+        }
         _emit_f64_to_xmm(b, 0, code, slots, calls);
         if swap { _emit_ucomisd_rr(code, 0, ra); } else { _emit_ucomisd_rr(code, ra, 0); }
         return;
     }
     if rb >= 0 and not _has_non_f64_call(a) {
+        if swap {
+            let cfa2 = _const_f64_eval(a);
+            if cfa2 != nil {
+                let xsm = try slots.xmm_stack_consts catch nil;
+                if xsm != nil {
+                    let cd = try xsm[cfa2.key] catch nil;
+                    if cd != nil { _emit_ucomisd_rm_rbp(code, rb, cd); return; }
+                }
+            }
+        }
         _emit_f64_to_xmm(a, 0, code, slots, calls);
         if swap { _emit_ucomisd_rr(code, rb, 0); } else { _emit_ucomisd_rr(code, 0, rb); }
         return;
@@ -7816,6 +8543,7 @@ fn _build_fslots(params, body, ctx, strinfo, caps) {
     let fxmm_abs = false;
     let fxmm_consts = map{};
     let fxmm_const_list = [];
+    let fxmm_stack_const_list = [];
     if not has_gtry and len(caps) == 0 {
         let xmi = _analyze_xmm_locals(params, body, boxed);
         fxmmvars = xmi.xmmvars;
@@ -7823,6 +8551,7 @@ fn _build_fslots(params, body, ctx, strinfo, caps) {
         fxmm_abs = xmi.abs_mask;
         fxmm_consts = try xmi.xmm_consts catch map{};
         fxmm_const_list = try xmi.xmm_const_list catch [];
+        fxmm_stack_const_list = try xmi.xmm_stack_const_list catch [];
     }
     let fregvars = map{};
     let fconst64_regs = map{};
@@ -7915,6 +8644,7 @@ fn _build_fslots(params, body, ctx, strinfo, caps) {
         names: map{}, n: 0, inlines: ctx.inlines, strings: ctx.strings, regvars: fregvars,
         xmmvars: fxmmvars, xmm_sign_mask: fxmm_sign, xmm_abs_mask: fxmm_abs,
         xmm_consts: fxmm_consts, xmm_const_list: fxmm_const_list,
+        xmm_stack_consts: map{}, xmm_stack_const_list: fxmm_stack_const_list,
         const64_regs: fconst64_regs, const64_list: fconst64_list,
         uses_tmp: _stmts_use_tmp(body), tmpd: 0, keyids: ctx.keyids, funlits: ctx.funlits,
         strvars: map{}, ranges: map{}, fnstr: try ctx.fnstr catch map{}, loops: [], try_stack: [],
@@ -7923,6 +8653,7 @@ fn _build_fslots(params, body, ctx, strinfo, caps) {
         litbase: try ctx.litbase catch 0, boxed: boxed,
         boxcaps: if strinfo != nil { try strinfo.boxcaps catch map{} } else { map{} },
         uses_exc: try ctx.uses_exc catch false,
+        uses_gc: try ctx.uses_gc catch false,
         exc_top_addr: try ctx.exc_top_addr catch 0,
         exc_val_addr: try ctx.exc_val_addr catch 0,
         arena_base_addr: try ctx.arena_base_addr catch 0,
@@ -11298,6 +12029,623 @@ fn _emit_rt_s4_parallel_for(code) {
     return off;
 }
 
+// ── v6.0.0 Direct 256-bit AVX2+FMA / Register-Pipelined 0-Libc Hardware Kernels ──
+fn _avx_vpmovzxbw_ld(code, d, base_hw, disp8) {
+    let b1 = 194 + (1 - _reg_ext(base_hw)) * 32;                             // C4 E2/C2 7D 30
+    push(code, 196); push(code, b1); push(code, 125); push(code, 48);
+    _avx_mem_modrm(code, d, base_hw, disp8);
+}
+fn _avx_vpaddw(code, d, s1, s2) { push(code, 197); push(code, 133 + (15 - s1) * 8); push(code, 253); push(code, 192 + d * 8 + s2); }
+fn _avx_vpsubw(code, d, s1, s2) { push(code, 197); push(code, 133 + (15 - s1) * 8); push(code, 249); push(code, 192 + d * 8 + s2); }
+fn _avx_vpabsw(code, d, s)      { push(code, 196); push(code, 226); push(code, 125); push(code, 29); push(code, 192 + d * 8 + s); }
+fn _avx_vpmaddwd(code, d, s1, s2) { push(code, 197); push(code, 133 + (15 - s1) * 8); push(code, 245); push(code, 192 + d * 8 + s2); }
+fn _avx_vpaddd(code, d, s1, s2) { push(code, 197); push(code, 133 + (15 - s1) * 8); push(code, 254); push(code, 192 + d * 8 + s2); }
+fn _avx_vmaxpd_rr(code, d, s1, s2) { push(code, 197); push(code, 133 + (15 - s1) * 8); push(code, 95); push(code, 192 + d * 8 + s2); }
+fn _avx_vaddsd_rr(code, d, s1, s2) { push(code, 197); push(code, 131 + (15 - s1) * 8); push(code, 88); push(code, 192 + d * 8 + s2); }
+fn _avx_vsubsd_rr(code, d, s1, s2) { push(code, 197); push(code, 131 + (15 - s1) * 8); push(code, 92); push(code, 192 + d * 8 + s2); }
+fn _avx_vmulsd_rr(code, d, s1, s2) { push(code, 197); push(code, 131 + (15 - s1) * 8); push(code, 89); push(code, 192 + d * 8 + s2); }
+fn _avx_vdivsd_rr(code, d, s1, s2) { push(code, 197); push(code, 131 + (15 - s1) * 8); push(code, 94); push(code, 192 + d * 8 + s2); }
+fn _avx_vmaxsd_rr(code, d, s1, s2) { push(code, 197); push(code, 131 + (15 - s1) * 8); push(code, 95); push(code, 192 + d * 8 + s2); }
+fn _avx_vsqrtsd_rr(code, d, s1, s2) { push(code, 197); push(code, 131 + (15 - s1) * 8); push(code, 81); push(code, 192 + d * 8 + s2); }
+fn _avx_vmovsd_ld_disp(code, d, base_hw, disp8) { push(code, 197); push(code, 251); push(code, 16); _avx_mem_modrm(code, d, base_hw, disp8); }
+fn _avx_vmovsd_st_disp(code, base_hw, disp8, s) { push(code, 197); push(code, 251); push(code, 17); _avx_mem_modrm(code, s, base_hw, disp8); }
+fn _avx_hsum_ymm0_keep(code) {
+    push(code, 196); push(code, 227); push(code, 125); push(code, 25); push(code, 193); push(code, 1); // vextractf128 xmm1, ymm0, 1
+    push(code, 197); push(code, 249); push(code, 88); push(code, 193);                                 // vaddpd xmm0, xmm0, xmm1
+    push(code, 197); push(code, 249); push(code, 21); push(code, 200);                                 // vunpckhpd xmm1, xmm0, xmm0
+    push(code, 197); push(code, 251); push(code, 88); push(code, 193);                                 // vaddsd xmm0, xmm0, xmm1
+}
+
+// 1. s4_bytes_sobel3x3(rdi=img_ptr, rsi=rows, rdx=cols) -> rax (i64 sum of |gx|+|gy|).
+// 256-bit AVX2 processing 16 pixels/iteration (vpmovzxbw + vpaddw/vpsubw + vpabsw + vpmaddwd) w/ CPUID+XGETBV guard & scalar fallback!
+fn _emit_rt_s4_bytes_sobel3x3(code, calls) {
+    let off = len(code);
+    push(code, 72); push(code, 133); push(code, 255);                        // test rdi, rdi
+    push(code, 15); push(code, 132); let jr0 = len(code); _elf.le(code, 0, 4);
+    push(code, 72); push(code, 131); push(code, 254); push(code, 3);         // cmp rsi, 3
+    push(code, 15); push(code, 140); let jr1 = len(code); _elf.le(code, 0, 4);
+    push(code, 72); push(code, 131); push(code, 250); push(code, 3);         // cmp rdx, 3
+    push(code, 15); push(code, 140); let jr2 = len(code); _elf.le(code, 0, 4);
+    push(code, 83); push(code, 65); push(code, 84); push(code, 65); push(code, 85); push(code, 65); push(code, 86); // push rbx, r12, r13, r14
+    push(code, 82);                                                          // push rdx (save cols; 16B stack align!)
+    push(code, 232); let ca = len(code); _elf.le(code, 0, 4);
+    push(calls, map{ at: ca, name: "__pb_has_avx2_fma" });
+    push(code, 90);                                                          // pop rdx (cols)
+    push(code, 65); push(code, 137); push(code, 198);                        // mov r14d, eax (has_avx2)
+    push(code, 69); push(code, 49); push(code, 228);                         // xor r12d, r12d (total = 0)
+    push(code, 76); push(code, 141); push(code, 110); push(code, 254);       // lea r13, [rsi - 2] (inner_rows)
+    push(code, 72); push(code, 141); push(code, 90); push(code, 254);        // lea rbx, [rdx - 2] (inner_cols)
+    push(code, 73); push(code, 137); push(code, 251);                        // mov r11, rdi (rp = img_ptr)
+    push(code, 69); push(code, 133); push(code, 246);                        // test r14d, r14d
+    push(code, 116); push(code, 9);                                          // jz +9 (skip ymm6 init)
+    push(code, 197); push(code, 205); push(code, 117); push(code, 246);      // vpcmpeqw ymm6, ymm6, ymm6
+    push(code, 197); push(code, 205); push(code, 113); push(code, 214); push(code, 15); // vpsrlw ymm6, ymm6, 15 (all 1i16)
+    // .row_lp:
+    let row_lp = len(code);
+    push(code, 77); push(code, 137); push(code, 216);                        // mov r8, r11 (rp)
+    push(code, 77); push(code, 141); push(code, 12); push(code, 16);         // lea r9, [r8 + rdx] (rc)
+    push(code, 77); push(code, 141); push(code, 20); push(code, 17);         // lea r10, [r9 + rdx] (rn)
+    push(code, 72); push(code, 137); push(code, 217);                        // mov rcx, rbx (inner_cols)
+    push(code, 69); push(code, 133); push(code, 246);                        // test r14d, r14d
+    push(code, 15); push(code, 132); let jsc_fb = len(code); _elf.le(code, 0, 4);
+    push(code, 197); push(code, 197); push(code, 239); push(code, 255);      // vpxor ymm7, ymm7, ymm7
+    let avx_lp = len(code);
+    push(code, 72); push(code, 131); push(code, 249); push(code, 16);        // cmp rcx, 16
+    push(code, 15); push(code, 130); let javx_done = len(code); _elf.le(code, 0, 4);
+    _avx_vpmovzxbw_ld(code, 0, 8, 0);                                        // ymm0 = tl [r8]
+    _avx_vpmovzxbw_ld(code, 1, 8, 2);                                        // ymm1 = tr [r8+2]
+    _avx_vpmovzxbw_ld(code, 2, 10, 0);                                       // ymm2 = bl [r10]
+    _avx_vpmovzxbw_ld(code, 3, 10, 2);                                       // ymm3 = br [r10+2]
+    _avx_vpaddw(code, 4, 1, 3);                                              // ymm4 = tr + br
+    _avx_vpaddw(code, 5, 0, 2);                                              // ymm5 = tl + bl
+    _avx_vpsubw(code, 4, 4, 5);                                              // ymm4 = (tr+br)-(tl+bl)
+    _avx_vpaddw(code, 2, 2, 3);                                              // ymm2 = bl + br
+    _avx_vpaddw(code, 0, 0, 1);                                              // ymm0 = tl + tr
+    _avx_vpsubw(code, 2, 2, 0);                                              // ymm2 = (bl+br)-(tl+tr)
+    _avx_vpmovzxbw_ld(code, 0, 9, 0);                                        // ymm0 = ml [r9]
+    _avx_vpmovzxbw_ld(code, 1, 9, 2);                                        // ymm1 = mr [r9+2]
+    _avx_vpsubw(code, 1, 1, 0);                                              // ymm1 = mr - ml
+    _avx_vpaddw(code, 1, 1, 1);                                              // ymm1 = 2*(mr - ml)
+    _avx_vpaddw(code, 4, 4, 1);                                              // ymm4 = gx
+    _avx_vpmovzxbw_ld(code, 0, 8, 1);                                        // ymm0 = tc [r8+1]
+    _avx_vpmovzxbw_ld(code, 3, 10, 1);                                       // ymm3 = bc [r10+1]
+    _avx_vpsubw(code, 3, 3, 0);                                              // ymm3 = bc - tc
+    _avx_vpaddw(code, 3, 3, 3);                                              // ymm3 = 2*(bc - tc)
+    _avx_vpaddw(code, 2, 2, 3);                                              // ymm2 = gy
+    _avx_vpabsw(code, 4, 4);                                                 // |gx|
+    _avx_vpabsw(code, 2, 2);                                                 // |gy|
+    _avx_vpaddw(code, 4, 4, 2);                                              // |gx| + |gy| (16 x i16)
+    _avx_vpmaddwd(code, 4, 4, 6);                                            // 8 x i32 partial sums
+    _avx_vpaddd(code, 7, 7, 4);                                              // accumulate row sum in ymm7
+    push(code, 73); push(code, 131); push(code, 192); push(code, 16);        // add r8, 16
+    push(code, 73); push(code, 131); push(code, 193); push(code, 16);        // add r9, 16
+    push(code, 73); push(code, 131); push(code, 194); push(code, 16);        // add r10, 16
+    push(code, 72); push(code, 131); push(code, 233); push(code, 16);        // sub rcx, 16
+    push(code, 233); let jb_avx = len(code); _elf.le(code, 0, 4); _patch32(code, jb_avx, avx_lp - (jb_avx + 4));
+    _patch32(code, javx_done, len(code) - (javx_done + 4));
+    // Horizontal reduce ymm7 (8 x u32) -> eax -> r12 += rax
+    push(code, 196); push(code, 227); push(code, 125); push(code, 57); push(code, 248); push(code, 1); // vextracti128 xmm0, ymm7, 1
+    push(code, 197); push(code, 193); push(code, 254); push(code, 248);      // vpaddd xmm7, xmm7, xmm0
+    push(code, 197); push(code, 249); push(code, 115); push(code, 223); push(code, 8); // vpsrldq xmm0, xmm7, 8
+    push(code, 197); push(code, 193); push(code, 254); push(code, 248);      // vpaddd xmm7, xmm7, xmm0
+    push(code, 197); push(code, 249); push(code, 115); push(code, 223); push(code, 4); // vpsrldq xmm0, xmm7, 4
+    push(code, 197); push(code, 193); push(code, 254); push(code, 248);      // vpaddd xmm7, xmm7, xmm0
+    push(code, 197); push(code, 249); push(code, 126); push(code, 248);      // vmovd eax, xmm7
+    push(code, 73); push(code, 1); push(code, 196);                          // add r12, rax
+    // .sc_col (tail 0..15 & non-AVX2 fallback):
+    _patch32(code, jsc_fb, len(code) - (jsc_fb + 4));
+    let sc_lp = len(code);
+    push(code, 72); push(code, 133); push(code, 201);                        // test rcx, rcx
+    push(code, 15); push(code, 134); let jsc_done = len(code); _elf.le(code, 0, 4);
+    push(code, 65); push(code, 15); push(code, 182); push(code, 64); push(code, 2);   // movzx eax, byte [r8+2] (tr)
+    push(code, 65); push(code, 15); push(code, 182); push(code, 113); push(code, 2);  // movzx esi, byte [r9+2] (mr)
+    push(code, 141); push(code, 4); push(code, 112);                                  // lea eax, [rax+rsi*2]
+    push(code, 65); push(code, 15); push(code, 182); push(code, 114); push(code, 2);  // movzx esi, byte [r10+2] (br)
+    push(code, 1); push(code, 240);                                                   // add eax, esi
+    push(code, 137); push(code, 247);                                                 // mov edi, esi (gy = br)
+    push(code, 65); push(code, 15); push(code, 182); push(code, 48);                  // movzx esi, byte [r8] (tl)
+    push(code, 41); push(code, 240);                                                  // sub eax, esi
+    push(code, 41); push(code, 247);                                                  // sub edi, esi
+    push(code, 65); push(code, 15); push(code, 182); push(code, 49);                  // movzx esi, byte [r9] (ml)
+    push(code, 209); push(code, 230);                                                 // shl esi, 1
+    push(code, 41); push(code, 240);                                                  // sub eax, esi
+    push(code, 65); push(code, 15); push(code, 182); push(code, 50);                  // movzx esi, byte [r10] (bl)
+    push(code, 41); push(code, 240);                                                  // sub eax, esi (eax = gx)
+    push(code, 1); push(code, 247);                                                   // add edi, esi
+    push(code, 65); push(code, 15); push(code, 182); push(code, 114); push(code, 1);  // movzx esi, byte [r10+1] (bc)
+    push(code, 141); push(code, 60); push(code, 119);                                 // lea edi, [rdi+rsi*2]
+    push(code, 65); push(code, 15); push(code, 182); push(code, 112); push(code, 1);  // movzx esi, byte [r8+1] (tc)
+    push(code, 209); push(code, 230);                                                 // shl esi, 1
+    push(code, 41); push(code, 247);                                                  // sub edi, esi
+    push(code, 65); push(code, 15); push(code, 182); push(code, 112); push(code, 2);  // movzx esi, byte [r8+2] (tr)
+    push(code, 41); push(code, 247);                                                  // sub edi, esi (edi = gy)
+    push(code, 137); push(code, 198); push(code, 193); push(code, 254); push(code, 31); push(code, 49); push(code, 240); push(code, 41); push(code, 240); // |gx|
+    push(code, 137); push(code, 254); push(code, 193); push(code, 254); push(code, 31); push(code, 49); push(code, 247); push(code, 41); push(code, 247); // |gy|
+    push(code, 1); push(code, 248);                                                   // add eax, edi (zero-extends to rax)
+    push(code, 73); push(code, 1); push(code, 196);                                   // add r12, rax
+    push(code, 73); push(code, 255); push(code, 192);                                 // inc r8
+    push(code, 73); push(code, 255); push(code, 193);                                 // inc r9
+    push(code, 73); push(code, 255); push(code, 194);                                 // inc r10
+    push(code, 72); push(code, 255); push(code, 201);                                 // dec rcx
+    push(code, 233); let jb_sc = len(code); _elf.le(code, 0, 4); _patch32(code, jb_sc, sc_lp - (jb_sc + 4));
+    _patch32(code, jsc_done, len(code) - (jsc_done + 4));
+    push(code, 73); push(code, 1); push(code, 211);                          // add r11, rdx (next row)
+    push(code, 73); push(code, 255); push(code, 205);                        // dec r13
+    push(code, 15); push(code, 133); let jb_row = len(code); _elf.le(code, 0, 4); _patch32(code, jb_row, row_lp - (jb_row + 4));
+    push(code, 69); push(code, 133); push(code, 246);                        // test r14d, r14d
+    push(code, 116); push(code, 3);                                          // jz +3
+    _avx_vzeroupper(code);
+    push(code, 76); push(code, 137); push(code, 224);                        // mov rax, r12
+    push(code, 65); push(code, 94); push(code, 65); push(code, 93); push(code, 65); push(code, 92); push(code, 91); // pop r14, r13, r12, rbx
+    push(code, 195);
+    let r0_off = len(code);
+    _patch32(code, jr0, r0_off - (jr0 + 4));
+    _patch32(code, jr1, r0_off - (jr1 + 4));
+    _patch32(code, jr2, r0_off - (jr2 + 4));
+    push(code, 49); push(code, 192); push(code, 195);                        // xor eax, eax; ret
+    return off;
+}
+
+// 2. s4_f64_layernorm_relu(rdi=x, rsi=y, rdx=rows, rcx=cols, r8=eps_bits) -> rax (y_ptr).
+// Fused 256-bit AVX2+FMA per-row LayerNorm + ReLU (`max(0, (x - mean) / sqrt(var + eps))`) w/ CPUID+XGETBV guard & SSE2 fallback!
+fn _emit_rt_s4_f64_layernorm_relu(code, calls) {
+    let off = len(code);
+    push(code, 72); push(code, 137); push(code, 240);                        // mov rax, rsi (return y_ptr)
+    push(code, 72); push(code, 133); push(code, 255);                        // test rdi, rdi
+    push(code, 15); push(code, 132); let je0 = len(code); _elf.le(code, 0, 4);
+    push(code, 72); push(code, 133); push(code, 246);                        // test rsi, rsi
+    push(code, 15); push(code, 132); let je1 = len(code); _elf.le(code, 0, 4);
+    push(code, 72); push(code, 133); push(code, 210);                        // test rdx, rdx
+    push(code, 15); push(code, 142); let je2 = len(code); _elf.le(code, 0, 4);
+    push(code, 72); push(code, 133); push(code, 201);                        // test rcx, rcx
+    push(code, 15); push(code, 142); let je3 = len(code); _elf.le(code, 0, 4);
+    push(code, 83); push(code, 65); push(code, 84); push(code, 65); push(code, 85); push(code, 65); push(code, 86); // push rbx, r12, r13, r14
+    push(code, 72); push(code, 131); push(code, 236); push(code, 56);        // sub rsp, 56 (16B aligned!)
+    // [rsp+0]=eps, [rsp+8]=cols_f64, [rsp+16]=1.0, [rsp+24]=mean, [rsp+32]=inv_std, [rsp+40]=orig_y, [rsp+48]=cols
+    push(code, 76); push(code, 137); push(code, 4); push(code, 36);          // mov [rsp], r8 (eps)
+    push(code, 72); push(code, 137); push(code, 116); push(code, 36); push(code, 40); // mov [rsp+40], rsi (orig_y)
+    push(code, 72); push(code, 137); push(code, 76); push(code, 36); push(code, 48);  // mov [rsp+48], rcx (cols)
+    push(code, 72); push(code, 184); push(code, 0); push(code, 0); push(code, 0); push(code, 0); push(code, 0); push(code, 0); push(code, 240); push(code, 63); // movabs rax, 1.0
+    push(code, 72); push(code, 137); push(code, 68); push(code, 36); push(code, 16);  // mov [rsp+16], rax (1.0)
+    push(code, 72); push(code, 137); push(code, 200);                        // mov rax, rcx
+    _emit_cvtsi2sd_xmm_rax(code, 0);                                         // xmm0 = f64(cols)
+    push(code, 242); push(code, 15); push(code, 17); push(code, 68); push(code, 36); push(code, 8); // movsd [rsp+8], xmm0
+    push(code, 73); push(code, 137); push(code, 252);                        // mov r12, rdi (x_row)
+    push(code, 73); push(code, 137); push(code, 245);                        // mov r13, rsi (y_row)
+    push(code, 73); push(code, 137); push(code, 214);                        // mov r14, rdx (rows)
+    push(code, 72); push(code, 141); push(code, 28); push(code, 205); _elf.le(code, 0, 4); // lea rbx, [rcx*8] (row_bytes)
+    push(code, 232); let ca = len(code); _elf.le(code, 0, 4);
+    push(calls, map{ at: ca, name: "__pb_has_avx2_fma" });
+    push(code, 133); push(code, 192);                                        // test eax, eax
+    push(code, 15); push(code, 132); let jsse = len(code); _elf.le(code, 0, 4);
+    // ── AVX2+FMA Row Loop ──
+    let avx_row = len(code);
+    // Pass 1: Mean (4-accum 16 doubles/iter + 4-double tail + scalar tail)
+    push(code, 76); push(code, 137); push(code, 231);                        // mov rdi, r12
+    push(code, 72); push(code, 139); push(code, 76); push(code, 36); push(code, 48); // mov rcx, [rsp+48]
+    _avx_vxorpd_self(code, 0); _avx_vxorpd_self(code, 1); _avx_vxorpd_self(code, 2); _avx_vxorpd_self(code, 3);
+    let m16 = len(code);
+    push(code, 72); push(code, 131); push(code, 249); push(code, 16);        // cmp rcx, 16
+    push(code, 15); push(code, 130); let jm16 = len(code); _elf.le(code, 0, 4);
+    _avx_vaddpd_rm(code, 0, 0, 7, 0); _avx_vaddpd_rm(code, 1, 1, 7, 32);
+    _avx_vaddpd_rm(code, 2, 2, 7, 64); _avx_vaddpd_rm(code, 3, 3, 7, 96);
+    push(code, 72); push(code, 129); push(code, 199); _elf.le(code, 128, 4);
+    push(code, 72); push(code, 131); push(code, 233); push(code, 16);
+    push(code, 233); let jbm16 = len(code); _elf.le(code, 0, 4); _patch32(code, jbm16, m16 - (jbm16 + 4));
+    _patch32(code, jm16, len(code) - (jm16 + 4));
+    _avx_vaddpd_rr(code, 0, 0, 1); _avx_vaddpd_rr(code, 2, 2, 3); _avx_vaddpd_rr(code, 0, 0, 2);
+    let m4 = len(code);
+    push(code, 72); push(code, 131); push(code, 249); push(code, 4);
+    push(code, 15); push(code, 130); let jm4 = len(code); _elf.le(code, 0, 4);
+    _avx_vaddpd_rm(code, 0, 0, 7, 0);
+    push(code, 72); push(code, 131); push(code, 199); push(code, 32);
+    push(code, 72); push(code, 131); push(code, 233); push(code, 4);
+    push(code, 233); let jbm4 = len(code); _elf.le(code, 0, 4); _patch32(code, jbm4, m4 - (jbm4 + 4));
+    _patch32(code, jm4, len(code) - (jm4 + 4));
+    _avx_hsum_ymm0_keep(code);
+    let m1 = len(code);
+    push(code, 72); push(code, 133); push(code, 201);
+    push(code, 15); push(code, 134); let jm1 = len(code); _elf.le(code, 0, 4);
+    _avx_vmovsd_ld(code, 1, 7); _avx_vaddsd_rr(code, 0, 0, 1);
+    push(code, 72); push(code, 131); push(code, 199); push(code, 8);
+    push(code, 72); push(code, 255); push(code, 201);
+    push(code, 233); let jbm1 = len(code); _elf.le(code, 0, 4); _patch32(code, jbm1, m1 - (jbm1 + 4));
+    _patch32(code, jm1, len(code) - (jm1 + 4));
+    _avx_vmovsd_ld_disp(code, 1, 4, 8);                                      // xmm1 = cols_f64
+    _avx_vdivsd_rr(code, 0, 0, 1);                                           // xmm0 = mean
+    _avx_vmovsd_st_disp(code, 4, 24, 0);                                     // [rsp+24] = mean
+    _avx_vbroadcastsd(code, 4, 4, 24);                                       // ymm4 = broadcast(mean)
+    // Pass 2: Variance (2-accum 8 doubles/iter + 4-double tail + scalar tail)
+    push(code, 76); push(code, 137); push(code, 231);                        // mov rdi, r12
+    push(code, 72); push(code, 139); push(code, 76); push(code, 36); push(code, 48);
+    _avx_vxorpd_self(code, 0); _avx_vxorpd_self(code, 1);
+    let v8 = len(code);
+    push(code, 72); push(code, 131); push(code, 249); push(code, 8);
+    push(code, 15); push(code, 130); let jv8 = len(code); _elf.le(code, 0, 4);
+    _avx_vmovupd_ld(code, 2, 7, 0);  _avx_vsubpd_rr(code, 2, 2, 4); _avx_vfmadd231pd_rr(code, 0, 2, 2);
+    _avx_vmovupd_ld(code, 3, 7, 32); _avx_vsubpd_rr(code, 3, 3, 4); _avx_vfmadd231pd_rr(code, 1, 3, 3);
+    push(code, 72); push(code, 131); push(code, 199); push(code, 64);
+    push(code, 72); push(code, 131); push(code, 233); push(code, 8);
+    push(code, 233); let jbv8 = len(code); _elf.le(code, 0, 4); _patch32(code, jbv8, v8 - (jbv8 + 4));
+    _patch32(code, jv8, len(code) - (jv8 + 4));
+    _avx_vaddpd_rr(code, 0, 0, 1);
+    let v4 = len(code);
+    push(code, 72); push(code, 131); push(code, 249); push(code, 4);
+    push(code, 15); push(code, 130); let jv4 = len(code); _elf.le(code, 0, 4);
+    _avx_vmovupd_ld(code, 2, 7, 0); _avx_vsubpd_rr(code, 2, 2, 4); _avx_vfmadd231pd_rr(code, 0, 2, 2);
+    push(code, 72); push(code, 131); push(code, 199); push(code, 32);
+    push(code, 72); push(code, 131); push(code, 233); push(code, 4);
+    push(code, 233); let jbv4 = len(code); _elf.le(code, 0, 4); _patch32(code, jbv4, v4 - (jbv4 + 4));
+    _patch32(code, jv4, len(code) - (jv4 + 4));
+    _avx_hsum_ymm0_keep(code);
+    let v1 = len(code);
+    push(code, 72); push(code, 133); push(code, 201);
+    push(code, 15); push(code, 134); let jv1 = len(code); _elf.le(code, 0, 4);
+    _avx_vmovsd_ld(code, 2, 7); _avx_vsubsd_rr(code, 2, 2, 4); _avx_vfmadd231sd_rr(code, 0, 2, 2);
+    push(code, 72); push(code, 131); push(code, 199); push(code, 8);
+    push(code, 72); push(code, 255); push(code, 201);
+    push(code, 233); let jbv1 = len(code); _elf.le(code, 0, 4); _patch32(code, jbv1, v1 - (jbv1 + 4));
+    _patch32(code, jv1, len(code) - (jv1 + 4));
+    _avx_vmovsd_ld_disp(code, 1, 4, 8);                                      // xmm1 = cols_f64
+    _avx_vdivsd_rr(code, 0, 0, 1);                                           // var = sum_sq / cols
+    _avx_vmovsd_ld_disp(code, 2, 4, 0);                                      // xmm2 = eps
+    _avx_vaddsd_rr(code, 0, 0, 2);                                           // var + eps
+    _avx_vsqrtsd_rr(code, 0, 0, 0);                                          // sqrt(var + eps)
+    _avx_vmovsd_ld_disp(code, 1, 4, 16);                                     // xmm1 = 1.0
+    _avx_vdivsd_rr(code, 0, 1, 0);                                           // inv_std = 1.0 / sqrt(var + eps)
+    _avx_vmovsd_st_disp(code, 4, 32, 0);                                     // [rsp+32] = inv_std
+    _avx_vbroadcastsd(code, 5, 4, 32);                                       // ymm5 = broadcast(inv_std)
+    _avx_vxorpd_self(code, 6);                                               // ymm6 = 0.0
+    // Pass 3: Fused Normalize + ReLU (8 doubles/iter + 4-double tail + scalar tail)
+    push(code, 76); push(code, 137); push(code, 231);                        // mov rdi, r12
+    push(code, 76); push(code, 137); push(code, 238);                        // mov rsi, r13
+    push(code, 72); push(code, 139); push(code, 76); push(code, 36); push(code, 48);
+    let n8 = len(code);
+    push(code, 72); push(code, 131); push(code, 249); push(code, 8);
+    push(code, 15); push(code, 130); let jn8 = len(code); _elf.le(code, 0, 4);
+    _avx_vmovupd_ld(code, 0, 7, 0);  _avx_vsubpd_rr(code, 0, 0, 4); _avx_vmulpd_rr(code, 0, 0, 5); _avx_vmaxpd_rr(code, 0, 0, 6); _avx_vmovupd_st(code, 6, 0, 0);
+    _avx_vmovupd_ld(code, 1, 7, 32); _avx_vsubpd_rr(code, 1, 1, 4); _avx_vmulpd_rr(code, 1, 1, 5); _avx_vmaxpd_rr(code, 1, 1, 6); _avx_vmovupd_st(code, 6, 32, 1);
+    push(code, 72); push(code, 131); push(code, 199); push(code, 64);
+    push(code, 72); push(code, 131); push(code, 198); push(code, 64);
+    push(code, 72); push(code, 131); push(code, 233); push(code, 8);
+    push(code, 233); let jbn8 = len(code); _elf.le(code, 0, 4); _patch32(code, jbn8, n8 - (jbn8 + 4));
+    _patch32(code, jn8, len(code) - (jn8 + 4));
+    let n4 = len(code);
+    push(code, 72); push(code, 131); push(code, 249); push(code, 4);
+    push(code, 15); push(code, 130); let jn4 = len(code); _elf.le(code, 0, 4);
+    _avx_vmovupd_ld(code, 0, 7, 0); _avx_vsubpd_rr(code, 0, 0, 4); _avx_vmulpd_rr(code, 0, 0, 5); _avx_vmaxpd_rr(code, 0, 0, 6); _avx_vmovupd_st(code, 6, 0, 0);
+    push(code, 72); push(code, 131); push(code, 199); push(code, 32);
+    push(code, 72); push(code, 131); push(code, 198); push(code, 32);
+    push(code, 72); push(code, 131); push(code, 233); push(code, 4);
+    push(code, 233); let jbn4 = len(code); _elf.le(code, 0, 4); _patch32(code, jbn4, n4 - (jbn4 + 4));
+    _patch32(code, jn4, len(code) - (jn4 + 4));
+    let n1 = len(code);
+    push(code, 72); push(code, 133); push(code, 201);
+    push(code, 15); push(code, 134); let jn1 = len(code); _elf.le(code, 0, 4);
+    _avx_vmovsd_ld(code, 0, 7); _avx_vsubsd_rr(code, 0, 0, 4); _avx_vmulsd_rr(code, 0, 0, 5); _avx_vmaxsd_rr(code, 0, 0, 6); _avx_vmovsd_st(code, 6, 0);
+    push(code, 72); push(code, 131); push(code, 199); push(code, 8);
+    push(code, 72); push(code, 131); push(code, 198); push(code, 8);
+    push(code, 72); push(code, 255); push(code, 201);
+    push(code, 233); let jbn1 = len(code); _elf.le(code, 0, 4); _patch32(code, jbn1, n1 - (jbn1 + 4));
+    _patch32(code, jn1, len(code) - (jn1 + 4));
+    push(code, 73); push(code, 1); push(code, 220);                          // add r12, rbx
+    push(code, 73); push(code, 1); push(code, 221);                          // add r13, rbx
+    push(code, 73); push(code, 255); push(code, 206);                        // dec r14
+    push(code, 15); push(code, 133); let jb_ar = len(code); _elf.le(code, 0, 4); _patch32(code, jb_ar, avx_row - (jb_ar + 4));
+    _avx_vzeroupper(code);
+    push(code, 233); let jdone = len(code); _elf.le(code, 0, 4);
+    // ── SSE2 Fallback Row Loop ──
+    _patch32(code, jsse, len(code) - (jsse + 4));
+    let sse_row = len(code);
+    push(code, 76); push(code, 137); push(code, 231);                        // mov rdi, r12
+    push(code, 72); push(code, 139); push(code, 76); push(code, 36); push(code, 48);
+    _emit_xorpd_rr(code, 0, 0);
+    let sm1 = len(code);
+    push(code, 72); push(code, 133); push(code, 201);
+    push(code, 15); push(code, 134); let jsm1 = len(code); _elf.le(code, 0, 4);
+    push(code, 242); push(code, 15); push(code, 88); push(code, 7);          // addsd xmm0, [rdi]
+    push(code, 72); push(code, 131); push(code, 199); push(code, 8);
+    push(code, 72); push(code, 255); push(code, 201);
+    push(code, 233); let jbsm1 = len(code); _elf.le(code, 0, 4); _patch32(code, jbsm1, sm1 - (jbsm1 + 4));
+    _patch32(code, jsm1, len(code) - (jsm1 + 4));
+    push(code, 242); push(code, 15); push(code, 94); push(code, 68); push(code, 36); push(code, 8); // divsd xmm0, [rsp+8]
+    _emit_movapd_rr(code, 4, 0);                                             // xmm4 = mean
+    push(code, 76); push(code, 137); push(code, 231);
+    push(code, 72); push(code, 139); push(code, 76); push(code, 36); push(code, 48);
+    _emit_xorpd_rr(code, 0, 0);
+    let sv1 = len(code);
+    push(code, 72); push(code, 133); push(code, 201);
+    push(code, 15); push(code, 134); let jsv1 = len(code); _elf.le(code, 0, 4);
+    push(code, 242); push(code, 15); push(code, 16); push(code, 23);         // movsd xmm2, [rdi]
+    _emit_sse2_rr(code, 92, 2, 4); _emit_sse2_rr(code, 89, 2, 2); _emit_sse2_rr(code, 88, 0, 2);
+    push(code, 72); push(code, 131); push(code, 199); push(code, 8);
+    push(code, 72); push(code, 255); push(code, 201);
+    push(code, 233); let jbsv1 = len(code); _elf.le(code, 0, 4); _patch32(code, jbsv1, sv1 - (jbsv1 + 4));
+    _patch32(code, jsv1, len(code) - (jsv1 + 4));
+    push(code, 242); push(code, 15); push(code, 94); push(code, 68); push(code, 36); push(code, 8);  // divsd xmm0, [rsp+8]
+    push(code, 242); push(code, 15); push(code, 88); push(code, 4); push(code, 36);                 // addsd xmm0, [rsp]
+    _emit_sse2_rr(code, 81, 0, 0);                                           // sqrtsd xmm0, xmm0
+    push(code, 242); push(code, 15); push(code, 16); push(code, 108); push(code, 36); push(code, 16); // movsd xmm5, [rsp+16] (1.0)
+    _emit_sse2_rr(code, 94, 5, 0);                                           // xmm5 = inv_std
+    _emit_xorpd_rr(code, 6, 6);                                              // xmm6 = 0.0
+    push(code, 76); push(code, 137); push(code, 231);
+    push(code, 76); push(code, 137); push(code, 238);
+    push(code, 72); push(code, 139); push(code, 76); push(code, 36); push(code, 48);
+    let sn1 = len(code);
+    push(code, 72); push(code, 133); push(code, 201);
+    push(code, 15); push(code, 134); let jsn1 = len(code); _elf.le(code, 0, 4);
+    push(code, 242); push(code, 15); push(code, 16); push(code, 7);          // movsd xmm0, [rdi]
+    _emit_sse2_rr(code, 92, 0, 4); _emit_sse2_rr(code, 89, 0, 5); _emit_sse2_rr(code, 95, 0, 6);
+    push(code, 242); push(code, 15); push(code, 17); push(code, 6);          // movsd [rsi], xmm0
+    push(code, 72); push(code, 131); push(code, 199); push(code, 8);
+    push(code, 72); push(code, 131); push(code, 198); push(code, 8);
+    push(code, 72); push(code, 255); push(code, 201);
+    push(code, 233); let jbsn1 = len(code); _elf.le(code, 0, 4); _patch32(code, jbsn1, sn1 - (jbsn1 + 4));
+    _patch32(code, jsn1, len(code) - (jsn1 + 4));
+    push(code, 73); push(code, 1); push(code, 220);                          // add r12, rbx
+    push(code, 73); push(code, 1); push(code, 221);                          // add r13, rbx
+    push(code, 73); push(code, 255); push(code, 206);                        // dec r14
+    push(code, 15); push(code, 133); let jb_sr = len(code); _elf.le(code, 0, 4); _patch32(code, jb_sr, sse_row - (jb_sr + 4));
+    // .done:
+    _patch32(code, jdone, len(code) - (jdone + 4));
+    push(code, 72); push(code, 139); push(code, 68); push(code, 36); push(code, 40); // mov rax, [rsp+40] (orig_y)
+    push(code, 72); push(code, 131); push(code, 196); push(code, 56);        // add rsp, 56
+    push(code, 65); push(code, 94); push(code, 65); push(code, 93); push(code, 65); push(code, 92); push(code, 91);
+    push(code, 195);
+    let e_off = len(code);
+    _patch32(code, je0, e_off - (je0 + 4)); _patch32(code, je1, e_off - (je1 + 4));
+    _patch32(code, je2, e_off - (je2 + 4)); _patch32(code, je3, e_off - (je3 + 4));
+    push(code, 195);
+    return off;
+}
+
+// 3. s4_i64_groupby_sum(rdi=keys, rsi=vals, rdx=sums, rcx=n, r8=num_groups) -> rax (sums_ptr).
+// Anti-TOCTOU register capture + fail-closed unsigned bounds check + 4x unrolled register-pipelined scatter-add!
+fn _emit_rt_s4_i64_groupby_sum(code) {
+    let off = len(code);
+    push(code, 72); push(code, 137); push(code, 208);                        // mov rax, rdx (return sums_ptr)
+    push(code, 72); push(code, 133); push(code, 255);                        // test rdi, rdi
+    push(code, 15); push(code, 132); let je0 = len(code); _elf.le(code, 0, 4);
+    push(code, 72); push(code, 133); push(code, 246);                        // test rsi, rsi
+    push(code, 15); push(code, 132); let je1 = len(code); _elf.le(code, 0, 4);
+    push(code, 72); push(code, 133); push(code, 210);                        // test rdx, rdx
+    push(code, 15); push(code, 132); let je2 = len(code); _elf.le(code, 0, 4);
+    push(code, 72); push(code, 133); push(code, 201);                        // test rcx, rcx
+    push(code, 15); push(code, 142); let je3 = len(code); _elf.le(code, 0, 4);
+    push(code, 77); push(code, 133); push(code, 192);                        // test r8, r8
+    push(code, 15); push(code, 142); let je4 = len(code); _elf.le(code, 0, 4);
+    push(code, 83); push(code, 65); push(code, 84); push(code, 65); push(code, 85); push(code, 65); push(code, 86); // push rbx, r12, r13, r14
+    let lp4 = len(code);
+    push(code, 72); push(code, 131); push(code, 249); push(code, 4);         // cmp rcx, 4
+    push(code, 15); push(code, 130); let jd4 = len(code); _elf.le(code, 0, 4);
+    _emit_prefetcht0_disp32(code, 7, 512);
+    _emit_prefetcht0_disp32(code, 6, 512);
+    // Load 4 keys (r9, r10, r11, r12) & 4 vals (rax, rbx, r13, r14) for full MLP!
+    push(code, 76); push(code, 139); push(code, 15);                         // mov r9, [rdi]
+    push(code, 72); push(code, 139); push(code, 6);                          // mov rax, [rsi]
+    push(code, 76); push(code, 139); push(code, 87); push(code, 8);          // mov r10, [rdi+8]
+    push(code, 72); push(code, 139); push(code, 94); push(code, 8);          // mov rbx, [rsi+8]
+    push(code, 76); push(code, 139); push(code, 95); push(code, 16);         // mov r11, [rdi+16]
+    push(code, 76); push(code, 139); push(code, 110); push(code, 16);        // mov r13, [rsi+16]
+    push(code, 76); push(code, 139); push(code, 103); push(code, 24);        // mov r12, [rdi+24]
+    push(code, 76); push(code, 139); push(code, 118); push(code, 24);        // mov r14, [rsi+24]
+    // Scatter 0: cmp r9, r8; jae skip; add [rdx + r9*8], rax
+    push(code, 77); push(code, 57); push(code, 193);                         // cmp r9, r8
+    push(code, 115); let js0 = len(code); push(code, 0);
+    push(code, 74); push(code, 1); push(code, 4); push(code, 202);           // add [rdx + r9*8], rax
+    code[js0] = len(code) - (js0 + 1);
+    // Scatter 1: cmp r10, r8; jae skip; add [rdx + r10*8], rbx
+    push(code, 77); push(code, 57); push(code, 194);                         // cmp r10, r8
+    push(code, 115); let js1 = len(code); push(code, 0);
+    push(code, 74); push(code, 1); push(code, 28); push(code, 210);          // add [rdx + r10*8], rbx
+    code[js1] = len(code) - (js1 + 1);
+    // Scatter 2: cmp r11, r8; jae skip; add [rdx + r11*8], r13
+    push(code, 77); push(code, 57); push(code, 195);                         // cmp r11, r8
+    push(code, 115); let js2 = len(code); push(code, 0);
+    push(code, 78); push(code, 1); push(code, 44); push(code, 218);          // add [rdx + r11*8], r13
+    code[js2] = len(code) - (js2 + 1);
+    // Scatter 3: cmp r12, r8; jae skip; add [rdx + r12*8], r14
+    push(code, 77); push(code, 57); push(code, 196);                         // cmp r12, r8
+    push(code, 115); let js3 = len(code); push(code, 0);
+    push(code, 78); push(code, 1); push(code, 52); push(code, 226);          // add [rdx + r12*8], r14
+    code[js3] = len(code) - (js3 + 1);
+    push(code, 72); push(code, 131); push(code, 199); push(code, 32);        // add rdi, 32
+    push(code, 72); push(code, 131); push(code, 198); push(code, 32);        // add rsi, 32
+    push(code, 72); push(code, 131); push(code, 233); push(code, 4);         // sub rcx, 4
+    push(code, 233); let jb4 = len(code); _elf.le(code, 0, 4); _patch32(code, jb4, lp4 - (jb4 + 4));
+    _patch32(code, jd4, len(code) - (jd4 + 4));
+    // Scalar tail (0..3)
+    let lp1 = len(code);
+    push(code, 72); push(code, 133); push(code, 201);                        // test rcx, rcx
+    push(code, 15); push(code, 134); let jd1 = len(code); _elf.le(code, 0, 4);
+    push(code, 76); push(code, 139); push(code, 15);                         // mov r9, [rdi]
+    push(code, 72); push(code, 139); push(code, 6);                          // mov rax, [rsi]
+    push(code, 77); push(code, 57); push(code, 193);                         // cmp r9, r8
+    push(code, 115); let jst = len(code); push(code, 0);
+    push(code, 74); push(code, 1); push(code, 4); push(code, 202);           // add [rdx + r9*8], rax
+    code[jst] = len(code) - (jst + 1);
+    push(code, 72); push(code, 131); push(code, 199); push(code, 8);         // add rdi, 8
+    push(code, 72); push(code, 131); push(code, 198); push(code, 8);         // add rsi, 8
+    push(code, 72); push(code, 255); push(code, 201);                        // dec rcx
+    push(code, 233); let jb1 = len(code); _elf.le(code, 0, 4); _patch32(code, jb1, lp1 - (jb1 + 4));
+    _patch32(code, jd1, len(code) - (jd1 + 4));
+    push(code, 72); push(code, 137); push(code, 208);                        // mov rax, rdx
+    push(code, 65); push(code, 94); push(code, 65); push(code, 93); push(code, 65); push(code, 92); push(code, 91);
+    push(code, 195);
+    let e_off = len(code);
+    _patch32(code, je0, e_off - (je0 + 4)); _patch32(code, je1, e_off - (je1 + 4));
+    _patch32(code, je2, e_off - (je2 + 4)); _patch32(code, je3, e_off - (je3 + 4));
+    _patch32(code, je4, e_off - (je4 + 4));
+    push(code, 195);
+    return off;
+}
+
+// 4. s4_i64_radix_sort32(rdi=arr, rsi=tmp, rdx=n) -> rax (arr_ptr).
+// Single-scan fused 4-histogram + 4-pass LSD Base-256 Radix Sort (8192B stack histograms, 0 calls, 0 libc!).
+// Hardened fail-closed against NULL pointers, n <= 1, n >= 2^59 overflow, arr == tmp aliasing, and partial overlap (CWE-787/CWE-119/CWE-190).
+fn _emit_rt_s4_i64_radix_sort32(code) {
+    let off = len(code);
+    push(code, 72); push(code, 137); push(code, 248);                        // mov rax, rdi (return arr_ptr)
+    push(code, 72); push(code, 133); push(code, 255);                        // test rdi, rdi
+    push(code, 15); push(code, 132); let je0 = len(code); _elf.le(code, 0, 4);
+    push(code, 72); push(code, 133); push(code, 246);                        // test rsi, rsi
+    push(code, 15); push(code, 132); let je1 = len(code); _elf.le(code, 0, 4);
+    push(code, 72); push(code, 131); push(code, 250); push(code, 1);         // cmp rdx, 1
+    push(code, 15); push(code, 142); let je2 = len(code); _elf.le(code, 0, 4);
+    push(code, 72); push(code, 57); push(code, 247);                         // cmp rdi, rsi (arr == tmp alias guard)
+    push(code, 15); push(code, 132); let je3 = len(code); _elf.le(code, 0, 4);
+    push(code, 72); push(code, 137); push(code, 209);                        // mov rcx, rdx
+    push(code, 72); push(code, 193); push(code, 233); push(code, 59);        // shr rcx, 59 (n*8 overflow guard)
+    push(code, 72); push(code, 133); push(code, 201);                        // test rcx, rcx
+    push(code, 15); push(code, 133); let je4 = len(code); _elf.le(code, 0, 4);
+    push(code, 72); push(code, 137); push(code, 209);                        // mov rcx, rdx
+    push(code, 72); push(code, 193); push(code, 225); push(code, 3);         // shl rcx, 3 (byte_len = n * 8)
+    push(code, 73); push(code, 137); push(code, 249);                        // mov r9, rdi
+    push(code, 73); push(code, 41); push(code, 241);                         // sub r9, rsi
+    push(code, 115); push(code, 3);                                          // jae +3 (skip neg r9 if rdi >= rsi)
+    push(code, 73); push(code, 247); push(code, 217);                        // neg r9 (|rdi - rsi|)
+    push(code, 73); push(code, 57); push(code, 201);                         // cmp r9, rcx
+    push(code, 15); push(code, 130); let je5 = len(code); _elf.le(code, 0, 4); // jb .early (partial overlap!)
+    push(code, 83); push(code, 65); push(code, 84); push(code, 65); push(code, 85); push(code, 65); push(code, 86); // push rbx, r12, r13, r14
+    push(code, 73); push(code, 137); push(code, 252);                        // mov r12, rdi (src = arr)
+    push(code, 73); push(code, 137); push(code, 245);                        // mov r13, rsi (dst = tmp)
+    push(code, 73); push(code, 137); push(code, 214);                        // mov r14, rdx (n)
+    push(code, 72); push(code, 129); push(code, 236); _elf.le(code, 8192, 4); // sub rsp, 8192 (4 x 256 x 8B)
+    // Zero 8192B stack histograms via rep stosq
+    push(code, 72); push(code, 137); push(code, 231);                        // mov rdi, rsp
+    push(code, 49); push(code, 192);                                         // xor eax, eax
+    push(code, 185); _elf.le(code, 1024, 4);                                 // mov ecx, 1024
+    push(code, 243); push(code, 72); push(code, 171);                        // rep stosq
+    // Single fused count pass over arr[0..n-1] building all 4 byte histograms in 1 scan!
+    push(code, 76); push(code, 137); push(code, 231);                        // mov rdi, r12
+    push(code, 77); push(code, 137); push(code, 240);                        // mov r8, r14
+    let cnt_lp = len(code);
+    push(code, 72); push(code, 139); push(code, 7);                          // mov rax, [rdi]
+    push(code, 15); push(code, 182); push(code, 200);                        // movzx ecx, al
+    push(code, 72); push(code, 255); push(code, 4); push(code, 204);         // inc qword [rsp + rcx*8]
+    push(code, 15); push(code, 182); push(code, 204);                        // movzx ecx, ah
+    push(code, 72); push(code, 255); push(code, 132); push(code, 204); _elf.le(code, 2048, 4); // inc qword [rsp + rcx*8 + 2048]
+    push(code, 72); push(code, 193); push(code, 232); push(code, 16);        // shr rax, 16
+    push(code, 15); push(code, 182); push(code, 200);                        // movzx ecx, al
+    push(code, 72); push(code, 255); push(code, 132); push(code, 204); _elf.le(code, 4096, 4); // inc qword [rsp + rcx*8 + 4096]
+    push(code, 15); push(code, 182); push(code, 204);                        // movzx ecx, ah
+    push(code, 72); push(code, 255); push(code, 132); push(code, 204); _elf.le(code, 6144, 4); // inc qword [rsp + rcx*8 + 6144]
+    push(code, 72); push(code, 131); push(code, 199); push(code, 8);         // add rdi, 8
+    push(code, 73); push(code, 255); push(code, 200);                        // dec r8
+    push(code, 15); push(code, 133); let jb_cnt = len(code); _elf.le(code, 0, 4); _patch32(code, jb_cnt, cnt_lp - (jb_cnt + 4));
+    // Exclusive prefix-sum all 4 histograms (4 x 256)
+    push(code, 73); push(code, 137); push(code, 225);                        // mov r9, rsp
+    push(code, 187); _elf.le(code, 4, 4);                                    // mov ebx, 4
+    let ps_outer = len(code);
+    push(code, 49); push(code, 192);                                         // xor eax, eax (acc=0)
+    push(code, 49); push(code, 201);                                         // xor ecx, ecx (j=0)
+    let ps_inner = len(code);
+    push(code, 73); push(code, 139); push(code, 20); push(code, 201);        // mov rdx, [r9 + rcx*8]
+    push(code, 73); push(code, 137); push(code, 4); push(code, 201);         // mov [r9 + rcx*8], rax
+    push(code, 72); push(code, 1); push(code, 208);                          // add rax, rdx
+    push(code, 72); push(code, 255); push(code, 193);                        // inc rcx
+    push(code, 72); push(code, 129); push(code, 249); _elf.le(code, 256, 4); // cmp rcx, 256
+    push(code, 15); push(code, 130); let jb_psi = len(code); _elf.le(code, 0, 4); _patch32(code, jb_psi, ps_inner - (jb_psi + 4));
+    push(code, 73); push(code, 129); push(code, 193); _elf.le(code, 2048, 4); // add r9, 2048
+    push(code, 255); push(code, 203);                                        // dec ebx
+    push(code, 15); push(code, 133); let jb_pso = len(code); _elf.le(code, 0, 4); _patch32(code, jb_pso, ps_outer - (jb_pso + 4));
+    // 4 scatter passes (shift = 0, 8, 16, 24; swap r12 <-> r13 each pass -> after 4 passes r12 == orig arr!)
+    push(code, 73); push(code, 137); push(code, 225);                        // mov r9, rsp
+    push(code, 49); push(code, 219);                                         // xor ebx, ebx (shift = 0)
+    let pass_lp = len(code);
+    push(code, 76); push(code, 137); push(code, 231);                        // mov rdi, r12 (cur src)
+    push(code, 77); push(code, 137); push(code, 240);                        // mov r8, r14 (count = n)
+    push(code, 137); push(code, 217);                                        // mov ecx, ebx (cl = shift)
+    let scat_lp = len(code);
+    push(code, 72); push(code, 139); push(code, 7);                          // mov rax, [rdi]
+    push(code, 72); push(code, 137); push(code, 194);                        // mov rdx, rax
+    push(code, 72); push(code, 211); push(code, 234);                        // shr rdx, cl
+    push(code, 15); push(code, 182); push(code, 210);                        // movzx edx, dl
+    push(code, 77); push(code, 139); push(code, 20); push(code, 209);        // mov r10, [r9 + rdx*8]
+    push(code, 77); push(code, 141); push(code, 90); push(code, 1);          // lea r11, [r10 + 1]
+    push(code, 77); push(code, 137); push(code, 28); push(code, 209);        // mov [r9 + rdx*8], r11
+    push(code, 75); push(code, 137); push(code, 68); push(code, 213); push(code, 0); // mov [r13 + r10*8 + 0], rax
+    push(code, 72); push(code, 131); push(code, 199); push(code, 8);         // add rdi, 8
+    push(code, 73); push(code, 255); push(code, 200);                        // dec r8
+    push(code, 15); push(code, 133); let jb_sc = len(code); _elf.le(code, 0, 4); _patch32(code, jb_sc, scat_lp - (jb_sc + 4));
+    push(code, 77); push(code, 135); push(code, 236);                        // xchg r12, r13
+    push(code, 73); push(code, 129); push(code, 193); _elf.le(code, 2048, 4); // add r9, 2048
+    push(code, 131); push(code, 195); push(code, 8);                         // add ebx, 8
+    push(code, 131); push(code, 251); push(code, 32);                        // cmp ebx, 32
+    push(code, 15); push(code, 130); let jb_ps = len(code); _elf.le(code, 0, 4); _patch32(code, jb_ps, pass_lp - (jb_ps + 4));
+    push(code, 72); push(code, 129); push(code, 196); _elf.le(code, 8192, 4); // add rsp, 8192
+    push(code, 76); push(code, 137); push(code, 224);                        // mov rax, r12 (orig arr_ptr!)
+    push(code, 65); push(code, 94); push(code, 65); push(code, 93); push(code, 65); push(code, 92); push(code, 91);
+    push(code, 195);
+    let e_off = len(code);
+    _patch32(code, je0, e_off - (je0 + 4)); _patch32(code, je1, e_off - (je1 + 4));
+    _patch32(code, je2, e_off - (je2 + 4)); _patch32(code, je3, e_off - (je3 + 4));
+    _patch32(code, je4, e_off - (je4 + 4)); _patch32(code, je5, e_off - (je5 + 4));
+    push(code, 195);
+    return off;
+}
+
+// 5. s4_bytes_find_u8(rdi=ptr, rsi=n, rdx=byte_val) -> rax (first matching index or -1).
+// 256-bit AVX2 (32 bytes/cycle: vpbroadcastb + vpcmpeqb + vpmovmskb + bsf) w/ CPUID+XGETBV guard & scalar tail/fallback!
+fn _emit_rt_s4_bytes_find_u8(code, calls) {
+    let off = len(code);
+    push(code, 72); push(code, 133); push(code, 255);                        // test rdi, rdi
+    push(code, 15); push(code, 132); let jnf0 = len(code); _elf.le(code, 0, 4);
+    push(code, 72); push(code, 133); push(code, 246);                        // test rsi, rsi
+    push(code, 15); push(code, 142); let jnf1 = len(code); _elf.le(code, 0, 4);
+    push(code, 73); push(code, 137); push(code, 248);                        // mov r8, rdi (save base ptr)
+    push(code, 82);                                                          // push rdx (save byte_val across cpuid)
+    push(code, 232); let ca = len(code); _elf.le(code, 0, 4);
+    push(calls, map{ at: ca, name: "__pb_has_avx2_fma" });
+    push(code, 90);                                                          // pop rdx
+    push(code, 133); push(code, 192);                                        // test eax, eax
+    push(code, 15); push(code, 132); let jsc = len(code); _elf.le(code, 0, 4);
+    push(code, 197); push(code, 249); push(code, 110); push(code, 202);      // vmovd xmm1, edx
+    push(code, 196); push(code, 226); push(code, 125); push(code, 120); push(code, 201); // vpbroadcastb ymm1, xmm1
+    let lp32 = len(code);
+    push(code, 72); push(code, 131); push(code, 254); push(code, 32);        // cmp rsi, 32
+    push(code, 15); push(code, 130); let jd32 = len(code); _elf.le(code, 0, 4);
+    push(code, 197); push(code, 254); push(code, 111); push(code, 7);        // vmovdqu ymm0, [rdi]
+    push(code, 197); push(code, 253); push(code, 116); push(code, 193);      // vpcmpeqb ymm0, ymm0, ymm1
+    push(code, 197); push(code, 253); push(code, 215); push(code, 192);      // vpmovmskb eax, ymm0
+    push(code, 133); push(code, 192);                                        // test eax, eax
+    push(code, 15); push(code, 133); let jhit = len(code); _elf.le(code, 0, 4);
+    push(code, 72); push(code, 131); push(code, 199); push(code, 32);        // add rdi, 32
+    push(code, 72); push(code, 131); push(code, 238); push(code, 32);        // sub rsi, 32
+    push(code, 233); let jb32 = len(code); _elf.le(code, 0, 4); _patch32(code, jb32, lp32 - (jb32 + 4));
+    _patch32(code, jd32, len(code) - (jd32 + 4));
+    _avx_vzeroupper(code);
+    // .scalar (tail 0..31 & non-AVX2 fallback):
+    _patch32(code, jsc, len(code) - (jsc + 4));
+    let lp1 = len(code);
+    push(code, 72); push(code, 133); push(code, 246);                        // test rsi, rsi
+    push(code, 15); push(code, 134); let jnf2 = len(code); _elf.le(code, 0, 4);
+    push(code, 56); push(code, 23);                                          // cmp byte [rdi], dl
+    push(code, 116); let jsc_hit = len(code); push(code, 0);                 // je .found_sc
+    push(code, 72); push(code, 255); push(code, 199);                        // inc rdi
+    push(code, 72); push(code, 255); push(code, 206);                        // dec rsi
+    push(code, 233); let jb1 = len(code); _elf.le(code, 0, 4); _patch32(code, jb1, lp1 - (jb1 + 4));
+    code[jsc_hit] = len(code) - (jsc_hit + 1);
+    push(code, 72); push(code, 137); push(code, 248);                        // mov rax, rdi
+    push(code, 76); push(code, 41); push(code, 192);                         // sub rax, r8
+    push(code, 195);
+    // .found_avx:
+    _patch32(code, jhit, len(code) - (jhit + 4));
+    push(code, 15); push(code, 188); push(code, 192);                        // bsf eax, eax (zero-extends to rax)
+    push(code, 76); push(code, 41); push(code, 199);                         // sub rdi, r8
+    push(code, 72); push(code, 1); push(code, 248);                          // add rax, rdi
+    _avx_vzeroupper(code);
+    push(code, 195);
+    // .notfound:
+    let nf_off = len(code);
+    _patch32(code, jnf0, nf_off - (jnf0 + 4));
+    _patch32(code, jnf1, nf_off - (jnf1 + 4));
+    _patch32(code, jnf2, nf_off - (jnf2 + 4));
+    push(code, 72); push(code, 199); push(code, 192); push(code, 255); push(code, 255); push(code, 255); push(code, 255); // mov rax, -1
+    push(code, 195);
+    return off;
+}
+
 // Compile `src` into raw x86-64 `.text + .rodata` bytes starting at virtual address `code_vaddr`.
 // `dyn_plt` is nil for static freestanding ELF64, or `map{ dlopen, dlsym, dlclose }` for dynamic ELF64 (`elf_dyn_x64`).
 fn compile_x64_raw(src, code_vaddr, dyn_plt) {
@@ -11342,6 +12690,7 @@ fn compile_x64_raw(src, code_vaddr, dyn_plt) {
     let mainstmts = [];
     let mj = 0;
     while mj < len(ast.stmts) { if ast.stmts[mj].kind != "fn" { push(mainstmts, ast.stmts[mj]); } mj = mj + 1; }
+    // Pass 1: Expression-level + Multi-statement pure leaf inlining (up to 18 stmts + if/else return) across fns!
     if len(ast_inlines) > 0 {
         let ifi = 0;
         while ifi < len(fns) {
@@ -11354,6 +12703,55 @@ fn compile_x64_raw(src, code_vaddr, dyn_plt) {
             ifi = ifi + 1;
         }
         mainstmts = _inline_ast_stmts(mainstmts, ast_inlines, nil, map{});
+    }
+    // 2-Pass Bottom-Up Multi-Statement Leaf Auto-Inliner (e.g. fast_exp -> cnd -> main!)
+    if not _ovf_state.on {
+        let si_pass = 0;
+        while si_pass < 2 {
+            let max_s = if si_pass == 0 { 18 } else { 48 };
+            let sinlines = map{};
+            let sfi = 0;
+            while sfi < len(fns) {
+                let fn_c = fns[sfi];
+                if not map_has(ast_inlines, fn_c.name) {
+                    let se = _check_stmt_inline_fn(fn_c, max_s);
+                    if se != nil { sinlines[fn_c.name] = se; }
+                }
+                sfi = sfi + 1;
+            }
+            if len(sinlines) == 0 { break; }
+            let ufi = 0;
+            while ufi < len(fns) {
+                let fnode = fns[ufi];
+                let fsh = _copy_bmap(globals);
+                let fpi = 0;
+                while fpi < len(fnode.params) { fsh[_param_name(fnode.params[fpi])] = true; fpi = fpi + 1; }
+                let st_i = map{ id: si_pass * 1000 + ufi * 64, budget: 240 };
+                let sbody = _inline_stmt_stmts(_stmts_of2(fnode.body), sinlines, fnode.name, fsh, st_i);
+                fns[ufi] = map{ kind: "fn", name: fnode.name, params: fnode.params, body: map{ kind: "block", stmts: sbody } };
+                ufi = ufi + 1;
+            }
+            if si_pass == 1 {
+                let st_m = map{ id: 90000, budget: 240 };
+                mainstmts = _inline_stmt_stmts(mainstmts, sinlines, nil, map{}, st_m);
+            }
+            si_pass = si_pass + 1;
+        }
+        // Local Constant Propagation (Int + Pure Const FP64) + Dead Constant Store Elimination!
+        let cpi = 0;
+        while cpi < len(fns) {
+            let fnode = fns[cpi];
+            let forb = _copy_bmap(globals);
+            let fpi = 0;
+            while fpi < len(fnode.params) { forb[_param_name(fnode.params[fpi])] = true; fpi = fpi + 1; }
+            let cp_body = _const_prop_fn_body(_stmts_of2(fnode.body), forb);
+            fns[cpi] = map{ kind: "fn", name: fnode.name, params: fnode.params, body: map{ kind: "block", stmts: cp_body } };
+            cpi = cpi + 1;
+        }
+        let m_forb = map{}; let fri0 = 0;
+        while fri0 < len(fns) { _ai_stmts(_stmts_of2(fns[fri0].body), m_forb); fri0 = fri0 + 1; }
+        _funlit_idents_stmts(mainstmts, m_forb);
+        mainstmts = _const_prop_fn_body(mainstmts, m_forb);
     }
     let strings = map{ data: [], patches: [] };
     let keyids = map{};
@@ -11440,6 +12838,9 @@ fn compile_x64_raw(src, code_vaddr, dyn_plt) {
     let mxmmvars = map{};
     let mxmm_sign = false;
     let mxmm_abs = false;
+    let mxmm_consts = map{};
+    let mxmm_const_list = [];
+    let mxmm_stack_const_list = [];
     let mregvars = map{};
     if not _stmts_have_general_try(mainstmts) {
         let fn_refs = map{}; let fri = 0;
@@ -11456,6 +12857,9 @@ fn compile_x64_raw(src, code_vaddr, dyn_plt) {
         mxmmvars = mxmi.xmmvars;
         mxmm_sign = mxmi.sign_mask;
         mxmm_abs = mxmi.abs_mask;
+        mxmm_consts = try mxmi.xmm_consts catch map{};
+        mxmm_const_list = try mxmi.xmm_const_list catch [];
+        mxmm_stack_const_list = try mxmi.xmm_stack_const_list catch [];
         let mrskip = _copy_bmap(mboxed);
         let mxks = map_keys(mxmmvars); let mxi = 0;
         while mxi < len(mxks) { mrskip[mxks[mxi]] = true; mxi = mxi + 1; }
@@ -11483,11 +12887,13 @@ fn compile_x64_raw(src, code_vaddr, dyn_plt) {
     let mslots = map{
         names: map{}, n: 0, inlines: inlines, strings: strings, regvars: mregvars,
         xmmvars: mxmmvars, xmm_sign_mask: mxmm_sign, xmm_abs_mask: mxmm_abs,
+        xmm_consts: mxmm_consts, xmm_const_list: mxmm_const_list,
+        xmm_stack_consts: map{}, xmm_stack_const_list: mxmm_stack_const_list,
         uses_tmp: _stmts_use_tmp(mainstmts), tmpd: 0, keyids: keyids, funlits: funlits,
         strvars: map{}, ranges: map{}, fnstr: strtypes.fnstr, loops: [], try_stack: [],
         globals: globals, fnnames: fnnames, strfields: strfields, strlits: strlits,
         litbase: nglobals, boxed: mboxed, boxcaps: map{},
-        uses_exc: uses_exc, exc_top_addr: exc_top_addr, exc_val_addr: exc_val_addr,
+        uses_exc: uses_exc, uses_gc: uses_gc, exc_top_addr: exc_top_addr, exc_val_addr: exc_val_addr,
         arena_base_addr: arena_base_addr, dyn_plt: dyn_plt
     };
     mslots.n = _regsave_reserve(mslots);
@@ -11547,13 +12953,18 @@ fn compile_x64_raw(src, code_vaddr, dyn_plt) {
     if _calls_have(calls, "__pb_s4_f64_matvec") { labels["__pb_s4_f64_matvec"] = _emit_rt_s4_f64_matvec(code, calls); }
     if _calls_have(calls, "__pb_s4_f64_stencil5") { labels["__pb_s4_f64_stencil5"] = _emit_rt_s4_f64_stencil5(code, calls); }
     if _calls_have(calls, "__pb_s4_f64_fft_stage") { labels["__pb_s4_f64_fft_stage"] = _emit_rt_s4_f64_fft_stage(code, calls); }
+    if _calls_have(calls, "__pb_s4_f64_layernorm_relu") { labels["__pb_s4_f64_layernorm_relu"] = _emit_rt_s4_f64_layernorm_relu(code, calls); }
     if _calls_have(calls, "__pb_s4_bytes_count") { labels["__pb_s4_bytes_count"] = _emit_rt_s4_bytes_count(code, calls); }
     if _calls_have(calls, "__pb_s4_bytes_xor") { labels["__pb_s4_bytes_xor"] = _emit_rt_s4_bytes_xor(code, calls); }
     if _calls_have(calls, "__pb_s4_bytes_fill") { labels["__pb_s4_bytes_fill"] = _emit_rt_s4_bytes_fill(code, calls); }
     if _calls_have(calls, "__pb_s4_bytes_fill_linear") { labels["__pb_s4_bytes_fill_linear"] = _emit_rt_s4_bytes_fill_linear(code, calls); }
     if _calls_have(calls, "__pb_s4_bytes_fill_lut4") { labels["__pb_s4_bytes_fill_lut4"] = _emit_rt_s4_bytes_fill_lut4(code, calls); }
+    if _calls_have(calls, "__pb_s4_bytes_sobel3x3") { labels["__pb_s4_bytes_sobel3x3"] = _emit_rt_s4_bytes_sobel3x3(code, calls); }
+    if _calls_have(calls, "__pb_s4_bytes_find_u8") { labels["__pb_s4_bytes_find_u8"] = _emit_rt_s4_bytes_find_u8(code, calls); }
     if _calls_have(calls, "__pb_s4_bytes_crc32_ieee") { labels["__pb_s4_bytes_crc32_ieee"] = _emit_rt_s4_bytes_crc32_ieee(code, crc32_tbl_addr); }
     if _calls_have(calls, "__pb_s4_bytes_crc32c") { labels["__pb_s4_bytes_crc32c"] = _emit_rt_s4_bytes_crc32c(code); }
+    if _calls_have(calls, "__pb_s4_i64_groupby_sum") { labels["__pb_s4_i64_groupby_sum"] = _emit_rt_s4_i64_groupby_sum(code); }
+    if _calls_have(calls, "__pb_s4_i64_radix_sort32") { labels["__pb_s4_i64_radix_sort32"] = _emit_rt_s4_i64_radix_sort32(code); }
     if _calls_have(calls, "__pb_s4_i64_popcnt") { labels["__pb_s4_i64_popcnt"] = _emit_rt_s4_i64_popcnt(code, popcnt_cache_addr); }
     if _calls_have(calls, "__pb_has_avx2_fma") { labels["__pb_has_avx2_fma"] = _emit_rt_has_avx2_fma(code); }
 

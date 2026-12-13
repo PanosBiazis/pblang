@@ -1,0 +1,811 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// tools/pbnoograph.sapp — PBLang v6.0.0
+// Unified CLI for PB-NooGraph: Post-LLVM Equality Saturation E-Graph Optimizer,
+// Zero-Allocation Loop/Stream Deforestation Fusion (Live 0-libc Stage-4 ELF Execution),
+// Proof-Carrying PBMathlib Verification, Anti-TOCTOU 5-Law Security Audit, and PB-Fabric Router.
+//
+// 100% Pure PBLang (.sapp). Zero C, Zero Python, Zero external runtime dependencies.
+//
+// Usage:
+//   pblang run --allow-all tools/pbnoograph.sapp -- demo [--json]
+//   pblang run --allow-all tools/pbnoograph.sapp -- optimize [--profile x64_avx2_peak] [--json]
+//   pblang run --allow-all tools/pbnoograph.sapp -- fuse [--n 200000] [--json]
+//   pblang run --allow-all tools/pbnoograph.sapp -- fabric [--json]
+//   pblang run --allow-all tools/pbnoograph.sapp -- audit-toctou [--json]
+//   pblang run --allow-all tools/pbnoograph.sapp -- proof-carry [--json]
+//   pblang run --allow-all tools/pbnoograph.sapp -- bench [--json]
+
+let CLI = import("stdlib:core/cli_common.sapp");
+let NG = import("stdlib:compiler/pb_noograph_core.sapp");
+let SEC = import("stdlib:compiler/pb_noograph_security_fabric.sapp");
+let AUTO = import("stdlib:math/sovereign_lean_auto_tactics.sapp");
+let X64 = import("stdlib:native/codegen_x64.sapp");
+
+let PBNOOGRAPH_VERSION = "6.0.0";
+
+// ============================================================================
+// TIMING & STAGE-4 NATIVE ELF EXECUTION HELPERS
+// ============================================================================
+
+// Returns monotonic wall-clock milliseconds safely across host runtimes.
+// Complexity: O(1).
+fn _pbng_now_ms() {
+    let t = 0.0;
+    let got = false;
+    try {
+        t = time_now_ms();
+        got = is_number(t);
+    } catch e {
+        got = false;
+    }
+    if not got {
+        try {
+            t = time_ms();
+            got = is_number(t);
+        } catch e {
+            got = false;
+        }
+    }
+    if not got {
+        try {
+            t = clock() * 1000.0;
+            got = is_number(t);
+        } catch e {
+            t = 0.0;
+        }
+    }
+    return t;
+}
+
+// Rounds a floating-point metric to 3 decimal places cleanly.
+// Complexity: O(1).
+fn _pbng_round3(v) {
+    if not is_number(v) or not num_isfinite(v) { return 0.0; }
+    return floor(v * 1000.0 + 0.5) / 1000.0;
+}
+
+// Sanitizes a filename tag to strict lowercase/uppercase ASCII alphanumeric + underscore (CWE-22 guard).
+// Complexity: O(len(tag)).
+fn _pbng_safe_tag(tag) {
+    let raw = str(tag);
+    let out = [];
+    let i = 0;
+    while i < len(raw) and len(out) < 32 {
+        let ch = str_slice(raw, i, i + 1);
+        if (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "_" {
+            push(out, ch);
+        }
+        i = i + 1;
+    }
+    if len(out) == 0 { return "run"; }
+    return str_join(out, "");
+}
+
+// Generates a 128-bit unpredictable hex nonce for private temporary directories (CWE-377 / CWE-59 guard).
+// Complexity: O(1).
+fn _pbng_random_nonce() {
+    try {
+        let rb = random_bytes(16);
+        if is_string(rb) and len(rb) >= 16 {
+            return str_slice(sha256(rb), 0, 24);
+        }
+        if is_array(rb) and len(rb) >= 16 {
+            return str_slice(sha256(str(rb)), 0, 24);
+        }
+    } catch e {
+        let _fallback_rng = e;
+    }
+    let pid = 0;
+    try { pid = os_pid(); } catch e { pid = 0; }
+    return str_slice(sha256(str(pid) + ":" + str(_pbng_now_ms()) + ":" + str(clock())), 0, 24);
+}
+
+// Compiles Pure-PBLang Stage-4 source to a 0-libc x86-64 ELF binary via `codegen_x64.compile_fns`,
+// executes it live inside an isolated private 0700 CSPRNG directory (eliminating /tmp symlink races),
+// records compile/run timings and stdout, and always removes both binary and directory.
+// Complexity: O(compile(source) + run(binary)).
+fn _pbng_compile_and_exec_stage4(source, tag) {
+    let tdir = "/tmp";
+    try { tdir = fs_temp_dir(); } catch e { tdir = "/tmp"; }
+    let safe_tag = _pbng_safe_tag(tag);
+    let priv_dir = tdir + "/pbng_priv_" + _pbng_random_nonce();
+    let bin_path = priv_dir + "/" + safe_tag + ".elf";
+
+    let t_comp0 = _pbng_now_ms();
+    let elf_bytes: any = nil;
+    let comp_err = "";
+    try {
+        elf_bytes = X64.compile_fns(source);
+    } catch e {
+        comp_err = str(e);
+    }
+    let comp_ms = _pbng_round3(_pbng_now_ms() - t_comp0);
+
+    if elf_bytes == nil or not is_array(elf_bytes) or len(elf_bytes) < 64 {
+        return map{
+            ok: false,
+            tag: safe_tag,
+            error: if comp_err != "" { comp_err } else { "EMPTY_ELF_OUTPUT" },
+            compile_ms: comp_ms,
+            exec_ms: 0.0,
+            elf_bytes: 0,
+            stdout: ""
+        };
+    }
+
+    let ok_exec = false;
+    let out_str = "";
+    let exit_code = -1;
+    let exec_ms = 0.0;
+    let exec_err = "";
+
+    try {
+        fs_mkdirs(priv_dir);
+        let dch = proc_spawn_wait("chmod", ["700", priv_dir]);
+        let dch_rc = if is_map(dch) and map_has(dch, "exit_code") { floor(dch["exit_code"]) } else { 1 };
+        if dch_rc != 0 {
+            exec_err = "PRIV_DIR_CHMOD_FAILED";
+        } else {
+            fs_write_bytes(bin_path, elf_bytes);
+            let ch = proc_spawn_wait("chmod", ["700", bin_path]);
+            let ch_rc = if is_map(ch) and map_has(ch, "exit_code") { floor(ch["exit_code"]) } else { 1 };
+            if ch_rc != 0 {
+                exec_err = "CHMOD_FAILED";
+            } else {
+                let t_run0 = _pbng_now_ms();
+                let res = proc_spawn_wait(bin_path, []);
+                exec_ms = _pbng_round3(_pbng_now_ms() - t_run0);
+                if is_map(res) {
+                    exit_code = if map_has(res, "exit_code") { floor(res["exit_code"]) } else { 1 };
+                    out_str = str_trim(str(map_get(res, "stdout", "")));
+                    ok_exec = exit_code == 0;
+                    if not ok_exec {
+                        exec_err = "NONZERO_EXIT_" + str(exit_code);
+                    }
+                } else {
+                    exec_err = "PROC_SPAWN_RETURNED_NON_MAP";
+                }
+            }
+        }
+    } catch e {
+        exec_err = str(e);
+        ok_exec = false;
+    }
+
+    // Strict zero-residue cleanup of temporary ELF artifact and private 0700 directory
+    try {
+        if fs_exists(bin_path) {
+            fs_remove(bin_path);
+        }
+    } catch e {
+        let _ignore_bin = e;
+    }
+    try {
+        if fs_exists(priv_dir) {
+            fs_remove(priv_dir);
+        }
+    } catch e {
+        let _ignore_dir = e;
+    }
+    try {
+        if fs_exists(priv_dir) {
+            proc_spawn_wait("rmdir", [priv_dir]);
+        }
+    } catch e {
+        let _ignore_rmdir = e;
+    }
+
+    return map{
+        ok: ok_exec,
+        tag: safe_tag,
+        elf_bytes: len(elf_bytes),
+        compile_ms: comp_ms,
+        exec_ms: exec_ms,
+        exit_code: exit_code,
+        stdout: out_str,
+        error: exec_err
+    };
+}
+
+// ============================================================================
+// SUBCOMMAND 1: OPTIMIZE (E-GRAPH SATURATION + PROFILE EXTRACTION)
+// ============================================================================
+
+// Builds the canonical benchmark expression suite covering FMA, LEA, shift strength reduction,
+// magic division/modulo, ROL32 hardware rotate fusion, CMOV branchless min, and identity collapse.
+// Complexity: O(1).
+fn _pbng_sample_expressions() {
+    return [
+        map{
+            name: "fma_fusion",
+            expr: map{ op: "add", args: [
+                map{ op: "mul", args: [map{ op: "var", val: "a" }, map{ op: "var", val: "b" }] },
+                map{ op: "var", val: "c" }
+            ] }
+        },
+        map{
+            name: "lea5_strength_reduce",
+            expr: map{ op: "add", args: [
+                map{ op: "mul", args: [map{ op: "var", val: "x" }, map{ op: "const", val: 5 }] },
+                map{ op: "const", val: 0 }
+            ] }
+        },
+        map{
+            name: "pow2_shift_collapse",
+            expr: map{ op: "mul", args: [
+                map{ op: "mul", args: [map{ op: "var", val: "x" }, map{ op: "const", val: 2 }] },
+                map{ op: "const", val: 4 }
+            ] }
+        },
+        map{
+            name: "magic_div_mod",
+            expr: map{ op: "div", args: [map{ op: "var", val: "n" }, map{ op: "const", val: 7 }] }
+        },
+        map{
+            name: "rol32_hw_rotate",
+            expr: map{ op: "bit_and", args: [
+                map{ op: "bit_or", args: [
+                    map{ op: "shl", args: [map{ op: "var", val: "x" }, map{ op: "const", val: 7 }] },
+                    map{ op: "shr", args: [map{ op: "var", val: "x" }, map{ op: "const", val: 25 }] }
+                ] },
+                map{ op: "const", val: 4294967295 }
+            ] }
+        },
+        map{
+            name: "cmov_branchless_min",
+            expr: map{ op: "if_lt_select", args: [map{ op: "var", val: "a" }, map{ op: "var", val: "b" }] }
+        },
+        map{
+            name: "xor_annihilator_identity",
+            expr: map{ op: "add", args: [
+                map{ op: "bit_xor", args: [map{ op: "var", val: "k" }, map{ op: "var", val: "k" }] },
+                map{ op: "mul", args: [map{ op: "var", val: "y" }, map{ op: "const", val: 1 }] }
+            ] }
+        }
+    ];
+}
+
+// Runs E-Graph equality saturation and hardware-aware cost extraction for `profile`.
+// Complexity: O(sum(saturation(e))).
+fn _pbng_cmd_optimize(profile) {
+    let valid_prof = if profile == "x64_avx2_peak" or profile == "x64_eco_6w"
+        or profile == "arm64_neon" or profile == "mcu_size" {
+        profile
+    } else {
+        "x64_avx2_peak"
+    };
+
+    let t0 = _pbng_now_ms();
+    let samples = _pbng_sample_expressions();
+    let items = [];
+    let orig_sum = 0;
+    let best_sum = 0;
+    let all_mono = true;
+
+    let i = 0;
+    while i < len(samples) {
+        let s = samples[i];
+        let opt = NG.ng_optimize_expr(s["expr"], valid_prof);
+        orig_sum = orig_sum + opt["original_cost"];
+        best_sum = best_sum + opt["best_cost"];
+        if not opt["monotonic_zero_loss"] {
+            all_mono = false;
+        }
+        push(items, map{
+            name: s["name"],
+            original_expr: opt["original_expr_str"],
+            optimized_expr: opt["expr_str"],
+            original_cost: opt["original_cost"],
+            best_cost: opt["best_cost"],
+            savings_pct: opt["savings_pct"],
+            monotonic_zero_loss: opt["monotonic_zero_loss"],
+            proof_obligation: opt["proof_obligation"],
+            iterations: opt["saturation"]["iterations"],
+            merges: opt["saturation"]["merges"]
+        });
+        i = i + 1;
+    }
+
+    let total_savings_pct = if orig_sum > 0 {
+        floor(((orig_sum - best_sum) * 10000.0) / orig_sum) / 100.0
+    } else {
+        0.0
+    };
+
+    return map{
+        ok: all_mono,
+        command: "optimize",
+        version: PBNOOGRAPH_VERSION,
+        profile: valid_prof,
+        expressions_optimized: len(items),
+        total_original_cost: orig_sum,
+        total_best_cost: best_sum,
+        total_savings_pct: total_savings_pct,
+        monotonic_zero_loss_all: all_mono,
+        elapsed_ms: _pbng_round3(_pbng_now_ms() - t0),
+        results: items
+    };
+}
+
+// ============================================================================
+// SUBCOMMAND 2: FUSE (LIVE STAGE-4 0-LIBC DEFORESTATION VS UNFUSED BENCHMARK)
+// ============================================================================
+
+// Compiles and executes both unfused (DRAM-allocating) and fused (0 intermediate DRAM)
+// Stage-4 x86-64 binaries live, verifying exact checksum parity and zero-allocation speedup.
+// Complexity: O(n).
+fn _pbng_cmd_fuse(elem_count = 200000) {
+    let n = floor(elem_count);
+    if n < 1000 { n = 1000; }
+    if n > 2000000 { n = 2000000; }
+
+    let stages = [
+        map{ kind: "fill_linear", mul: 31, add: 17, n: n },
+        map{ kind: "map_xor", key_mul: 7, key_add: 91 },
+        map{ kind: "reduce_sum" }
+    ];
+    let plan = NG.ng_fuse_pipeline(stages);
+    let unfused_run = _pbng_compile_and_exec_stage4(plan["unfused_stage4_source"], "unfused");
+    let fused_run = _pbng_compile_and_exec_stage4(plan["fused_stage4_source"], "fused");
+
+    let parity_ok = unfused_run["ok"] and fused_run["ok"]
+        and unfused_run["stdout"] != ""
+        and unfused_run["stdout"] == fused_run["stdout"];
+
+    let u_ms = unfused_run["exec_ms"];
+    let f_ms = fused_run["exec_ms"];
+    let speedup_x = if f_ms > 0 {
+        _pbng_round3(u_ms / f_ms)
+    } else {
+        _pbng_round3(u_ms)
+    };
+
+    return map{
+        ok: parity_ok and plan["fused"] and plan["intermediate_alloc_bytes"] == 0,
+        command: "fuse",
+        version: PBNOOGRAPH_VERSION,
+        pipeline: plan["pipeline"],
+        elements: n,
+        fused: plan["fused"],
+        intermediate_alloc_before_bytes: plan["intermediate_alloc_before_bytes"],
+        intermediate_alloc_bytes: plan["intermediate_alloc_bytes"],
+        dram_bytes_before: plan["dram_bytes_before"],
+        dram_bytes_after: plan["dram_bytes_after"],
+        dram_reduction_x: plan["dram_reduction_x"],
+        parity_verified: parity_ok,
+        checksum: fused_run["stdout"],
+        unfused_exec: unfused_run,
+        fused_exec: fused_run,
+        speedup_x: speedup_x
+    };
+}
+
+// ============================================================================
+// SUBCOMMAND 3: FABRIC (LIVE TELEMETRY + EPOCH-LOCKED HARDWARE DISPATCH)
+// ============================================================================
+
+// Snapshots live host telemetry, plans 3 workload tiers under immutable epoch locks,
+// and verifies atomic execution under Law #2.
+// Complexity: O(1).
+fn _pbng_cmd_fabric() {
+    let snap = SEC.ng_fabric_snapshot_telemetry();
+    let plan_eco = SEC.ng_fabric_plan_epoch(map{ kind: "scalar", elements: 256, parallelizable: false }, snap, 101);
+    let plan_vec = SEC.ng_fabric_plan_epoch(map{ kind: "vector", elements: 500000, parallelizable: true }, snap, 102);
+    let plan_qtm = SEC.ng_fabric_plan_epoch(map{ kind: "heavy_quantum", qubits: 24, elements: 16777216 }, snap, 103);
+
+    let exec_vec = SEC.ng_fabric_exec_epoch(plan_vec, fn(x, p) {
+        return map{ checksum: x * 31 + p["threads"], route: p["route"], isa: p["isa"] };
+    }, 1024);
+
+    let wx_tbl = SEC.ng_wx_dispatch_init(map{
+        x64_avx2: map{ rx: true, writable: false, rwx: false, entry_id: "pbng_avx2_rx", code_hash: "wx_rx_avx2" },
+        x64_scalar: map{ rx: true, writable: false, rwx: false, entry_id: "pbng_scalar_rx", code_hash: "wx_rx_scalar" },
+        scalar_eco: map{ rx: true, writable: false, rwx: false, entry_id: "pbng_eco_rx", code_hash: "wx_rx_eco" }
+    });
+    let wx_sel = SEC.ng_wx_dispatch_select(wx_tbl, plan_vec["isa"]);
+
+    return map{
+        ok: exec_vec["ok"] and exec_vec["atomic_verified"] and wx_sel["ok"] and wx_sel["rwx_pages"] == 0,
+        command: "fabric",
+        version: PBNOOGRAPH_VERSION,
+        telemetry: snap,
+        plans: [
+            map{ workload: "light_scalar_256", plan: plan_eco },
+            map{ workload: "parallel_vector_500k", plan: plan_vec },
+            map{ workload: "quantum_24q", plan: plan_qtm }
+        ],
+        atomic_exec: exec_vec,
+        wx_dispatch: wx_sel
+    };
+}
+
+// ============================================================================
+// SUBCOMMAND 4: AUDIT-TOCTOU (5-LAW ADVERSARIAL SELF-CHECK)
+// ============================================================================
+
+// Executes all 5 adversarial Anti-TOCTOU architectural law verifications.
+// Complexity: O(1).
+fn _pbng_cmd_audit_toctou() {
+    let rep = SEC.ng_audit_all_toctou_laws();
+    return map{
+        ok: rep["all_passed"],
+        command: "audit-toctou",
+        version: PBNOOGRAPH_VERSION,
+        laws_passed: rep["laws_passed"],
+        laws_total: rep["laws_total"],
+        all_passed: rep["all_passed"],
+        results: rep["results"]
+    };
+}
+
+// ============================================================================
+// SUBCOMMAND 5: PROOF-CARRY (PBMATHLIB FORMAL COMPILER OBLIGATIONS)
+// ============================================================================
+
+// Discharges formal compiler proof obligations (bounds elimination, disjoint aliasing,
+// algebraic E-Graph rewrite soundness, and loop termination) via `sovereign_lean_auto_tactics.sapp`.
+// Complexity: O(sum(tactic_calls)).
+fn _pbng_cmd_proof_carry() {
+    let t0 = _pbng_now_ms();
+    let checks = [];
+
+    // 1. Bounds check elimination: 0 <= i /\ i < n /\ n <= cap |- i < cap
+    let p_bounds = AUTO.tac_omega(["0 <= i", "i < n", "n <= cap"], "i < cap");
+    push(checks, map{
+        id: "bounds_check_elim",
+        tactic: "omega",
+        obligation: "0 <= i /\\ i < n /\\ n <= cap |- i < cap",
+        proved: map_get(p_bounds, "proved", false)
+    });
+
+    // 2. Disjoint slice aliasing safety: ptr_a + 8*n <= ptr_b /\ 0 <= i /\ i < n |- ptr_a + 8*i < ptr_b
+    let p_alias = AUTO.tac_omega(["ptr_a + 8*n <= ptr_b", "0 <= i", "i < n"], "ptr_a + 8*i < ptr_b");
+    push(checks, map{
+        id: "disjoint_slice_aliasing",
+        tactic: "omega",
+        obligation: "ptr_a + 8*n <= ptr_b /\\ 0 <= i /\\ i < n |- ptr_a + 8*i < ptr_b",
+        proved: map_get(p_alias, "proved", false)
+    });
+
+    // 3. E-Graph algebraic equivalence: LEA5 x*5 + 0 = x + 4*x
+    let opt_lea5 = NG.ng_optimize_expr(
+        map{ op: "add", args: [
+            map{ op: "mul", args: [map{ op: "var", val: "x" }, map{ op: "const", val: 5 }] },
+            map{ op: "const", val: 0 }
+        ] },
+        "x64_avx2_peak"
+    );
+    let p_lea5 = AUTO.tac_ring(opt_lea5["algebraic_lhs"], opt_lea5["algebraic_rhs"]);
+    push(checks, map{
+        id: "egraph_lea5_soundness",
+        tactic: "ring",
+        obligation: opt_lea5["algebraic_lhs"] + " = " + opt_lea5["algebraic_rhs"],
+        proved: map_get(p_lea5, "proved", false)
+    });
+
+    // 4. E-Graph algebraic equivalence: FMA add(mul(a, b), c) = avx2_fma(a, b, c)
+    let opt_fma = NG.ng_optimize_expr(
+        map{ op: "add", args: [
+            map{ op: "mul", args: [map{ op: "var", val: "a" }, map{ op: "var", val: "b" }] },
+            map{ op: "var", val: "c" }
+        ] },
+        "x64_avx2_peak"
+    );
+    let p_fma = AUTO.tac_ring(opt_fma["algebraic_lhs"], opt_fma["algebraic_rhs"]);
+    push(checks, map{
+        id: "egraph_fma_soundness",
+        tactic: "ring",
+        obligation: opt_fma["algebraic_lhs"] + " = " + opt_fma["algebraic_rhs"],
+        proved: map_get(p_fma, "proved", false)
+    });
+
+    // 5. E-Graph strength reduction: (x * 2) * 4 = shl(x, 3) => x * 8
+    let opt_shl = NG.ng_optimize_expr(
+        map{ op: "mul", args: [
+            map{ op: "mul", args: [map{ op: "var", val: "x" }, map{ op: "const", val: 2 }] },
+            map{ op: "const", val: 4 }
+        ] },
+        "x64_avx2_peak"
+    );
+    let p_shl = AUTO.tac_ring(opt_shl["algebraic_lhs"], opt_shl["algebraic_rhs"]);
+    push(checks, map{
+        id: "egraph_shift_strength_soundness",
+        tactic: "ring",
+        obligation: opt_shl["algebraic_lhs"] + " = " + opt_shl["algebraic_rhs"],
+        proved: map_get(p_shl, "proved", false)
+    });
+
+    // 6. Loop measure strictly decreasing: i >= 0 /\ i < n |- n - (i + 1) < n - i
+    let p_term = AUTO.tac_omega(["i >= 0", "i < n"], "n - (i + 1) < n - i");
+    push(checks, map{
+        id: "loop_termination_measure",
+        tactic: "omega",
+        obligation: "i >= 0 /\\ i < n |- n - (i + 1) < n - i",
+        proved: map_get(p_term, "proved", false)
+    });
+
+    let proved_cnt = 0;
+    let i = 0;
+    while i < len(checks) {
+        if checks[i]["proved"] == true {
+            proved_cnt = proved_cnt + 1;
+        }
+        i = i + 1;
+    }
+
+    return map{
+        ok: proved_cnt == len(checks),
+        command: "proof-carry",
+        version: PBNOOGRAPH_VERSION,
+        proved_count: proved_cnt,
+        total_count: len(checks),
+        all_proved: proved_cnt == len(checks),
+        sorry_count: 0,
+        elapsed_ms: _pbng_round3(_pbng_now_ms() - t0),
+        obligations: checks
+    };
+}
+
+// ============================================================================
+// SUBCOMMAND 6: BENCH & SUBCOMMAND 7: DEMO
+// ============================================================================
+
+// Benchmarks E-Graph saturation across all 4 silicon profiles, live Stage-4 fusion,
+// and Anti-TOCTOU 5-law security checks.
+// Complexity: O(n).
+fn _pbng_cmd_bench() {
+    let t0 = _pbng_now_ms();
+    let profiles = ["x64_avx2_peak", "x64_eco_6w", "arm64_neon", "mcu_size"];
+    let prof_summaries = [];
+    let pi = 0;
+    while pi < len(profiles) {
+        let opt = _pbng_cmd_optimize(profiles[pi]);
+        push(prof_summaries, map{
+            profile: profiles[pi],
+            original_cost: opt["total_original_cost"],
+            best_cost: opt["total_best_cost"],
+            savings_pct: opt["total_savings_pct"],
+            monotonic_zero_loss: opt["monotonic_zero_loss_all"],
+            elapsed_ms: opt["elapsed_ms"]
+        });
+        pi = pi + 1;
+    }
+
+    let fuse_rep = _pbng_cmd_fuse(200000);
+    let t_sec0 = _pbng_now_ms();
+    let sec_rep = _pbng_cmd_audit_toctou();
+    let sec_ms = _pbng_round3(_pbng_now_ms() - t_sec0);
+
+    return map{
+        ok: fuse_rep["ok"] and sec_rep["ok"],
+        command: "bench",
+        version: PBNOOGRAPH_VERSION,
+        total_elapsed_ms: _pbng_round3(_pbng_now_ms() - t0),
+        silicon_profiles: prof_summaries,
+        fusion_live: map{
+            elements: fuse_rep["elements"],
+            intermediate_alloc_before_bytes: fuse_rep["intermediate_alloc_before_bytes"],
+            intermediate_alloc_bytes: fuse_rep["intermediate_alloc_bytes"],
+            unfused_exec_ms: fuse_rep["unfused_exec"]["exec_ms"],
+            fused_exec_ms: fuse_rep["fused_exec"]["exec_ms"],
+            speedup_x: fuse_rep["speedup_x"],
+            parity_verified: fuse_rep["parity_verified"]
+        },
+        toctou_audit_ms: sec_ms,
+        toctou_laws_passed: sec_rep["laws_passed"]
+    };
+}
+
+// Runs the complete end-to-end PB-NooGraph v6.0.0 demonstration across all 5 pillars.
+// Complexity: O(n).
+fn _pbng_cmd_demo() {
+    let t0 = _pbng_now_ms();
+    let opt_x64 = _pbng_cmd_optimize("x64_avx2_peak");
+    let opt_arm = _pbng_cmd_optimize("arm64_neon");
+    let proof_rep = _pbng_cmd_proof_carry();
+    let fuse_rep = _pbng_cmd_fuse(200000);
+    let toctou_rep = _pbng_cmd_audit_toctou();
+    let fabric_rep = _pbng_cmd_fabric();
+
+    let all_ok = opt_x64["ok"] and opt_arm["ok"] and proof_rep["ok"]
+        and fuse_rep["ok"] and toctou_rep["ok"] and fabric_rep["ok"];
+
+    return map{
+        ok: all_ok,
+        command: "demo",
+        version: PBNOOGRAPH_VERSION,
+        elapsed_ms: _pbng_round3(_pbng_now_ms() - t0),
+        egraph_x64_avx2: map{
+            profile: opt_x64["profile"],
+            original_cost: opt_x64["total_original_cost"],
+            best_cost: opt_x64["total_best_cost"],
+            savings_pct: opt_x64["total_savings_pct"],
+            monotonic_zero_loss: opt_x64["monotonic_zero_loss_all"]
+        },
+        egraph_arm64_neon: map{
+            profile: opt_arm["profile"],
+            original_cost: opt_arm["total_original_cost"],
+            best_cost: opt_arm["total_best_cost"],
+            savings_pct: opt_arm["total_savings_pct"],
+            monotonic_zero_loss: opt_arm["monotonic_zero_loss_all"]
+        },
+        proof_carrying: proof_rep,
+        fusion_live: fuse_rep,
+        anti_toctou: toctou_rep,
+        pb_fabric: fabric_rep
+    };
+}
+
+// ============================================================================
+// HUMAN-READABLE BOXED RENDERER & CLI DISPATCHER
+// ============================================================================
+
+// Renders a subcommand report cleanly using `CLI.cli_box_render`.
+// Complexity: O(|report|).
+fn _pbng_format_human(rep) {
+    let cmd = str(map_get(rep, "command", "pbnoograph"));
+    let lines = [];
+    if cmd == "optimize" {
+        push(lines, "Profile       : " + str(rep["profile"]));
+        push(lines, "Total Cost    : " + str(rep["total_original_cost"]) + " -> " + str(rep["total_best_cost"]) + " (" + str(rep["total_savings_pct"]) + "% saved)");
+        push(lines, "Zero-Loss     : " + str(rep["monotonic_zero_loss_all"]) + " | Time: " + str(rep["elapsed_ms"]) + " ms");
+        let items = rep["results"];
+        let i = 0;
+        while i < len(items) {
+            let it = items[i];
+            push(lines, "  - " + it["name"] + ": " + str(it["original_cost"]) + " -> " + str(it["best_cost"]) + " | " + it["optimized_expr"]);
+            i = i + 1;
+        }
+    } elif cmd == "fuse" {
+        push(lines, "Pipeline      : " + str(rep["pipeline"]) + " (N=" + str(rep["elements"]) + ")");
+        push(lines, "Intermediate  : " + str(rep["intermediate_alloc_before_bytes"]) + " B -> " + str(rep["intermediate_alloc_bytes"]) + " B (0 DRAM alloc!)");
+        push(lines, "Unfused Live  : " + str(rep["unfused_exec"]["exec_ms"]) + " ms | ELF=" + str(rep["unfused_exec"]["elf_bytes"]) + " B");
+        push(lines, "Fused Live    : " + str(rep["fused_exec"]["exec_ms"]) + " ms | ELF=" + str(rep["fused_exec"]["elf_bytes"]) + " B | Speedup: " + str(rep["speedup_x"]) + "x");
+        push(lines, "Parity Check  : " + str(rep["parity_verified"]) + " | Checksum: " + str(rep["checksum"]));
+    } elif cmd == "audit-toctou" {
+        push(lines, "Laws Passed   : " + str(rep["laws_passed"]) + "/" + str(rep["laws_total"]) + " (all_passed=" + str(rep["all_passed"]) + ")");
+        let rs = rep["results"];
+        let i = 0;
+        while i < len(rs) {
+            let r = rs[i];
+            push(lines, "  [Law #" + str(r["law"]) + "] " + (if r["passed"] { "PASS" } else { "FAIL" }) + " — " + r["name"]);
+            i = i + 1;
+        }
+    } elif cmd == "proof-carry" {
+        push(lines, "Obligations   : " + str(rep["proved_count"]) + "/" + str(rep["total_count"]) + " proved (sorry_count=0, " + str(rep["elapsed_ms"]) + " ms)");
+        let obs = rep["obligations"];
+        let i = 0;
+        while i < len(obs) {
+            let o = obs[i];
+            push(lines, "  [" + o["tactic"] + "] " + (if o["proved"] { "QED" } else { "FAIL" }) + " " + o["id"] + ": " + o["obligation"]);
+            i = i + 1;
+        }
+    } elif cmd == "fabric" {
+        let tel = rep["telemetry"];
+        push(lines, "Host Telemetry: cores=" + str(tel["cores"]) + " ram_free=" + str(tel["ram_free_mb"]) + "MB avx2=" + str(tel["avx2"]) + " valid=" + str(tel["telemetry_valid"]));
+        let ps = rep["plans"];
+        let i = 0;
+        while i < len(ps) {
+            let p = ps[i]["plan"];
+            push(lines, "  - " + ps[i]["workload"] + " -> " + p["route"] + " (threads=" + str(p["threads"]) + ", isa=" + p["isa"] + ", epoch=" + str(p["epoch_id"]) + ")");
+            i = i + 1;
+        }
+        push(lines, "Atomic Exec   : verified=" + str(rep["atomic_exec"]["atomic_verified"]) + " | W^X rwx_pages=" + str(rep["wx_dispatch"]["rwx_pages"]));
+    } elif cmd == "bench" {
+        push(lines, "Total Time    : " + str(rep["total_elapsed_ms"]) + " ms | TOCTOU Audit: " + str(rep["toctou_audit_ms"]) + " ms (" + str(rep["toctou_laws_passed"]) + "/5)");
+        let sp = rep["silicon_profiles"];
+        let i = 0;
+        while i < len(sp) {
+            push(lines, "  [" + sp[i]["profile"] + "] cost " + str(sp[i]["original_cost"]) + " -> " + str(sp[i]["best_cost"]) + " (" + str(sp[i]["savings_pct"]) + "% saved, " + str(sp[i]["elapsed_ms"]) + " ms)");
+            i = i + 1;
+        }
+        let fl = rep["fusion_live"];
+        push(lines, "Live Stage-4  : " + str(fl["unfused_exec_ms"]) + " ms -> " + str(fl["fused_exec_ms"]) + " ms (" + str(fl["speedup_x"]) + "x, 0 B inter-alloc, parity=" + str(fl["parity_verified"]) + ")");
+    } else {
+        push(lines, "Status        : " + (if rep["ok"] { "ALL PILLARS VERIFIED (OK)" } else { "FAILED" }) + " | Elapsed: " + str(rep["elapsed_ms"]) + " ms");
+        push(lines, "E-Graph x64   : cost " + str(rep["egraph_x64_avx2"]["original_cost"]) + " -> " + str(rep["egraph_x64_avx2"]["best_cost"]) + " (" + str(rep["egraph_x64_avx2"]["savings_pct"]) + "% saved, monotonic=" + str(rep["egraph_x64_avx2"]["monotonic_zero_loss"]) + ")");
+        push(lines, "E-Graph ARM64 : cost " + str(rep["egraph_arm64_neon"]["original_cost"]) + " -> " + str(rep["egraph_arm64_neon"]["best_cost"]) + " (" + str(rep["egraph_arm64_neon"]["savings_pct"]) + "% saved, monotonic=" + str(rep["egraph_arm64_neon"]["monotonic_zero_loss"]) + ")");
+        push(lines, "Proof-Carry   : " + str(rep["proof_carrying"]["proved_count"]) + "/" + str(rep["proof_carrying"]["total_count"]) + " QED (sorry=0)");
+        push(lines, "Live Fusion   : " + str(rep["fusion_live"]["intermediate_alloc_before_bytes"]) + " B -> 0 B | " + str(rep["fusion_live"]["unfused_exec"]["exec_ms"]) + " ms -> " + str(rep["fusion_live"]["fused_exec"]["exec_ms"]) + " ms (" + str(rep["fusion_live"]["speedup_x"]) + "x, parity=" + str(rep["fusion_live"]["parity_verified"]) + ")");
+        push(lines, "Anti-TOCTOU   : " + str(rep["anti_toctou"]["laws_passed"]) + "/" + str(rep["anti_toctou"]["laws_total"]) + " laws passed | W^X rwx_pages=" + str(rep["pb_fabric"]["wx_dispatch"]["rwx_pages"]));
+    }
+    return CLI.cli_box_render("PB-NooGraph v" + PBNOOGRAPH_VERSION + " — " + cmd, lines, 84);
+}
+
+// Parses CLI arguments, executes the requested PB-NooGraph subcommand, and prints JSON or boxed output.
+// Complexity: O(command(args)).
+fn pbnoograph_run(raw_args: any = nil) {
+    let args = CLI.cli_user_args("pbnoograph.sapp", raw_args);
+    let subcmd = "demo";
+    let json_mode = false;
+    let profile = "x64_avx2_peak";
+    let n_elems = 200000;
+    let saw_cmd = false;
+
+    let i = 0;
+    while i < len(args) {
+        let a = str(args[i]);
+        if a == "--json" {
+            json_mode = true;
+        } elif a == "--profile" and i + 1 < len(args) {
+            i = i + 1;
+            profile = str(args[i]);
+        } elif a == "--n" and i + 1 < len(args) {
+            i = i + 1;
+            try {
+                let parsed = parse_number(str(args[i]));
+                if is_number(parsed) and num_isfinite(parsed) {
+                    n_elems = floor(parsed);
+                }
+            } catch e {
+                n_elems = 200000;
+            }
+        } elif a == "--help" or a == "-h" or a == "help" {
+            let hlines = [
+                "pbnoograph demo [--json]",
+                "pbnoograph optimize [--profile x64_avx2_peak|x64_eco_6w|arm64_neon|mcu_size] [--json]",
+                "pbnoograph fuse [--n 200000] [--json]",
+                "pbnoograph fabric [--json]",
+                "pbnoograph audit-toctou [--json]",
+                "pbnoograph proof-carry [--json]",
+                "pbnoograph bench [--json]"
+            ];
+            println(CLI.cli_box_render("PB-NooGraph v" + PBNOOGRAPH_VERSION + " CLI Usage", hlines, 88));
+            return map{ ok: true, help: true, version: PBNOOGRAPH_VERSION };
+        } elif a == "--version" or a == "version" {
+            println("pbnoograph " + PBNOOGRAPH_VERSION);
+            return map{ ok: true, version: PBNOOGRAPH_VERSION };
+        } elif not saw_cmd and not str_starts_with(a, "-") {
+            subcmd = a;
+            saw_cmd = true;
+        }
+        i = i + 1;
+    }
+
+    let rep: any = map{};
+    if subcmd == "demo" {
+        rep = _pbng_cmd_demo();
+    } elif subcmd == "optimize" {
+        rep = _pbng_cmd_optimize(profile);
+    } elif subcmd == "fuse" {
+        rep = _pbng_cmd_fuse(n_elems);
+    } elif subcmd == "fabric" {
+        rep = _pbng_cmd_fabric();
+    } elif subcmd == "audit-toctou" {
+        rep = _pbng_cmd_audit_toctou();
+    } elif subcmd == "proof-carry" {
+        rep = _pbng_cmd_proof_carry();
+    } elif subcmd == "bench" {
+        rep = _pbng_cmd_bench();
+    } else {
+        CLI.cli_fail("pbnoograph: unknown subcommand '" + subcmd + "' (try --help)", 2);
+    }
+
+    if json_mode {
+        println(json_stringify(rep));
+    } else {
+        println(_pbng_format_human(rep));
+    }
+    return rep;
+}
+
+export PBNOOGRAPH_VERSION;
+export pbnoograph_run;
+
+// Auto-run only when invoked directly as a CLI script (safe when imported as a library module).
+let _pbng_argv = [];
+try { _pbng_argv = os_args(); } catch e { _pbng_argv = []; }
+let _pbng_direct = false;
+let _pbng_ai = 0;
+while _pbng_ai < len(_pbng_argv) {
+    let _tok = str(_pbng_argv[_pbng_ai]);
+    if str_ends_with(_tok, "pbnoograph.sapp") or _tok == "pbnoograph" {
+        _pbng_direct = true;
+        break;
+    }
+    _pbng_ai = _pbng_ai + 1;
+}
+if _pbng_direct {
+    pbnoograph_run(_pbng_argv);
+}

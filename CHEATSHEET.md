@@ -1,6 +1,6 @@
 # PBLang Cheat Sheet (for Humans & LLMs)
 
-> **Version:** `PBLang 5.29.0` · **File extension:** `.sapp` · **Zero external runtime dependencies**  
+> **Version:** `PBLang 6.0.0` (`PB-NooGraph`) · **File extension:** `.sapp` · **Zero external runtime dependencies**  
 > Designed as a single-page, high-signal reference so both **human developers** and **LLMs / AI coding agents** can write idiomatic, decoupled, compile-clean `.sapp` code on the first try.
 
 ---
@@ -15,8 +15,10 @@ pblang repl                                 # Launch interactive REPL
 pblang check app.sapp                       # Static type, safety & @nogc check (0 errors = ready)
 pblang lint app.sapp                        # Pure-PBLang strict static lint + Levenshtein hints (tools/pblint.sapp)
 pblang test tests/                          # Run test suite (--coverage for HTML/JSON coverage)
-pblang run tools/pbprove.sapp -- mathlib --json  # PBMathlib 217+ Lean-4.36-class prover (221 verified theorems, 0 sorry)
-pblang run tools/pbprove.sapp -- bench --json    # Automated tactic latency benchmark (positivity/gcongr/aesop/contrapose/exfalso/congr/calc/by_cases/induct/grind/ring/omega/linarith/nlinarith/simp/norm_num/tauto/decide)
+pblang run --allow-all tools/pbnoograph.sapp -- demo --json          # PB-NooGraph v6.0.0 (E-Graph, 0-B Fusion, 5 Anti-TOCTOU Laws)
+pblang run --allow-all tools/pbnoograph.sapp -- audit-toctou --json  # Dedicated adversarial All 5 Anti-TOCTOU Laws audit
+pblang run tools/pbprove.sapp -- mathlib --json  # PBMathlib 257+ Lean-4.36-class prover (261 verified theorems, 0 sorry)
+pblang run tools/pbprove.sapp -- bench --json    # Automated tactic latency benchmark (push_neg/linear_combination/proof_carry/positivity/gcongr/aesop/grind/ring/omega/linarith/nlinarith/simp/norm_num/tauto/decide)
 pblang run tools/pbtest_isolated.sapp --allow-all -- --root . --workers 4 --changed --json  # Smart isolated least-privilege test runner
 pblang run tools/pbflow.sapp -- test --workers 4   # Human-first isolated test runner via pbflow (headless DISPLAY, auto-cleaned TMPDIR)
 pblang fmt --write app.sapp                 # Format .sapp source files
@@ -153,7 +155,7 @@ Choose the **lightest tier** that solves your task so modules stay fast, auditab
 | Tier | Coupling & Load Cost | When to Use | Canonical Entrypoints |
 | :--- | :--- | :--- | :--- |
 | **Tier 1: Zero-Cost VM Builtins** | `0` imports · native C/SIMD speed | Everyday hashing, JSON, clamping, array/map queries, contiguous SIMD math | `sha256()`, `json_parse()`, `num_clamp()`, `array_contains()`, `map_keys()`, `f64buf_*`, `hpc_gemm()`, `bitnet_matvec()` |
-| **Tier 2: 0-Import Leaf Micro-Kernels** | `1` leaf import · `0` transitive deps | `PBMathlib 217+` Lean-4.36-class automated theorem proving (`positivity`/`gcongr`/`aesop_lite`/`contrapose`/`exfalso`/`congr`/`calc`/`by_cases`/`induction`/`grind`/`ring`/`field_simp`/`omega`/`linarith`/`nlinarith`/`simp`/`norm_num`/`tauto`/`decide`/`verify_termination`/`verify_algebraic_laws`), 3-Tier engine contracts / fault containment / dual-mode differential verifier, smart isolated least-privilege test runner, binary wire framing, ASCII/escape/edit-distance helpers, CLI args/boxes, civil dates | `stdlib:math/sovereign_lean_auto_tactics.sapp` · `stdlib:core/sovereign_engine_contracts.sapp` · `stdlib:testing/sovereign_isolated_test_runner.sapp` · `stdlib:core/binary_codec.sapp` · `stdlib:core/text_primitives.sapp` · `stdlib:core/cli_common.sapp` · `stdlib:civil_date.sapp` |
+| **Tier 2: 0-Import Leaf Micro-Kernels** | `1` leaf import · `0` transitive deps | **`PB-NooGraph v6.0.0`** E-Graph equality saturation, 0-B stream deforestation fusion & All 5 Anti-TOCTOU Security/`PB-Fabric` Laws, `PBMathlib 257+` Lean-4.36-class automated theorem proving & proof-carrying IR (`push_neg`/`linear_combination`/`proof_carry_ir`/`positivity`/`gcongr`/`aesop_lite`/`grind`/`ring`/`omega`/`linarith`/`nlinarith`), 3-Tier engine contracts, smart isolated least-privilege test runner, binary wire framing, ASCII/escape/edit-distance helpers, CLI args/boxes, civil dates | `stdlib:compiler/pb_noograph_core.sapp` · `stdlib:compiler/pb_noograph_security_fabric.sapp` · `stdlib:math/sovereign_lean_auto_tactics.sapp` · `stdlib:core/sovereign_engine_contracts.sapp` · `stdlib:testing/sovereign_isolated_test_runner.sapp` · `stdlib:core/binary_codec.sapp` · `stdlib:core/text_primitives.sapp` · `stdlib:core/cli_common.sapp` · `stdlib:civil_date.sapp` |
 | **Tier 3A: Ergonomic / Functional Layers** | `1` self-contained `0`-import module | Batteries-included files/CSV/config/BM25/redact/TUI (`easy.sapp`) vs monadic `ok`/`err`/combinators/formatters (`prelude.sapp`) | `stdlib:easy.sapp` vs `stdlib:prelude.sapp` |
 | **Tier 3B: Full-Stack Domain Engines** | `0`-import domain engines (no cross-engine tangle) | Full RFC-3339/IANA TZ/Base32/58/Glob, multi-core governance/rate-limiting, SQL-Lite DataFrames, B-Tree/LRU/Deque collections, synthetic data generation | `stdlib:core/sovereign_datetime_tz_codec_kit.sapp` · `stdlib:core/sovereign_multicore_resource_governor.sapp` · `stdlib:data/sovereign_dataframe_sql_engine.sapp` · `stdlib:collections/sovereign_collections.sapp` |
 | **Tier 3C: Disambiguating Similar Names** | Pick exact domain engine — never import both blindly | `ai/sovereign_synthetic_data_generator.sapp` = ML training/curriculum corpus generator (`AI`-focused); `data/sovereign_synthetic_data_generator.sapp` = universal 64-lang / 28-script / 12-modality structured dataset & `sdg_audit_quality` generator | `stdlib:ai/sovereign_synthetic_data_generator.sapp` vs `stdlib:data/sovereign_synthetic_data_generator.sapp` |
@@ -164,14 +166,29 @@ Choose the **lightest tier** that solves your task so modules stay fast, auditab
 
 | Runtime / Layer | Source Location | Static / Linked Dependencies | Optional Lazy `dlopen` | Rust / Shell-Out |
 | :--- | :--- | :--- | :--- | :--- |
-| **Stage-3 Host Runtime (`pblang`)** | `runtime_stage3/` (Pure C99 host VM + x64 JIT/OSR + AVX2/FMA/SHA-NI + CLI; `0` C LOC changed in `v5.29.0`) | **ONLY `libc.so.6` + `libm.so.6`** (`ldd` verified) | OpenSSL, SQLite3, X11, FreeType, zlib, OpenCL (lazy `zr_ocl_get()` avoids ~90 MB cold RSS on CPU `hpc_gemm`) | **`0` Rust** (`0` `_ZN` symbols in active `pblang`), **`0` `system()` / `popen()`** |
-| **Stage-4 Native ELF64 (`sovereign_pure_runtime` + `codegen_x64`)** | `stdlib/devtools/sovereign_pure_runtime.sapp` · `stdlib/native/codegen_x64.sapp` | **`0` C, `0` Rust, `0` libc, `0` `.so`** (static x86-64 ELF64 using direct Linux syscalls + **Universal Granlund-Montgomery Magic-Multiplier `/` & `%`**, **Hardware 32-bit `rol`/`ror` & Mask Elision**, **SIB `disp8` Folding**, **Branchless `min3`/`max3` `CMOV` Chains**, **256-bit AVX2+FMA / SSE4.2 CRC32C / Stencil5 / FFT & Zero-Libc Linux `clone`+`futex` Multi-Core Intrinsics (`s4_bytes_fill/fill_linear/fill_lut4/crc32_ieee/crc32c`, `s4_f64_stencil5/fft_stage`, `s4_nproc`, `s4_parallel_gemm`, `s4_parallel_for`, `s4_f64_dot/sum/axpy/gemm/transpose/matvec`, `s4_bytes_count/xor`, `s4_i64_popcnt/ctz/clz`)**, **Automatic Leaf Inlining**, **Loop-Invariant 64-bit Constant Hoisting**, **Frame-Pointer-Free Recursive Prologues**, **8–9 GPR Register Allocator**, **Tail Call Optimization (TCO)**, **Leaf XMM-Pinning (`xmm8..xmm15`)**, **`f64_gt/ge/min/max`**, **0-Libc Native Heap Buffers (`s4_bytes_*`/`s4_i64_*`/`s4_f64_*`)**, **Direct XMM `f64` Lowering** & **Signed Power-of-2 Strength Reduction**) | None (100% freestanding static ELF64) | **`0` Rust**, **`0` C**, **`0` external deps** |
-| **Standard Library & `60` CLI Tools** | `stdlib/`, `tools/` | **100% Pure `PBLang` (`.sapp`)** | None | **`0` Python, `0` Node.js, `0` Rust** |
+| **Stage-3 Host Runtime (`pblang`)** | `runtime_stage3/` (Pure C99 host VM + x64 JIT/OSR + AVX2/FMA/SHA-NI + CLI; `0` C LOC changed in `v6.0.0`) | **ONLY `libc.so.6` + `libm.so.6`** (`ldd` verified) | OpenSSL, SQLite3, X11, FreeType, zlib, OpenCL (lazy `zr_ocl_get()` avoids ~90 MB cold RSS on CPU `hpc_gemm`) | **`0` Rust** (`0` `_ZN` symbols in active `pblang`), **`0` `system()` / `popen()`** |
+| **Stage-4 Native ELF64 & `PB-NooGraph` (`sovereign_pure_runtime` + `codegen_x64` + `pb_noograph_*`)** | `stdlib/devtools/sovereign_pure_runtime.sapp` · `stdlib/native/codegen_x64.sapp` · `stdlib/compiler/pb_noograph_core.sapp` · `stdlib/compiler/pb_noograph_security_fabric.sapp` | **`0` C, `0` Rust, `0` libc, `0` `.so`** (static x86-64 ELF64 `6.0.0-stage4-pure` + **`PB-NooGraph v6.0.0`** E-Graph / 0-B Deforestation / 5 Anti-TOCTOU Laws + **Stage-4 `v6.0.0` Multi-Statement Leaf Auto-Inliner, Local Constant Propagation, FP64 Constant Folding/LICM & 5 New 0-Libc AVX2 Intrinsics (`s4_bytes_sobel3x3`, `s4_f64_layernorm_relu`, `s4_i64_groupby_sum`, `s4_i64_radix_sort32`, `s4_bytes_find_u8`)** + Granlund-Montgomery Magic-Div, 32-bit `rol`/`ror`, SIB `disp8`, `min3`/`max3` `CMOV`, AVX2+FMA / SSE4.2 CRC32C / Stencil5 / FFT & Zero-Libc Linux `clone`+`futex` Multi-Core, 8–9 GPR Allocator, TCO, Leaf XMM-Pinning & 0-Libc Native Heap Buffers) | None (100% freestanding static ELF64) | **`0` Rust**, **`0` C**, **`0` external deps** |
+| **Standard Library & `61` CLI Tools** | `stdlib/`, `tools/` | **100% Pure `PBLang` (`.sapp`)** | None | **`0` Python, `0` Node.js, `0` Rust** |
 | **Legacy Rust Workspace** | `crates/` + `Cargo.toml` | Archived reference bootstrap workspace only (not used by active `pblang` binary or releases) | — | Reference only |
 
 ---
 
-## 6. Hardware-Near-Peak Optimization, Stage-4 Magic-Div / `rol` / AVX2 / 0-Libc Multi-Core & `PBMathlib 217+` Prover
+## 6. `PB-NooGraph v6.0.0`, Stage-4 Super-Passes & AVX2 Intrinsics, and `PBMathlib 257+` Prover
+
+### `PB-NooGraph v6.0.0`: Equality Saturation E-Graph, 0-B Deforestation Fusion & All 5 Anti-TOCTOU Laws
+
+Two **0-import leaf modules** (`stdlib:compiler/pb_noograph_core.sapp`, `stdlib:compiler/pb_noograph_security_fabric.sapp`) plus unified CLI (`tools/pbnoograph.sapp`):
+
+| Pillar / Law | Canonical API (`stdlib:compiler/pb_noograph_*.sapp`) | Guarantees & Behavior |
+| :--- | :--- | :--- |
+| **Equality Saturation E-Graph & Hardware Cost Extractor** | `ng_egraph_new`, `ng_saturate`, `ng_extract_best`, `ng_optimize_expr(expr, profile)` | Saturates `x*3 -> lea3`, `x*8 -> shl`, `a*b+c -> avx2_fma`, `rol32`, `magic_div` & algebraic identities across **4 silicon profiles** (`x64_avx2_peak`, `x64_eco_6w`, `arm64_neon`, `mcu_size`) with strict `monotonic_zero_loss == true` (`best_cost <= original_cost`) |
+| **Zero-Allocation Stream/Loop Deforestation Fusion** | `ng_fuse_pipeline(stages)` | Eliminates intermediate DRAM allocations (`intermediate_alloc_bytes == 0`) for non-escaping stages and emits live-compilable 0-libc Stage-4 `fused_stage4_source` + `unfused_stage4_source` with exact numerical parity |
+| **Anti-TOCTOU Law #1: Immutable Snapshot Lease + Spectre Clamp** | `ng_snapshot_slice(hdr, epoch)`, `ng_verify_disjoint_lease(sa, sb, n)`, `ng_clamp_index_spectre_safe(idx, len)` | Freezes slice `ptr`/`len`/`cap` by value so post-snapshot mutations cannot alter leases; rejects `A == B`, partial overlap `B = A + 8`, negative/overflow `n`, and clamps negative/OOB/`len == 0` cleanly |
+| **Anti-TOCTOU Law #2: Atomic Epoch-Bound `PB-Fabric`** | `ng_fabric_snapshot_telemetry`, `ng_fabric_plan_epoch`, `ng_fabric_exec_epoch` | Locks `threads`/`isa` immutably per epoch; fails closed to `"1T_ECO"` (`threads: 1`) on thermal `> 90C`, battery `< 15%` unplugged, negative/low RAM, `cores <= 0`, or invalid telemetry; enforces mid-flight epoch invariance |
+| **Anti-TOCTOU Law #3: Strict `W^X` Pre-Compiled Dispatch** | `ng_wx_dispatch_init`, `ng_wx_dispatch_select`, `ng_wx_dispatch_mutate_attempt` | Enforces `wx_strict: true, rwx_pages: 0, sealed: true`; rejects RWX descriptors & post-seal mutation/re-bind (`WX_SEALED_IMMUTABLE`) fail-closed |
+| **Anti-TOCTOU Law #4: Static `Secret<T>` + Monotonic Sticky Taint** | `ng_secret_wrap`, `ng_public_wrap`, `ng_taint_propagate`, `ng_secret_downgrade_attempt`, `ng_secret_zeroize`, `ng_secret_audit_ir` | Statically rejects secret-dependent branches, secret-indexed lookups & declassification while accepting `cmov_select`/`bit_xor`/`rol32`/`zeroize`; dynamic taint propagates `0 -> 1` only and rejects downgrade (`TAINT_MONOTONIC_NO_DOWNGRADE`) |
+| **Anti-TOCTOU Law #5: Monotonic Differential Zero-Loss Gate** | `ng_monotonic_diff_gate`, `ng_audit_all_toctou_laws` | Accepts faster parity-verified candidates, rejects slower candidates (`never_slower: true`), and falls back safely to baseline on any divergence or error |
+| **Unified CLI** | `tools/pbnoograph.sapp` | `demo`, `optimize [--profile ...]`, `fuse [--n ...]`, `fabric`, `audit-toctou`, `proof-carry`, `bench` (`--json` & TUI) |
 
 ### Zero-Copy SIMD `f64buf` (`hpc_gemm`, `f64buf_matvec`, `bitnet_matvec` & Runtime `SHA-NI`)
 
@@ -185,12 +202,19 @@ let c = hpc_gemm(a, b, 2, 2, 2);                   // 2x2 * 2x2 dense GEMM
 let y = f64buf_matvec(a, f64buf_from_array([1.0, 1.0]), 2, 2);
 ```
 
-### Stage-4 Universal Magic-Div, `rol`/`ror`, SIB `disp8`, `min3`/`max3` `CMOV`, 256-bit AVX2 / SSE4.2 CRC32C / FFT & 0-Libc Multi-Core Intrinsics (`stdlib:native/codegen_x64.sapp`)
+### Stage-4 `v6.0.0` Super-Passes & 0-Libc AVX2 / Hardware / Multi-Core Intrinsics (`stdlib:native/codegen_x64.sapp`)
 
-When compiling standalone static zero-libc x86-64 ELF64 binaries via `codegen_x64.compile_fns(...)`, Stage-4 automatically lowers arbitrary compile-time constant signed `/` & `%` via **Granlund-Montgomery magic multipliers**, emits **hardware 32-bit `rol`/`ror` & 32-bit mask elision** (ChaCha20 ARX), performs **SIB `disp8` address folding** and **branchless `min3`/`max3` `CMOV` chains** (Levenshtein, Dijkstra), **inlines small side-effect-free leaf functions** (excluding recursive/loop helpers), **hoists loop-invariant 64-bit constants** out of hot inner loops (FNV-1a), emits **frame-pointer-free recursive prologues** (`ack`/`tak`/`fib`), preserves strict overflow traps under `set_overflow_check(true)`, packs **8–9 hot integer locals into GPR registers**, pins hot `f64` locals of leaf functions in dedicated SSE2 registers (`xmm8..xmm15`), eliminates stack growth on self-tail-recursive calls via **TCO**, provides **0-libc native heap buffers** backed by direct Linux `mmap`, and emits **256-bit AVX2+FMA, Slice-by-8 / SSE4.2 CRC32C, Stencil5, FFT, bit-op & zero-libc Linux `clone`+`futex` multi-core kernels**:
+When compiling standalone static zero-libc x86-64 ELF64 binaries via `codegen_x64.compile_fns(...)`, Stage-4 `v6.0.0` performs **Multi-Statement Leaf Function Auto-Inlining** (`fast_exp`/`cnd` Black-Scholes), **Local Constant Propagation** (`let mask = 4294967295;` ChaCha20), **Compile-Time FP64 Constant Folding & LICM**, **Universal Granlund-Montgomery Magic-Multiplier `/` & `%`** (strictly respecting `set_overflow_check(true)`), **Hardware 32-bit `rol`/`ror` & Mask Elision**, **SIB `disp8` Folding**, **Branchless `min3`/`max3` `CMOV` Chains**, **8–9 GPR Allocation**, **TCO**, **Leaf XMM-Pinning (`xmm8..xmm15`)**, and emits **256-bit AVX2+FMA, Sobel, LayerNorm+ReLU, Anti-TOCTOU GroupBy-Sum, LSD Radix Sort, Byte Search, CRC32C, Stencil5, FFT, BitOps & Zero-Libc Linux `clone`+`futex` Multi-Core Kernels**:
 
 | Intrinsic / Optimization | Hardware / Syscall Operation | Description |
 | :--- | :--- | :--- |
+| Multi-Statement Leaf Auto-Inliner & Local Constant Propagation (`v6.0.0`) | Call-site multi-stmt AST expansion + constant forwarding | Inlines multi-statement pure leaf helpers (`fast_exp`, `cnd` Black-Scholes) and propagates local integer/bitmask constants (`let mask = 4294967295;`) into hardware `rol`/mask-elision |
+| Compile-Time FP64 Constant Folding & LICM (`v6.0.0`) | Exact IEEE-754 binary64 folding + loop-invariant hoisting | Evaluates pure `f64_*` constant trees at compile time and hoists loop-invariant FP64 constants out of hot loops |
+| `s4_bytes_sobel3x3(img_ptr, rows, cols)` (`v6.0.0`) | 256-bit AVX2 16-pixel/iter `vpmovzxbw`/`vpabsw`/`vpmaddwd` + scalar fallback | 0-libc Sobel `3×3` interior edge-magnitude sum `sum(|gx|+|gy|)` (`5×5`, `17×19` unaligned, `256×256` exact parity) |
+| `s4_f64_layernorm_relu(x, y, rows, cols, eps_f64)` (`v6.0.0`) | Fused 256-bit AVX2+FMA per-row LayerNorm + ReLU + SSE2 fallback | 0-libc `max(0, (x - mean) / sqrt(var + eps))` per row (`1×7`, `5×13`, `64×64` exact parity) |
+| `s4_i64_groupby_sum(keys, vals, sums, n, num_groups)` (`v6.0.0`) | Anti-TOCTOU register capture + unsigned OOB check + 4× unrolled scatter-add | 0-libc group-by sum safely ignoring adversarial OOB keys (`< 0` or `>= num_groups`) |
+| `s4_i64_radix_sort32(arr, tmp, n)` (`v6.0.0`) | Single-scan fused 4-histogram + 4-pass LSD Base-256 radix sort (8 KiB stack) | 0-libc `O(n)` stable radix sort over non-negative 32-bit `i64` keys (`0, 1, 7, 1000, 50000`) |
+| `s4_bytes_find_u8(ptr, n, byte_val)` (`v6.0.0`) | 256-bit AVX2 `vpbroadcastb`/`vpcmpeqb`/`vpmovmskb`/`bsf` (32 B/cycle) + tail | 0-libc first-match byte search returning index or `-1` (`0, 1, 31, 32, 33, 1027` hit & miss parity) |
 | Universal Granlund-Montgomery Magic `/` & `%` | `imul` high-half + `sar` + sign-correction (no `idiv`) | Replaces signed constant division & modulo for arbitrary divisors (`3, 5, 7, 10, 13, 17, 26, 97, 997, 1000000`, incl. negatives & 50-bit ints; respects `set_overflow_check(true)`) |
 | Hardware 32-bit `rol`/`ror` & Mask Elision | `rol r32, imm8` / `ror r32, imm8` / 32-bit `add` | Lowers 32-bit rotate idioms and modular 32-bit adds directly to hardware instructions (RFC 8439 ChaCha20 1-round, 20-round & 100k quarter-rounds) |
 | SIB `disp8` Folding & Branchless `min3`/`max3` `CMOV` | `[base + idx*scale + disp8]` + chained `cmp`/`cmovcc` | Folds constant offsets into SIB addressing and lowers 3-way min/max to branchless `cmov` chains (Levenshtein `200×200`, Dijkstra `V=100`) |
@@ -204,9 +228,7 @@ When compiling standalone static zero-libc x86-64 ELF64 binaries via `codegen_x6
 | `s4_nproc()` | Linux `SYS_sched_getaffinity` (`204`, 0-libc) | Returns online CPU hardware thread count clamped to `[1..64]` |
 | `s4_parallel_gemm(A, B, C, m, k, n, nthreads)` | `SYS_mmap` + `SYS_clone` + `SYS_futex` + `SYS_munmap` + 4×8 AVX2+FMA | 0-libc multi-core dense FP64 GEMM across `1..nthreads` Linux OS threads with zero stack leak |
 | `s4_parallel_for(start, end, threads, fn_ptr, ctx_ptr)` | `SYS_clone` + `SYS_futex` worker dispatch (0-libc) | Calls `fn_ptr(chunk_start, chunk_end, ctx_ptr, thread_id)` across parallel OS threads |
-| Automatic Leaf Function Inlining | Call-site AST/IR expansion (leaf-only) | Inlines small pure leaf helpers directly into callers (Spectral-Norm `N=100` `1274219` & `N=500` `1274224`) while preserving recursive & loop helpers un-inlined |
-| Branchless `CMOV` Lowering | `cmp` + `cmovcc` (dual-var & same-var) | Lowers `if a < k { lo = mid + 1; } else { hi = mid; }` and `if x < y { m = x; } else { m = y; }` branchlessly (Binary Search 10k; respects `set_overflow_check(true)`) |
-| Loop-Invariant 64-bit Constant Hoisting | Pre-header `movabs` into preserved GPR | Hoists large 64-bit immediates out of hot inner loops (FNV-1a 1 MiB exact hash) |
+| Branchless `CMOV` Lowering & 64-bit Constant Hoisting | `cmp` + `cmovcc`, pre-header `movabs` | Lowers conditional assignments branchlessly (Binary Search 10k) and hoists large 64-bit immediates out of hot inner loops (FNV-1a) |
 | Frame-Pointer-Free Recursive Prologues | Minimal `sub rsp` / `add rsp` + register args | Eliminates redundant `rbp` frame-pointer traffic in recursive calls (`ack(3,6)==509`, `tak(18,12,6)==7`, `fib(28)==317811`) |
 | `s4_f64_transpose(dst, src, rows, cols)` | 32×32 blocked 256-bit AVX2 4×4 transpose + scalar tail | 0-libc AVX2 matrix transpose with exact parity on unaligned `13×17`, `33×65`, and `128×128` matrices |
 | `s4_f64_matvec(a, x, y, rows, cols)` | 4-row-unrolled 256-bit `vmovupd` + `vfmadd231pd` + tail | 0-libc AVX2+FMA matrix-vector multiply `y = A * x` (exact parity on unaligned `13×17` & `128×128`) |
@@ -228,12 +250,15 @@ When compiling standalone static zero-libc x86-64 ELF64 binaries via `codegen_x6
 | `s4_i64_alloc(n)` / `s4_i64_get(buf, i)` / `s4_i64_set(buf, i, v)` | `mmap` + scaled `[reg + idx*8]` | 0-libc native `i64` arrays (e.g., native Quicksort `10,000` ints + binary search, zero `libc`) |
 | `s4_f64_alloc(n)` / `s4_f64_get(buf, i)` / `s4_f64_set(buf, i, v)` | `mmap` + direct `movsd` XMM load/store | 0-libc native `f64` arrays (N-Body, Mandelbrot & 256-bit AVX2+FMA vector kernels, zero `libc`) |
 
-### `PBMathlib 217+` Lean-4.36-Class Automated Theorem Prover (`stdlib:math/sovereign_lean_auto_tactics.sapp` & `tools/pbprove.sapp`)
+### `PBMathlib 257+` Lean-4.36-Class Automated Theorem Prover & Proof-Carrying IR (`stdlib:math/sovereign_lean_auto_tactics.sapp` & `tools/pbprove.sapp`)
 
-Zero-import automated decision procedures and tactic engine (`0` external imports, `0` C LOC, `221` combined CIC + auto-proved theorems with `0 sorry`, covering positivity, generalized monotonicity congruence, `aesop_lite` proof search, classical identities, linear algebra, inequalities, number theory, algebra, induction & structured proof chains):
+Zero-import automated decision procedures and compiler proof-carrying certificate engine (`0` external imports, `0` C LOC, **`261` combined CIC + auto-proved theorems with `0 sorry`**):
 
 | Export / CLI | Lean-4.36 Equivalent | Capabilities |
 | :--- | :--- | :--- |
+| `tac_push_neg` (`v6.0.0`) | `push_neg` | Certified negation pushing across De Morgan connectives, prenex quantifiers & arithmetic comparisons (`<`, `<=`, `>`, `>=`, `=`, `!=`), independently verified by `tac_tauto` + `tac_linarith` order dichotomy |
+| `tac_linear_combination` (`v6.0.0`) | `linear_combination` | Verifies explicit polynomial ideal-membership witnesses `lhs_goal - rhs_goal = sum_i w_i * (lhs_i - rhs_i)` via `tac_ring`, failing closed on bad weights |
+| `tac_proof_carry_ir` (`v6.0.0`) | Compiler PCC (`PB-NooGraph`) | Certifies `bounds` (`0 <= i < cap` -> `safe_to_elide_bounds_check`), `disjoint` (`start_a + len_a <= start_b` or symmetric -> `safe_to_vectorize_disjoint`), and `rewrite` (`old_expr = new_expr` -> `rewrite_sound`), failing closed on unsafe overlaps or unsound rewrites |
 | `tac_positivity` | `positivity` | Structural sign inference (`strict_pos` `x^2+1`, `nonneg` `a^2+b^2`, hyps `x>0, y>=0 |- x+y>0`) + exact SOS fallback (`2*x^2-2*x*y+y^2`), failing closed on sign-indefinite `x - y` |
 | `tac_gcongr` | `gcongr` | Generalized monotonicity congruence over sums, differences, scaled/nonnegative products, strict inequalities & powers (`a<=b, c<=d |- a+c <= b+d`), failing closed on reversed inequalities |
 | `tac_aesop_lite` | `aesop` | Prioritized multi-stage Lean 4 proof search (`simp -> exfalso -> tauto -> norm_num -> ring/field_simp -> positivity -> omega/linarith/nlinarith -> gcongr -> grind -> contrapose -> by_cases`) returning exact `proof_trace` & `tactic_used` |
@@ -244,13 +269,13 @@ Zero-import automated decision procedures and tactic engine (`0` external import
 | `tac_by_cases` | `by_cases` | Automated arithmetic (`x >= 0` / `x < 0`) and propositional case-splitting prover, rejecting unprovable goals |
 | `tac_induction_poly` | `induction n with` | Symbolic polynomial mathematical induction prover (Gauss sum, sum of squares, sum of cubes, sum of odds, `sum i*(i+1)*(i+2)`), rejecting false formulas |
 | `tac_grind` / `grind_lint` | `grind` / `#grind_lint` | E-graph congruence closure (`a = b, f(b) = c ⊢ f(a) = c`) + satellite `ring` & `omega` + non-terminating rewrite linter (`f(x) → f(f(x))`) |
-| `tac_ring` / `tac_field_simp` | `ring` / `field_simp` | Multivariate polynomial ring normalizer (Sophie Germain, Chebyshev $T_4$, Heron, Vieta cubic, `det(AB)=det(A)det(B)`, Lagrange 3D, Euler 4-square) & rational denominator clearing with side-conditions |
-| `tac_omega` / `tac_linarith` / `tac_nlinarith` | `omega` / `linarith` / `nlinarith` | Integer Presburger + GCD divisibility (`2x + 4y = 3 ⊢ false`), Farkas-certified rational linear arithmetic, and SOS nonlinear inequalities (3-var Jensen, 3-var AM-GM, 3D Cauchy-Schwarz) |
+| `tac_ring` / `tac_field_simp` | `ring` / `field_simp` | Multivariate polynomial ring normalizer & rational denominator clearing with side-conditions |
+| `tac_omega` / `tac_linarith` / `tac_nlinarith` | `omega` / `linarith` / `nlinarith` | Integer Presburger + GCD divisibility (`2x + 4y = 3 ⊢ false`), Farkas-certified rational linear arithmetic, and SOS nonlinear inequalities |
 | `tac_simp` / `tac_simp_query` | `simp` / `simp?` | Algebraic/rewrite simplifier returning exact `"Try this: simp only [...]"` lemma traces |
-| `tac_norm_num` | `norm_num` | Exact arbitrary-precision `bigint` normalization (`2^64`, `gcd`, RSA `mod_pow` round-trip, Pell `17^2-2*12^2=1`, Mersenne `is_prime(524287)=1` & `8191`, Diffie-Hellman `mod_pow` commutativity) |
+| `tac_norm_num` | `norm_num` | Exact arbitrary-precision `bigint` normalization (`2^64`, `gcd`, RSA `mod_pow`, Pell, Mersenne primes) |
 | `tac_tauto` / `tac_decide` | `tauto` / `decide` | Classical propositional tautology prover with countermodels & finite-domain `forall`/`exists` decision procedure |
-| `verify_termination` / `verify_algebraic_laws` | `termination_by` / `Mathlib` laws | Lexicographic well-founded termination verifier (Ackermann) & finite Group/Ring/Field/Lattice axiom verifier (`Z/13Z`, `Z/10Z`, `Z/11Z`, `Z/8Z`, `Z/7Z`, `Z/4Z`, Klein-4, Boolean Lattice, `S3`) |
-| `tools/pbprove.sapp` | `lake build` / CLI prover | `pblang run tools/pbprove.sapp -- mathlib --json` (`221` theorems, `0 sorry`), `positivity`, `gcongr`, `aesop`, `contrapose`, `exfalso`, `congr`, `calc`, `by_cases`, `induct`, and `bench --json` |
+| `verify_termination` / `verify_algebraic_laws` | `termination_by` / `Mathlib` laws | Lexicographic well-founded termination verifier & finite Group/Ring/Field/Lattice axiom verifier (`D4`, `Z/3Z x Z/3Z`, `Z/13Z`, `Z/10Z`, `Z/11Z`, `Z/8Z`, `Z/7Z`, `Z/4Z`, Klein-4, Boolean Lattice, `S3`) |
+| `tools/pbprove.sapp` | `lake build` / CLI prover | `pblang run tools/pbprove.sapp -- mathlib --json` (`261` theorems, `0 sorry`), `push_neg`, `linear_combination`, `proof_carry`, `positivity`, `gcongr`, `aesop`, `contrapose`, `exfalso`, `congr`, `calc`, `by_cases`, `induct`, and `bench --json` |
 
 ### Multi-Core OS Threads, Memory Tuning & Zero-GC Hot Loops
 
@@ -299,6 +324,7 @@ fn fast_dot(xs, ys, n) {
 
 | Domain | Import Path |
 | :--- | :--- |
+| **`PB-NooGraph v6.0.0` Compiler, Deforestation & Anti-TOCTOU Fabric** | `stdlib:compiler/pb_noograph_core.sapp` · `stdlib:compiler/pb_noograph_security_fabric.sapp` |
 | **0-Import Leaf Micro-Kernels & Engine Contracts** | `stdlib:core/sovereign_engine_contracts.sapp` · `stdlib:math/sovereign_lean_auto_tactics.sapp` · `stdlib:core/binary_codec.sapp` · `stdlib:core/text_primitives.sapp` · `stdlib:core/cli_common.sapp` · `stdlib:civil_date.sapp` |
 | **Human-First Easy, Prelude & DateTime/TZ/Codecs** | `stdlib:easy.sapp` · `stdlib:prelude.sapp` · `stdlib:core/sovereign_datetime_tz_codec_kit.sapp` · `stdlib:core/sovereign_datetime_workflow.sapp` |
 | **OS, BSD/Device Adapter & Multi-Core Governor** | `stdlib:os/universal_device_adapter.sapp` · `stdlib:core/sovereign_multicore_resource_governor.sapp` · `stdlib:os/universal_resource_and_memory_governor.sapp` · `stdlib:os/morphboot_uefi_tpm2_ring0_aot.sapp` |

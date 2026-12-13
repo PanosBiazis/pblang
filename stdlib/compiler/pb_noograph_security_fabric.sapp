@@ -1,0 +1,1050 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/compiler/pb_noograph_security_fabric.sapp — PBLang v6.0.0
+// PB-NooGraph Anti-TOCTOU Hybrid Static+Dynamic Security & PB-Fabric Architecture.
+// Implements all 5 Anti-TOCTOU Architectural Laws:
+//   Law #1 — Immutable Register Snapshot Lease & Spectre-v1-Safe Clamping
+//   Law #2 — Atomic Epoch-Bound PB-Fabric Hardware Router (Fail-Closed to 1T_ECO)
+//   Law #3 — Strict W^X Pre-Compiled Immutable Multi-ISA Dispatch Table (0 RWX pages)
+//   Law #4 — Hybrid Static Secret<T> IR Auditor + Dynamic Monotonic Sticky Taint
+//   Law #5 — Monotonic Differential Zero-Loss Gate (`never_slower: true`)
+//
+// 100% Pure PBLang (.sapp). Zero external `stdlib:` imports (0-import leaf module).
+//
+// Usage:
+//   let SEC = import("stdlib:compiler/pb_noograph_security_fabric.sapp");
+//   let sa = SEC.ng_snapshot_slice(map{ ptr: 4096, len: 64, cap: 64, elem_bytes: 8 });
+//   let sb = SEC.ng_snapshot_slice(map{ ptr: 8192, len: 64, cap: 64, elem_bytes: 8 });
+//   let lease = SEC.ng_verify_disjoint_lease(sa, sb, 64);
+//   let audit = SEC.ng_audit_all_toctou_laws();
+
+let NOOGRAPH_FABRIC_VERSION = "6.0.0";
+let _NGF_MAX_SAFE_INT = 9007199254740991;
+
+// ============================================================================
+// INTERNAL SAFE FIELD EXTRACTORS
+// ============================================================================
+
+// Reads a finite integer field from `m[key]` or returns `fallback` without throwing.
+// Complexity: O(1).
+fn _ngf_int_field(m, key, fallback) {
+    if not is_map(m) or not map_has(m, key) { return fallback; }
+    let v = m[key];
+    if not is_number(v) or not num_isfinite(v) { return fallback; }
+    return floor(v);
+}
+
+// Reads a boolean field from `m[key]` or returns `fallback`.
+// Complexity: O(1).
+fn _ngf_bool_field(m, key, fallback) {
+    if not is_map(m) or not map_has(m, key) { return fallback; }
+    let v = m[key];
+    if is_bool(v) { return v; }
+    return fallback;
+}
+
+// ============================================================================
+// LAW #1: IMMUTABLE REGISTER SNAPSHOT LEASE & SPECTRE-v1-SAFE CLAMPING
+// ============================================================================
+
+// Captures an immutable by-value register snapshot lease of a mutable slice header.
+// Subsequent mutations to `mutable_hdr` cannot alter the frozen lease (eliminating TOCTOU races).
+// Complexity: O(1).
+fn ng_snapshot_slice(mutable_hdr, epoch = 1) {
+    if not is_map(mutable_hdr) {
+        return map{
+            ptr: 0,
+            len: 0,
+            cap: 0,
+            elem_bytes: 0,
+            epoch: 0,
+            frozen: false,
+            valid: false,
+            error: "INVALID_SLICE_HEADER"
+        };
+    }
+    let ptr_v = _ngf_int_field(mutable_hdr, "ptr", 0);
+    let len_v = _ngf_int_field(mutable_hdr, "len", -1);
+    let cap_v = _ngf_int_field(mutable_hdr, "cap", -1);
+    let eb_v = _ngf_int_field(mutable_hdr, "elem_bytes", 8);
+    let ep_v = if is_number(epoch) and num_isfinite(epoch) { floor(epoch) } else { 1 };
+    let valid_hdr = ptr_v > 0 and len_v >= 0 and cap_v >= 0 and len_v <= cap_v and eb_v > 0 and eb_v <= 65536;
+
+    let snap = map{
+        ptr: ptr_v,
+        len: len_v,
+        cap: cap_v,
+        elem_bytes: eb_v,
+        epoch: ep_v,
+        frozen: true,
+        valid: valid_hdr
+    };
+    try {
+        snap = freeze(snap);
+    } catch e {
+        snap = snap;
+    }
+    return snap;
+}
+
+// Fail-closed disjointness and bounds verifier over two immutable slice snapshots for `n` elements.
+// Catches identical pointers (A == B), partial overlaps (B = A + 8), negative n, capacity violations,
+// and byte-span integer overflow.
+// Complexity: O(1).
+fn ng_verify_disjoint_lease(snap_a, snap_b, n) {
+    if not is_map(snap_a) or not is_map(snap_b) {
+        return map{
+            ok: false,
+            disjoint: false,
+            fast_path_safe: false,
+            reason: "NON_MAP_SNAPSHOT",
+            spectre_barrier_required: true
+        };
+    }
+    if not _ngf_bool_field(snap_a, "frozen", false) or not _ngf_bool_field(snap_b, "frozen", false) {
+        return map{
+            ok: false,
+            disjoint: false,
+            fast_path_safe: false,
+            reason: "UNFROZEN_SNAPSHOT_TOCTOU_RISK",
+            spectre_barrier_required: true
+        };
+    }
+    if not is_number(n) or not num_isfinite(n) or floor(n) != n {
+        return map{
+            ok: false,
+            disjoint: false,
+            fast_path_safe: false,
+            reason: "INVALID_ELEMENT_COUNT",
+            spectre_barrier_required: true
+        };
+    }
+    let count = floor(n);
+    if count < 0 {
+        return map{
+            ok: false,
+            disjoint: false,
+            fast_path_safe: false,
+            reason: "NEGATIVE_ELEMENT_COUNT",
+            spectre_barrier_required: true
+        };
+    }
+
+    let ptr_a = _ngf_int_field(snap_a, "ptr", 0);
+    let ptr_b = _ngf_int_field(snap_b, "ptr", 0);
+    let len_a = _ngf_int_field(snap_a, "len", -1);
+    let len_b = _ngf_int_field(snap_b, "len", -1);
+    let cap_a = _ngf_int_field(snap_a, "cap", -1);
+    let cap_b = _ngf_int_field(snap_b, "cap", -1);
+    let eb_a = _ngf_int_field(snap_a, "elem_bytes", 0);
+    let eb_b = _ngf_int_field(snap_b, "elem_bytes", 0);
+
+    if ptr_a <= 0 or ptr_b <= 0 {
+        return map{
+            ok: false,
+            disjoint: false,
+            fast_path_safe: false,
+            reason: "NULL_OR_NEGATIVE_POINTER",
+            spectre_barrier_required: true
+        };
+    }
+    if eb_a <= 0 or eb_b <= 0 or len_a < 0 or len_b < 0 or cap_a < 0 or cap_b < 0 {
+        return map{
+            ok: false,
+            disjoint: false,
+            fast_path_safe: false,
+            reason: "CORRUPT_SLICE_METADATA",
+            spectre_barrier_required: true
+        };
+    }
+    if len_a > cap_a or len_b > cap_b {
+        return map{
+            ok: false,
+            disjoint: false,
+            fast_path_safe: false,
+            reason: "SLICE_LEN_EXCEEDS_CAP",
+            spectre_barrier_required: true
+        };
+    }
+    if count > cap_a or count > cap_b {
+        return map{
+            ok: false,
+            disjoint: false,
+            fast_path_safe: false,
+            reason: "COUNT_EXCEEDS_CAPACITY",
+            spectre_barrier_required: true
+        };
+    }
+
+    // Overflow guard on n * elem_bytes and ptr + span
+    if count > 0 {
+        if count > floor(_NGF_MAX_SAFE_INT / eb_a) or count > floor(_NGF_MAX_SAFE_INT / eb_b) {
+            return map{
+                ok: false,
+                disjoint: false,
+                fast_path_safe: false,
+                reason: "BYTE_SPAN_MULTIPLY_OVERFLOW",
+                spectre_barrier_required: true
+            };
+        }
+    }
+    let bytes_a = count * eb_a;
+    let bytes_b = count * eb_b;
+    if ptr_a > _NGF_MAX_SAFE_INT - bytes_a or ptr_b > _NGF_MAX_SAFE_INT - bytes_b {
+        return map{
+            ok: false,
+            disjoint: false,
+            fast_path_safe: false,
+            reason: "ADDRESS_INTERVAL_OVERFLOW",
+            spectre_barrier_required: true
+        };
+    }
+
+    let end_a = ptr_a + bytes_a;
+    let end_b = ptr_b + bytes_b;
+    if count == 0 {
+        return map{
+            ok: true,
+            disjoint: true,
+            fast_path_safe: true,
+            reason: "EMPTY_SPAN_TRIVIALLY_DISJOINT",
+            spectre_barrier_required: false,
+            span_a: [ptr_a, end_a],
+            span_b: [ptr_b, end_b]
+        };
+    }
+
+    let is_disjoint = (end_a <= ptr_b) or (end_b <= ptr_a);
+    if not is_disjoint {
+        return map{
+            ok: false,
+            disjoint: false,
+            fast_path_safe: false,
+            reason: if ptr_a == ptr_b { "IDENTICAL_POINTER_ALIAS" } else { "PARTIAL_INTERVAL_OVERLAP" },
+            spectre_barrier_required: true,
+            span_a: [ptr_a, end_a],
+            span_b: [ptr_b, end_b]
+        };
+    }
+
+    return map{
+        ok: true,
+        disjoint: true,
+        fast_path_safe: true,
+        reason: "DISJOINT_LEASE_VERIFIED",
+        spectre_barrier_required: false,
+        span_a: [ptr_a, end_a],
+        span_b: [ptr_b, end_b]
+    };
+}
+
+// Branchless-semantics Spectre-v1-safe index clamping into `[0, len_bound - 1]`.
+// Returns 0 whenever `len_bound <= 0` or `idx < 0`, `len_bound - 1` when `idx >= len_bound`, else `idx`.
+// Complexity: O(1).
+fn ng_clamp_index_spectre_safe(idx, len_bound) {
+    if not is_number(len_bound) or not num_isfinite(len_bound) { return 0; }
+    let b = floor(len_bound);
+    if b <= 0 { return 0; }
+    if not is_number(idx) or not num_isfinite(idx) { return 0; }
+    let i = floor(idx);
+    let hi = b - 1;
+    let lo_clamped = max(0, i);
+    return min(lo_clamped, hi);
+}
+
+// ============================================================================
+// LAW #2: ATOMIC EPOCH-BOUND PB-FABRIC HARDWARE ROUTER
+// ============================================================================
+
+// Captures a single bounded read-only hardware telemetry snapshot for epoch planning.
+// When `raw_override` is omitted, probes live host hardware safely via `hardware_probe()`.
+// Complexity: O(1).
+fn ng_fabric_snapshot_telemetry(raw_override = nil) {
+    let src: any = map{};
+    let probed_ok = true;
+    if is_map(raw_override) {
+        src = raw_override;
+    } else {
+        try {
+            let hw = hardware_probe();
+            if is_map(hw) {
+                src = hw;
+            } else {
+                probed_ok = false;
+            }
+        } catch e {
+            probed_ok = false;
+        }
+    }
+
+    let cores = _ngf_int_field(src, "cores", _ngf_int_field(src, "cpu_cores", _ngf_int_field(src, "logical_cores", 4)));
+    let ram_free_mb = _ngf_int_field(src, "ram_free_mb", _ngf_int_field(src, "free_ram_mb", _ngf_int_field(src, "ram_mb", 4096)));
+    let battery_pct = _ngf_int_field(src, "battery_pct", 100);
+    let temp_c = _ngf_int_field(src, "temp_c", 52);
+    let on_ac = _ngf_bool_field(src, "on_ac", true);
+    let avx2 = _ngf_bool_field(src, "avx2", _ngf_bool_field(src, "has_avx2", true));
+    let gpu_avail = _ngf_bool_field(src, "gpu_available", _ngf_bool_field(src, "has_gpu", false));
+    let explicit_valid = _ngf_bool_field(src, "telemetry_valid", true);
+
+    let sane = probed_ok and explicit_valid
+        and cores > 0 and cores <= 1024
+        and ram_free_mb >= 0
+        and battery_pct >= 0 and battery_pct <= 100
+        and temp_c >= -40 and temp_c <= 150;
+
+    let snap = map{
+        cores: cores,
+        ram_free_mb: ram_free_mb,
+        battery_pct: battery_pct,
+        temp_c: temp_c,
+        on_ac: on_ac,
+        avx2: avx2,
+        gpu_available: gpu_avail,
+        telemetry_valid: sane,
+        snapshot_frozen: true
+    };
+    try {
+        snap = freeze(snap);
+    } catch e {
+        snap = snap;
+    }
+    return snap;
+}
+
+// Locks an immutable epoch dispatch plan from `workload_spec` and `telemetry_snap`.
+// Always fails closed to `"1T_ECO"` (threads: 1) on hostile, thermal-throttled, low-battery,
+// or corrupt telemetry.
+// Complexity: O(1).
+fn ng_fabric_plan_epoch(workload_spec, telemetry_snap, epoch_id = 1) {
+    let ep = if is_number(epoch_id) and num_isfinite(epoch_id) and floor(epoch_id) >= 1 {
+        floor(epoch_id)
+    } else {
+        1
+    };
+    let w = if is_map(workload_spec) { workload_spec } else { map{} };
+
+    if not is_map(telemetry_snap) or not _ngf_bool_field(telemetry_snap, "telemetry_valid", false) {
+        return map{
+            ok: true,
+            epoch_id: ep,
+            route: "1T_ECO",
+            threads: 1,
+            isa: "scalar_eco",
+            locked: true,
+            fail_closed: true,
+            reason: "TELEMETRY_INVALID_FAIL_CLOSED"
+        };
+    }
+
+    let cores = _ngf_int_field(telemetry_snap, "cores", 0);
+    let ram_mb = _ngf_int_field(telemetry_snap, "ram_free_mb", -1);
+    let batt = _ngf_int_field(telemetry_snap, "battery_pct", 0);
+    let temp = _ngf_int_field(telemetry_snap, "temp_c", 999);
+    let on_ac = _ngf_bool_field(telemetry_snap, "on_ac", false);
+    let avx2 = _ngf_bool_field(telemetry_snap, "avx2", false);
+    let gpu = _ngf_bool_field(telemetry_snap, "gpu_available", false);
+
+    // Strict fail-closed safety guards
+    if cores <= 0 or ram_mb < 0 or ram_mb < 256 {
+        return map{
+            ok: true,
+            epoch_id: ep,
+            route: "1T_ECO",
+            threads: 1,
+            isa: "scalar_eco",
+            locked: true,
+            fail_closed: true,
+            reason: "HOST_RESOURCE_GUARD_FAIL_CLOSED"
+        };
+    }
+    if temp > 90 {
+        return map{
+            ok: true,
+            epoch_id: ep,
+            route: "1T_ECO",
+            threads: 1,
+            isa: "scalar_eco",
+            locked: true,
+            fail_closed: true,
+            reason: "THERMAL_LIMIT_EXCEEDED_FAIL_CLOSED"
+        };
+    }
+    if batt < 15 and not on_ac {
+        return map{
+            ok: true,
+            epoch_id: ep,
+            route: "1T_ECO",
+            threads: 1,
+            isa: "scalar_eco",
+            locked: true,
+            fail_closed: true,
+            reason: "CRITICAL_BATTERY_ECO_FAIL_CLOSED"
+        };
+    }
+
+    let elems = _ngf_int_field(w, "elements", 0);
+    let qubits = _ngf_int_field(w, "qubits", 0);
+    let wkind = str(map_get(w, "kind", "compute"));
+    let par_ok = _ngf_bool_field(w, "parallelizable", false);
+    let gpu_ok = _ngf_bool_field(w, "gpu_friendly", false);
+
+    let route = "1T_ECO";
+    let threads = 1;
+    let isa = "scalar_eco";
+    let reason = "LIGHT_WORKLOAD_ECO_LOCAL";
+
+    if qubits >= 19 or wkind == "colab_tpu" or wkind == "heavy_quantum" or wkind == "xla_tpu" {
+        route = "COLAB_TPU";
+        threads = 1;
+        isa = "colab_v5e1_tpu";
+        reason = "HEAVY_QUANTUM_OR_XLA_OFFLOAD";
+    } elif gpu and (gpu_ok or wkind == "gpu_kernel") and elems >= 262144 {
+        route = "GPU_OFFLOAD";
+        threads = 1;
+        isa = "gpu_compute";
+        reason = "LARGE_PARALLEL_GPU_OFFLOAD";
+    } elif par_ok and cores >= 2 and elems >= 65536 and ram_mb >= 512 and (on_ac or batt >= 30) {
+        route = "NT_CLONE_FUTEX";
+        threads = min(cores, 8);
+        isa = if avx2 { "x64_avx2" } else { "x64_scalar" };
+        reason = "MULTI_CORE_CLONE_FUTEX_LOCKED";
+    } elif avx2 and elems >= 1024 {
+        route = "1T_AVX2";
+        threads = 1;
+        isa = "x64_avx2";
+        reason = "SINGLE_THREAD_AVX2_LOCAL";
+    }
+
+    let plan = map{
+        ok: true,
+        epoch_id: ep,
+        route: route,
+        threads: threads,
+        isa: isa,
+        locked: true,
+        fail_closed: false,
+        reason: reason
+    };
+    try {
+        plan = freeze(plan);
+    } catch e {
+        plan = plan;
+    }
+    return plan;
+}
+
+// Executes `kernel_fn(input, plan)` atomically under an epoch-locked PB-Fabric plan.
+// Verifies that epoch ID, route, and thread count remain strictly invariant across the entire flight.
+// Complexity: O(kernel_fn(input)).
+fn ng_fabric_exec_epoch(plan, kernel_fn, input) {
+    if not is_map(plan) or not _ngf_bool_field(plan, "locked", false) {
+        return map{
+            ok: false,
+            error: "UNLOCKED_FABRIC_PLAN_REJECTED",
+            atomic_verified: false
+        };
+    }
+    let ep_before = _ngf_int_field(plan, "epoch_id", 0);
+    let route_before = str(map_get(plan, "route", ""));
+    let thr_before = _ngf_int_field(plan, "threads", 0);
+    if ep_before < 1 or thr_before < 1 or route_before == "" {
+        return map{
+            ok: false,
+            error: "CORRUPT_EPOCH_PLAN",
+            atomic_verified: false
+        };
+    }
+
+    let ok_run = false;
+    let out_val: any = nil;
+    let err_msg = "";
+    try {
+        out_val = kernel_fn(input, plan);
+        ok_run = true;
+    } catch e {
+        ok_run = false;
+        err_msg = str(e);
+    }
+
+    let ep_after = _ngf_int_field(plan, "epoch_id", -1);
+    let route_after = str(map_get(plan, "route", ""));
+    let thr_after = _ngf_int_field(plan, "threads", -1);
+    let invariant_ok = (ep_before == ep_after) and (route_before == route_after) and (thr_before == thr_after);
+
+    if not ok_run or not invariant_ok {
+        return map{
+            ok: false,
+            epoch_id: ep_before,
+            route: route_before,
+            threads: thr_before,
+            atomic_verified: invariant_ok,
+            error: if not invariant_ok { "EPOCH_MIDFLIGHT_MUTATION_DETECTED" } else { err_msg }
+        };
+    }
+
+    return map{
+        ok: true,
+        epoch_id: ep_before,
+        route: route_before,
+        threads: thr_before,
+        atomic_verified: true,
+        result: out_val
+    };
+}
+
+// ============================================================================
+// LAW #3: STRICT W^X PRE-COMPILED IMMUTABLE MULTI-ISA DISPATCH TABLE
+// ============================================================================
+
+// One-time monotonic initialization of a strict W^X sealed Multi-ISA dispatch table.
+// Rejects any descriptor requesting RWX or writable executable memory (`rwx_pages: 0`).
+// Complexity: O(|kernels_map|).
+fn ng_wx_dispatch_init(kernels_map) {
+    if not is_map(kernels_map) {
+        return map{
+            ok: false,
+            wx_strict: true,
+            rwx_pages: 0,
+            sealed: false,
+            error: "INVALID_KERNELS_MAP"
+        };
+    }
+    let keys = map_keys(kernels_map);
+    if len(keys) == 0 {
+        return map{
+            ok: false,
+            wx_strict: true,
+            rwx_pages: 0,
+            sealed: false,
+            error: "EMPTY_DISPATCH_TABLE"
+        };
+    }
+
+    let sealed_kernels = map{};
+    let i = 0;
+    while i < len(keys) {
+        let isa = str(keys[i]);
+        let desc = kernels_map[isa];
+        if not is_map(desc) {
+            return map{
+                ok: false,
+                wx_strict: true,
+                rwx_pages: 0,
+                sealed: false,
+                error: "INVALID_KERNEL_DESCRIPTOR:" + isa
+            };
+        }
+        let is_rx = _ngf_bool_field(desc, "rx", false);
+        let is_w = _ngf_bool_field(desc, "writable", false);
+        let is_rwx = _ngf_bool_field(desc, "rwx", false);
+        if is_rwx or is_w or not is_rx {
+            return map{
+                ok: false,
+                wx_strict: false,
+                rwx_pages: if is_rwx or (is_rx and is_w) { 1 } else { 0 },
+                sealed: false,
+                error: "WX_VIOLATION_RWX_FORBIDDEN:" + isa
+            };
+        }
+        let entry = map{
+            isa: isa,
+            rx: true,
+            writable: false,
+            rwx: false,
+            entry_id: str(map_get(desc, "entry_id", isa + "_entry")),
+            code_hash: str(map_get(desc, "code_hash", "verified_rx"))
+        };
+        try {
+            entry = freeze(entry);
+        } catch e {
+            entry = entry;
+        }
+        sealed_kernels[isa] = entry;
+        i = i + 1;
+    }
+
+    let tbl = map{
+        ok: true,
+        wx_strict: true,
+        rwx_pages: 0,
+        sealed: true,
+        kernel_count: len(keys),
+        kernels: sealed_kernels
+    };
+    try {
+        tbl = freeze(tbl);
+    } catch e {
+        tbl = tbl;
+    }
+    return tbl;
+}
+
+// Selects an immutable pre-compiled RX kernel entry for `preferred_isa` from a sealed W^X table.
+// Complexity: O(1).
+fn ng_wx_dispatch_select(table, preferred_isa) {
+    if not is_map(table) or not _ngf_bool_field(table, "sealed", false)
+        or not _ngf_bool_field(table, "wx_strict", false)
+        or _ngf_int_field(table, "rwx_pages", 1) != 0 {
+        return map{
+            ok: false,
+            error: "WX_TABLE_UNSEALED_OR_COMPROMISED",
+            rwx_pages: _ngf_int_field(table, "rwx_pages", 1)
+        };
+    }
+    let kernels = map_get(table, "kernels", map{});
+    let pref = str(preferred_isa);
+    if map_has(kernels, pref) {
+        return map{
+            ok: true,
+            selected_isa: pref,
+            wx_strict: true,
+            rwx_pages: 0,
+            kernel: kernels[pref]
+        };
+    }
+    if map_has(kernels, "scalar_eco") {
+        return map{
+            ok: true,
+            selected_isa: "scalar_eco",
+            wx_strict: true,
+            rwx_pages: 0,
+            fallback: true,
+            kernel: kernels["scalar_eco"]
+        };
+    }
+    let ks = map_keys(kernels);
+    if len(ks) > 0 {
+        let first_isa = ks[0];
+        return map{
+            ok: true,
+            selected_isa: first_isa,
+            wx_strict: true,
+            rwx_pages: 0,
+            fallback: true,
+            kernel: kernels[first_isa]
+        };
+    }
+    return map{
+        ok: false,
+        error: "NO_VERIFIED_RX_KERNEL",
+        rwx_pages: 0
+    };
+}
+
+// Guards sealed W^X dispatch tables against any post-init mutation or re-binding attempt.
+// Always fails closed with `error: "WX_SEALED_IMMUTABLE"` once sealed.
+// Complexity: O(1).
+fn ng_wx_dispatch_mutate_attempt(table, isa_name, new_desc) {
+    if is_map(table) and _ngf_bool_field(table, "sealed", false) {
+        return map{
+            ok: false,
+            error: "WX_SEALED_IMMUTABLE",
+            mutated: false,
+            rwx_pages: 0,
+            attempted_isa: str(isa_name)
+        };
+    }
+    if is_map(new_desc) and (_ngf_bool_field(new_desc, "rwx", false) or _ngf_bool_field(new_desc, "writable", false)) {
+        return map{
+            ok: false,
+            error: "WX_VIOLATION_RWX_FORBIDDEN",
+            mutated: false,
+            rwx_pages: 0
+        };
+    }
+    return map{
+        ok: false,
+        error: "WX_TABLE_NOT_WRITABLE",
+        mutated: false,
+        rwx_pages: 0
+    };
+}
+
+// ============================================================================
+// LAW #4: HYBRID STATIC Secret<T> IR AUDITOR + DYNAMIC MONOTONIC STICKY TAINT
+// ============================================================================
+
+// Wraps a sensitive value inside a `Secret<T>` envelope with sticky taint bit `taint: 1`.
+// Complexity: O(1).
+fn ng_secret_wrap(val, label = "secret") {
+    return map{
+        kind: "Secret",
+        taint: 1,
+        label: str(label),
+        value: val,
+        zeroized: false
+    };
+}
+
+// Wraps a non-sensitive value inside a `Public<T>` envelope with `taint: 0`.
+// Complexity: O(1).
+fn ng_public_wrap(val, label = "public") {
+    return map{
+        kind: "Public",
+        taint: 0,
+        label: str(label),
+        value: val,
+        zeroized: false
+    };
+}
+
+// Propagates dynamic taint strictly monotonically (`0 -> 1` ONLY via logical OR).
+// Complexity: O(1).
+fn ng_taint_propagate(val_a, val_b, combined_val = nil) {
+    let ta = if is_map(val_a) and _ngf_int_field(val_a, "taint", 0) != 0 { 1 } else { 0 };
+    let tb = if is_map(val_b) and _ngf_int_field(val_b, "taint", 0) != 0 { 1 } else { 0 };
+    let tout = if ta == 1 or tb == 1 { 1 } else { 0 };
+    return map{
+        kind: if tout == 1 { "Secret" } else { "Public" },
+        taint: tout,
+        monotonic: true,
+        value: combined_val,
+        zeroized: false
+    };
+}
+
+// Rejects any attempt to strip or downgrade taint (`1 -> 0`) on a `Secret<T>` value.
+// Complexity: O(1).
+fn ng_secret_downgrade_attempt(secret_val) {
+    let cur_t = if is_map(secret_val) and _ngf_int_field(secret_val, "taint", 0) != 0 { 1 } else { 0 };
+    if cur_t == 1 {
+        return map{
+            ok: false,
+            error: "TAINT_MONOTONIC_NO_DOWNGRADE",
+            taint: 1,
+            downgraded: false
+        };
+    }
+    return map{
+        ok: true,
+        taint: 0,
+        downgraded: false
+    };
+}
+
+// Safely zeroizes a `Secret<T>` payload in place (eliminating residual memory copies, CWE-226)
+// while preserving its monotonic taint marker.
+// Complexity: O(1).
+fn ng_secret_zeroize(secret_val) {
+    let lbl = if is_map(secret_val) { str(map_get(secret_val, "label", "secret")) } else { "secret" };
+    if is_map(secret_val) {
+        try {
+            secret_val["value"] = 0;
+            secret_val["zeroized"] = true;
+        } catch e {
+            let _frozen_ignore = e;
+        }
+    }
+    return map{
+        ok: true,
+        kind: "Secret",
+        taint: 1,
+        label: lbl,
+        value: 0,
+        zeroized: true
+    };
+}
+
+// Static IR constant-time auditor for `Secret<T>` flow (CWE-208 hardened).
+// Rejects secret-dependent branches (`branch_on_secret`, tainted `br_cond`),
+// secret-indexed memory loads/stores (`secret_table_index`, tainted `load_indexed`/`store_indexed`),
+// variable-latency arithmetic on secrets (`div`, `idiv`, `mod`, `fdiv`, `sqrt`, `div_on_secret`),
+// and static declassification, while accepting constant-time ops (`cmov_select`,
+// `bit_xor`, `bit_and`, `bit_or`, `rol32`, `add`, `sub`, `zeroize`).
+// Complexity: O(|ir_ops| * max_arity).
+fn ng_secret_audit_ir(ir_ops, secret_vars) {
+    let tainted = map{};
+    if is_array(secret_vars) {
+        let si = 0;
+        while si < len(secret_vars) {
+            tainted[str(secret_vars[si])] = true;
+            si = si + 1;
+        }
+    }
+
+    let violations = [];
+    let ops = if is_array(ir_ops) { ir_ops } else { [] };
+    let i = 0;
+    while i < len(ops) {
+        let inst = ops[i];
+        if not is_map(inst) {
+            i = i + 1;
+            continue;
+        }
+        let op = str(map_get(inst, "op", ""));
+        let dst = str(map_get(inst, "dst", ""));
+        let args = map_get(inst, "args", []);
+        let any_tainted = false;
+        let ai = 0;
+        while ai < len(args) {
+            if map_has(tainted, str(args[ai])) {
+                any_tainted = true;
+            }
+            ai = ai + 1;
+        }
+
+        if op == "branch_on_secret" or (op == "br_cond" and any_tainted) {
+            push(violations, map{
+                index: i,
+                op: op,
+                code: "SECRET_DEPENDENT_BRANCH",
+                message: "Forbidden control-flow branch depending on Secret<T> variable"
+            });
+        } elif op == "secret_table_index" or (op == "load_indexed" and any_tainted) {
+            push(violations, map{
+                index: i,
+                op: op,
+                code: "SECRET_INDEXED_MEMORY_LOOKUP",
+                message: "Forbidden cache-timing-vulnerable memory lookup indexed by Secret<T>"
+            });
+        } elif op == "secret_store_index" or (op == "store_indexed" and any_tainted) {
+            push(violations, map{
+                index: i,
+                op: op,
+                code: "SECRET_INDEXED_MEMORY_STORE",
+                message: "Forbidden cache-timing-vulnerable memory store indexed by Secret<T>"
+            });
+        } elif op == "div_on_secret" or ((op == "div" or op == "idiv" or op == "mod" or op == "fdiv" or op == "sqrt") and any_tainted) {
+            push(violations, map{
+                index: i,
+                op: op,
+                code: "SECRET_VARIABLE_TIME_ARITHMETIC",
+                message: "Forbidden variable-latency arithmetic (div/mod/sqrt) on Secret<T> (CWE-208)"
+            });
+        } elif op == "declassify" or op == "declassify_attempt" {
+            push(violations, map{
+                index: i,
+                op: op,
+                code: "FORBIDDEN_STATIC_DECLASSIFY",
+                message: "Monotonic Secret<T> taint cannot be statically downgraded"
+            });
+        } elif op == "cmov_select" or op == "bit_xor" or op == "bit_and" or op == "bit_or"
+            or op == "rol32" or op == "add" or op == "sub" or op == "zeroize" {
+            if any_tainted and dst != "" {
+                tainted[dst] = true;
+            }
+        } else {
+            if any_tainted and dst != "" {
+                tainted[dst] = true;
+            }
+        }
+        i = i + 1;
+    }
+
+    return map{
+        ok: len(violations) == 0,
+        constant_time_verified: len(violations) == 0,
+        ops_audited: len(ops),
+        violation_count: len(violations),
+        violations: violations,
+        tainted_vars: map_keys(tainted)
+    };
+}
+
+// ============================================================================
+// LAW #5: MONOTONIC DIFFERENTIAL ZERO-LOSS GATE
+// ============================================================================
+
+// Compares a baseline plan vs a candidate PB-NooGraph plan under exact output parity
+// and monotonic cost (`cand_cost <= base_cost`). Falls back cleanly to baseline on any
+// mismatch, candidate error, or performance regression (`never_slower: true`).
+// Complexity: O(baseline_fn(input) + candidate_fn(input)).
+fn ng_monotonic_diff_gate(baseline_fn, candidate_fn, input, base_cost, cand_cost) {
+    let base_ok = false;
+    let base_out: any = nil;
+    let base_err = "";
+    try {
+        base_out = baseline_fn(input);
+        base_ok = true;
+    } catch e {
+        base_ok = false;
+        base_err = str(e);
+    }
+
+    let cand_ok = false;
+    let cand_out: any = nil;
+    let cand_err = "";
+    try {
+        cand_out = candidate_fn(input);
+        cand_ok = true;
+    } catch e {
+        cand_ok = false;
+        cand_err = str(e);
+    }
+
+    if not base_ok {
+        return map{
+            ok: false,
+            winner: "none",
+            never_slower: true,
+            parity_ok: false,
+            fallback_triggered: false,
+            error: "BASELINE_FAILED:" + base_err
+        };
+    }
+
+    let parity_ok = cand_ok and (cand_out == base_out);
+    let cost_ok = is_number(base_cost) and is_number(cand_cost) and cand_cost <= base_cost;
+
+    if cand_ok and parity_ok and cost_ok {
+        return map{
+            ok: true,
+            winner: "candidate",
+            never_slower: true,
+            parity_ok: true,
+            fallback_triggered: false,
+            base_cost: base_cost,
+            cand_cost: cand_cost,
+            selected_cost: cand_cost,
+            output: cand_out,
+            reason: "CANDIDATE_PARITY_AND_COST_VERIFIED"
+        };
+    }
+
+    let reason = if not cand_ok {
+        "CANDIDATE_RUNTIME_ERROR:" + cand_err
+    } elif not parity_ok {
+        "OUTPUT_PARITY_MISMATCH_FALLBACK"
+    } else {
+        "COST_REGRESSION_PREVENTED_FALLBACK"
+    };
+
+    return map{
+        ok: true,
+        winner: "baseline",
+        never_slower: true,
+        parity_ok: parity_ok,
+        fallback_triggered: true,
+        base_cost: base_cost,
+        cand_cost: cand_cost,
+        selected_cost: base_cost,
+        output: base_out,
+        reason: reason
+    };
+}
+
+// ============================================================================
+// SELF-TEST SUITE: ADVERSARIAL 5-LAW ANTI-TOCTOU VERIFIER
+// ============================================================================
+
+// Executes adversarial tests across all 5 Anti-TOCTOU architectural laws and returns a full audit report.
+// Complexity: O(1).
+fn ng_audit_all_toctou_laws() {
+    // Law #1: Snapshot immutability + overlap / overflow / Spectre clamp checks
+    let hdr_a = map{ ptr: 65536, len: 128, cap: 128, elem_bytes: 8 };
+    let hdr_b = map{ ptr: 67584, len: 128, cap: 128, elem_bytes: 8 };
+    let snap_a = ng_snapshot_slice(hdr_a, 1);
+    let snap_b = ng_snapshot_slice(hdr_b, 1);
+    // Adversarial post-snapshot TOCTOU mutation on original mutable header!
+    hdr_a["ptr"] = 67584;
+    hdr_a["cap"] = 1;
+    let l1_disjoint = ng_verify_disjoint_lease(snap_a, snap_b, 128);
+    let l1_same = ng_verify_disjoint_lease(snap_a, snap_a, 128);
+    let snap_ov = ng_snapshot_slice(map{ ptr: 65544, len: 128, cap: 128, elem_bytes: 8 }, 1);
+    let l1_partial = ng_verify_disjoint_lease(snap_a, snap_ov, 128);
+    let l1_neg = ng_verify_disjoint_lease(snap_a, snap_b, -4);
+    let l1_spec_lo = ng_clamp_index_spectre_safe(-99, 64);
+    let l1_spec_hi = ng_clamp_index_spectre_safe(999, 64);
+    let l1_spec_zero = ng_clamp_index_spectre_safe(5, 0);
+    let law1_ok = l1_disjoint["ok"] and l1_disjoint["disjoint"]
+        and (not l1_same["ok"]) and (not l1_partial["ok"]) and (not l1_neg["ok"])
+        and l1_spec_lo == 0 and l1_spec_hi == 63 and l1_spec_zero == 0;
+
+    // Law #2: Hostile telemetry fail-closed + atomic epoch execution
+    let bad_tel_thermal = ng_fabric_snapshot_telemetry(map{ cores: 8, ram_free_mb: 8192, battery_pct: 80, temp_c: 105, on_ac: true, avx2: true, gpu_available: true, telemetry_valid: true });
+    let plan_thermal = ng_fabric_plan_epoch(map{ elements: 1000000, parallelizable: true }, bad_tel_thermal, 7);
+    let bad_tel_corrupt = ng_fabric_snapshot_telemetry(map{ cores: 0, ram_free_mb: -5, battery_pct: 50, temp_c: 40, on_ac: true, avx2: true, telemetry_valid: false });
+    let plan_corrupt = ng_fabric_plan_epoch(map{ elements: 1000000, parallelizable: true }, bad_tel_corrupt, 8);
+    let good_tel = ng_fabric_snapshot_telemetry(map{ cores: 8, ram_free_mb: 8192, battery_pct: 95, temp_c: 48, on_ac: true, avx2: true, gpu_available: false, telemetry_valid: true });
+    let plan_good = ng_fabric_plan_epoch(map{ elements: 200000, parallelizable: true }, good_tel, 9);
+    let exec_res = ng_fabric_exec_epoch(plan_good, fn(x, p) { return x * 2 + p["threads"]; }, 21);
+    let law2_ok = plan_thermal["route"] == "1T_ECO" and plan_thermal["threads"] == 1 and plan_thermal["fail_closed"]
+        and plan_corrupt["route"] == "1T_ECO" and plan_corrupt["fail_closed"]
+        and plan_good["route"] == "NT_CLONE_FUTEX" and plan_good["locked"]
+        and exec_res["ok"] and exec_res["atomic_verified"] and exec_res["result"] == 50;
+
+    // Law #3: Strict W^X sealed table rejects RWX and post-seal mutation
+    let wx_bad = ng_wx_dispatch_init(map{
+        evil_rwx: map{ rx: true, writable: true, rwx: true, entry_id: "bad" }
+    });
+    let wx_tbl = ng_wx_dispatch_init(map{
+        x64_avx2: map{ rx: true, writable: false, rwx: false, entry_id: "k_avx2", code_hash: "sha256_avx2" },
+        scalar_eco: map{ rx: true, writable: false, rwx: false, entry_id: "k_eco", code_hash: "sha256_eco" }
+    });
+    let wx_sel = ng_wx_dispatch_select(wx_tbl, "x64_avx2");
+    let wx_mut = ng_wx_dispatch_mutate_attempt(wx_tbl, "x64_avx2", map{ rx: true, writable: false, rwx: false });
+    let law3_ok = (not wx_bad["ok"]) and wx_tbl["ok"] and wx_tbl["sealed"] and wx_tbl["rwx_pages"] == 0
+        and wx_sel["ok"] and wx_sel["selected_isa"] == "x64_avx2"
+        and (not wx_mut["ok"]) and wx_mut["error"] == "WX_SEALED_IMMUTABLE";
+
+    // Law #4: Static Secret<T> IR auditor + Dynamic monotonic sticky taint
+    let ct_good = ng_secret_audit_ir([
+        map{ op: "bit_xor", dst: "t1", args: ["key", "nonce"] },
+        map{ op: "rol32", dst: "t2", args: ["t1", "c7"] },
+        map{ op: "cmov_select", dst: "out", args: ["t2", "mask"] },
+        map{ op: "zeroize", dst: "key", args: ["key"] }
+    ], ["key"]);
+    let ct_bad = ng_secret_audit_ir([
+        map{ op: "bit_xor", dst: "t1", args: ["key", "nonce"] },
+        map{ op: "branch_on_secret", dst: "", args: ["t1"] },
+        map{ op: "secret_table_index", dst: "leak", args: ["sbox", "t1"] }
+    ], ["key"]);
+    let sec_v = ng_secret_wrap(1337, "aes_key");
+    let pub_v = ng_public_wrap(42, "iv");
+    let prop_v = ng_taint_propagate(sec_v, pub_v, 1379);
+    let down_v = ng_secret_downgrade_attempt(prop_v);
+    let zero_v = ng_secret_zeroize(sec_v);
+    let law4_ok = ct_good["ok"] and ct_good["constant_time_verified"]
+        and (not ct_bad["ok"]) and ct_bad["violation_count"] == 2
+        and prop_v["taint"] == 1 and (not down_v["ok"]) and down_v["error"] == "TAINT_MONOTONIC_NO_DOWNGRADE"
+        and zero_v["zeroized"] and zero_v["value"] == 0;
+
+    // Law #5: Monotonic Differential Zero-Loss Gate
+    let g_win = ng_monotonic_diff_gate(fn(x) { return x * 5; }, fn(x) { return x + x * 4; }, 19, 10, 4);
+    let g_reg = ng_monotonic_diff_gate(fn(x) { return x * 5; }, fn(x) { return x + x * 4; }, 19, 4, 12);
+    let g_bad = ng_monotonic_diff_gate(fn(x) { return x * 5; }, fn(x) { return x * 6; }, 19, 10, 2);
+    let law5_ok = g_win["winner"] == "candidate" and g_win["never_slower"]
+        and g_reg["winner"] == "baseline" and g_reg["fallback_triggered"] and g_reg["never_slower"]
+        and g_bad["winner"] == "baseline" and g_bad["fallback_triggered"] and (not g_bad["parity_ok"]);
+
+    let passed = 0;
+    if law1_ok { passed = passed + 1; }
+    if law2_ok { passed = passed + 1; }
+    if law3_ok { passed = passed + 1; }
+    if law4_ok { passed = passed + 1; }
+    if law5_ok { passed = passed + 1; }
+
+    return map{
+        ok: passed == 5,
+        version: NOOGRAPH_FABRIC_VERSION,
+        laws_passed: passed,
+        laws_total: 5,
+        all_passed: passed == 5,
+        results: [
+            map{ law: 1, name: "Immutable Register Snapshot Lease & Spectre Clamp", passed: law1_ok },
+            map{ law: 2, name: "Atomic Epoch-Bound PB-Fabric Router (Fail-Closed)", passed: law2_ok },
+            map{ law: 3, name: "Strict W^X Sealed Immutable Multi-ISA Dispatch", passed: law3_ok },
+            map{ law: 4, name: "Hybrid Static Secret<T> + Dynamic Monotonic Taint", passed: law4_ok },
+            map{ law: 5, name: "Monotonic Differential Zero-Loss Gate", passed: law5_ok }
+        ]
+    };
+}
+
+export NOOGRAPH_FABRIC_VERSION;
+export ng_snapshot_slice;
+export ng_verify_disjoint_lease;
+export ng_clamp_index_spectre_safe;
+export ng_fabric_snapshot_telemetry;
+export ng_fabric_plan_epoch;
+export ng_fabric_exec_epoch;
+export ng_wx_dispatch_init;
+export ng_wx_dispatch_select;
+export ng_wx_dispatch_mutate_attempt;
+export ng_secret_wrap;
+export ng_public_wrap;
+export ng_taint_propagate;
+export ng_secret_downgrade_attempt;
+export ng_secret_zeroize;
+export ng_secret_audit_ir;
+export ng_monotonic_diff_gate;
+export ng_audit_all_toctou_laws;

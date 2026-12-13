@@ -1,0 +1,1371 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/compiler/pb_noograph_core.sapp — PBLang v6.0.0
+// PB-NooGraph Core: Equality Saturation E-Graph Optimizer, Hardware-Aware Monotonic
+// Cost Extractor, and Zero-Allocation Stream/Loop Deforestation Fusion Engine.
+//
+// 100% Pure PBLang (.sapp). Zero external `stdlib:` imports (0-import leaf module).
+//
+// Usage:
+//   let NG = import("stdlib:compiler/pb_noograph_core.sapp");
+//   let res = NG.ng_optimize_expr(
+//       map{ op: "add", args: [
+//           map{ op: "mul", args: [map{ op: "var", val: "a" }, map{ op: "var", val: "b" }] },
+//           map{ op: "var", val: "c" }
+//       ] },
+//       "x64_avx2_peak"
+//   );
+//   let fused = NG.ng_fuse_pipeline([
+//       map{ kind: "fill_linear", mul: 31, add: 17, n: 200000 },
+//       map{ kind: "map_xor", key_mul: 7, key_add: 91 },
+//       map{ kind: "reduce_sum" }
+//   ]);
+
+let NOOGRAPH_VERSION = "6.0.0";
+
+// ============================================================================
+// SECTION 1: INTERNAL MATH & E-NODE CANONICALIZATION HELPERS
+// ============================================================================
+
+// Returns true when `n` is a finite exact integer value.
+// Complexity: O(1).
+fn _ng_is_exact_int(n) {
+    if not is_number(n) { return false; }
+    return floor(n) == n;
+}
+
+// Computes exact integer power of two 2^k for 0 <= k <= 30.
+// Complexity: O(k).
+fn _ng_pow2(k) {
+    let out = 1;
+    let i = 0;
+    while i < k {
+        out = out * 2;
+        i = i + 1;
+    }
+    return out;
+}
+
+// Returns exponent k >= 1 when `n == 2^k` (for 2 <= n <= 2^30), else -1.
+// Complexity: O(log n).
+fn _ng_exact_log2(n) {
+    if not _ng_is_exact_int(n) or n < 2 or n > 1073741824 {
+        return -1;
+    }
+    let v = floor(n);
+    let k = 0;
+    while v > 1 {
+        if v % 2 != 0 { return -1; }
+        v = floor(v / 2);
+        k = k + 1;
+    }
+    return k;
+}
+
+// Builds a deterministic hash-cons key string for an e-node with canonical arg IDs.
+// Complexity: O(len(cargs)).
+fn _ng_enode_key(op, cargs, val) {
+    if op == "const" {
+        return "const:" + str(val);
+    }
+    if op == "var" {
+        return "var:" + str(val);
+    }
+    let parts = [str(op)];
+    let i = 0;
+    while i < len(cargs) {
+        push(parts, str(cargs[i]));
+        i = i + 1;
+    }
+    if val != nil {
+        push(parts, "v=" + str(val));
+    }
+    return str_join(parts, "|");
+}
+
+// Canonicalizes an e-node's argument e-class IDs via Union-Find.
+// Complexity: O(len(args) * alpha(N)).
+fn _ng_canonicalize_enode(eg, enode) {
+    let args = enode["args"];
+    let cargs = [];
+    let i = 0;
+    while i < len(args) {
+        push(cargs, ng_egraph_find(eg, args[i]));
+        i = i + 1;
+    }
+    return map{
+        op: enode["op"],
+        args: cargs,
+        val: enode["val"]
+    };
+}
+
+// ============================================================================
+// SECTION 2: E-GRAPH CORE (UNION-FIND + HASH-CONS + CONGRUENCE CLOSURE)
+// ============================================================================
+
+// Creates an empty PB-NooGraph E-Graph with Union-Find, hash-cons table, and rebuild worklist.
+// Complexity: O(1).
+fn ng_egraph_new() {
+    return map{
+        version: NOOGRAPH_VERSION,
+        parents: [],
+        classes: map{},
+        hashcons: map{},
+        initial_nodes: map{},
+        worklist: [],
+        merges: 0,
+        next_id: 0,
+        total_nodes: 0
+    };
+}
+
+// Finds the canonical representative e-class ID for `id` with path halving.
+// Complexity: O(alpha(N)) amortized.
+fn ng_egraph_find(eg, id) {
+    let cur = floor(id);
+    let pars = eg["parents"];
+    while cur >= 0 and cur < len(pars) and pars[cur] != cur {
+        let gp = pars[pars[cur]];
+        pars[cur] = gp;
+        cur = gp;
+    }
+    return cur;
+}
+
+// Inserts an e-node `(op, args, val)` into the E-Graph using hash-consing and returns its canonical e-class ID.
+// Complexity: O(arity * alpha(N)).
+fn ng_egraph_add(eg, op, args = nil, val = nil) {
+    let raw_args = if is_array(args) { args } else { [] };
+    let cargs = [];
+    let i = 0;
+    while i < len(raw_args) {
+        push(cargs, ng_egraph_find(eg, raw_args[i]));
+        i = i + 1;
+    }
+    let norm_val = val;
+    if op == "const" and is_number(val) and floor(val) == val {
+        norm_val = floor(val);
+    }
+    let key = _ng_enode_key(op, cargs, norm_val);
+    let hc = eg["hashcons"];
+    if map_has(hc, key) {
+        return ng_egraph_find(eg, hc[key]);
+    }
+
+    let cid = eg["next_id"];
+    eg["next_id"] = cid + 1;
+    eg["total_nodes"] = eg["total_nodes"] + 1;
+    push(eg["parents"], cid);
+
+    let enode = map{
+        op: str(op),
+        args: cargs,
+        val: norm_val
+    };
+    let sk = str(cid);
+    eg["classes"][sk] = map{
+        id: cid,
+        nodes: [enode],
+        parents: []
+    };
+    eg["initial_nodes"][sk] = enode;
+    hc[key] = cid;
+
+    let ai = 0;
+    while ai < len(cargs) {
+        let child_sk = str(cargs[ai]);
+        if map_has(eg["classes"], child_sk) {
+            push(eg["classes"][child_sk]["parents"], map{ enode: enode, eclass: cid });
+        }
+        ai = ai + 1;
+    }
+    return cid;
+}
+
+// Merges two e-classes `id1` and `id2` into a single equivalence class and queues rebuild work.
+// Complexity: O(|nodes(absorbed)| + |parents(absorbed)|).
+fn ng_egraph_union(eg, id1, id2) {
+    let r1 = ng_egraph_find(eg, id1);
+    let r2 = ng_egraph_find(eg, id2);
+    if r1 == r2 {
+        return r1;
+    }
+    let keep = r1;
+    let drop = r2;
+    if r2 < r1 {
+        keep = r2;
+        drop = r1;
+    }
+
+    eg["parents"][drop] = keep;
+    eg["merges"] = eg["merges"] + 1;
+
+    let keep_sk = str(keep);
+    let drop_sk = str(drop);
+    let cls_map = eg["classes"];
+    if map_has(cls_map, keep_sk) and map_has(cls_map, drop_sk) {
+        let keep_cls = cls_map[keep_sk];
+        let drop_cls = cls_map[drop_sk];
+
+        let existing = map{};
+        let ki = 0;
+        while ki < len(keep_cls["nodes"]) {
+            let kn = keep_cls["nodes"][ki];
+            existing[_ng_enode_key(kn["op"], kn["args"], kn["val"])] = true;
+            ki = ki + 1;
+        }
+        let di = 0;
+        while di < len(drop_cls["nodes"]) {
+            let dn = drop_cls["nodes"][di];
+            let dk = _ng_enode_key(dn["op"], dn["args"], dn["val"]);
+            if not map_has(existing, dk) {
+                push(keep_cls["nodes"], dn);
+                existing[dk] = true;
+            }
+            di = di + 1;
+        }
+        let pi = 0;
+        while pi < len(drop_cls["parents"]) {
+            push(keep_cls["parents"], drop_cls["parents"][pi]);
+            pi = pi + 1;
+        }
+        keep_cls["alive"] = true;
+        drop_cls["alive"] = false;
+        drop_cls["nodes"] = [];
+        drop_cls["parents"] = [];
+    }
+    push(eg["worklist"], keep);
+    return keep;
+}
+
+// Repairs congruence invariants for a single canonical e-class during rebuild.
+// Complexity: O(|parents(cid)| * arity).
+fn _ng_repair_class(eg, cid) {
+    let sk = str(cid);
+    if not map_has(eg["classes"], sk) {
+        return 0;
+    }
+    let cls = eg["classes"][sk];
+    let old_parents = cls["parents"];
+    cls["parents"] = [];
+
+    let new_parents_map = map{};
+    let hc = eg["hashcons"];
+    let unions_done = 0;
+
+    let i = 0;
+    while i < len(old_parents) {
+        let entry = old_parents[i];
+        let old_node = entry["enode"];
+        let parent_cid = ng_egraph_find(eg, entry["eclass"]);
+        let canon_node = _ng_canonicalize_enode(eg, old_node);
+        let new_key = _ng_enode_key(canon_node["op"], canon_node["args"], canon_node["val"]);
+
+        if map_has(new_parents_map, new_key) {
+            let prev_cid = ng_egraph_find(eg, new_parents_map[new_key]["eclass"]);
+            if prev_cid != parent_cid {
+                ng_egraph_union(eg, prev_cid, parent_cid);
+                unions_done = unions_done + 1;
+            }
+            let merged_cid = ng_egraph_find(eg, parent_cid);
+            new_parents_map[new_key] = map{ enode: canon_node, eclass: merged_cid };
+            hc[new_key] = merged_cid;
+        } else {
+            new_parents_map[new_key] = map{ enode: canon_node, eclass: parent_cid };
+            hc[new_key] = parent_cid;
+        }
+        i = i + 1;
+    }
+
+    let pkeys = map_keys(new_parents_map);
+    let pk_i = 0;
+    let final_cid = ng_egraph_find(eg, cid);
+    let final_cls = eg["classes"][str(final_cid)];
+    while pk_i < len(pkeys) {
+        push(final_cls["parents"], new_parents_map[pkeys[pk_i]]);
+        pk_i = pk_i + 1;
+    }
+    return unions_done;
+}
+
+// Rebuilds E-Graph hash-consing and congruence closure to a fixed point.
+// Complexity: O(E * log E) amortized over merged classes.
+fn ng_egraph_rebuild(eg) {
+    let rounds = 0;
+    while len(eg["worklist"]) > 0 and rounds < 64 {
+        rounds = rounds + 1;
+        let seen = map{};
+        let batch = [];
+        let wi = 0;
+        while wi < len(eg["worklist"]) {
+            let c = ng_egraph_find(eg, eg["worklist"][wi]);
+            let sc = str(c);
+            if not map_has(seen, sc) {
+                seen[sc] = true;
+                push(batch, c);
+            }
+            wi = wi + 1;
+        }
+        eg["worklist"] = [];
+        let bi = 0;
+        while bi < len(batch) {
+            _ng_repair_class(eg, batch[bi]);
+            bi = bi + 1;
+        }
+    }
+
+    // Re-canonicalize surviving classes and rebuild clean hashcons map.
+    let new_hc = map{};
+    let ckeys = map_keys(eg["classes"]);
+    let ci = 0;
+    let total = 0;
+    while ci < len(ckeys) {
+        let sk = ckeys[ci];
+        let cls = eg["classes"][sk];
+        let rid = ng_egraph_find(eg, cls["id"]);
+        if rid == cls["id"] and map_get(cls, "alive", true) {
+            let dedup = map{};
+            let clean_nodes = [];
+            let ni = 0;
+            while ni < len(cls["nodes"]) {
+                let cn = _ng_canonicalize_enode(eg, cls["nodes"][ni]);
+                let nk = _ng_enode_key(cn["op"], cn["args"], cn["val"]);
+                if not map_has(dedup, nk) {
+                    dedup[nk] = true;
+                    push(clean_nodes, cn);
+                    if map_has(new_hc, nk) and ng_egraph_find(eg, new_hc[nk]) != rid {
+                        ng_egraph_union(eg, new_hc[nk], rid);
+                    }
+                    new_hc[nk] = ng_egraph_find(eg, rid);
+                }
+                ni = ni + 1;
+            }
+            cls["nodes"] = clean_nodes;
+            total = total + len(clean_nodes);
+        }
+        ci = ci + 1;
+    }
+    eg["hashcons"] = new_hc;
+    eg["total_nodes"] = total;
+    return eg["merges"];
+}
+
+// Recursively inserts a declarative expression AST map into the E-Graph and returns its root e-class ID.
+// Enforces a strict recursion depth bound (<= 64) to prevent stack-exhaustion DoS (CWE-674).
+// Complexity: O(|AST| * alpha(N)).
+fn ng_egraph_add_expr(eg, expr_map, depth = 0) {
+    if depth > 64 {
+        throw "ng_egraph_add_expr: AST depth exceeds safe limit (64)";
+    }
+    if is_number(expr_map) {
+        if not num_isfinite(expr_map) {
+            throw "ng_egraph_add_expr: non-finite numeric constant rejected";
+        }
+        return ng_egraph_add(eg, "const", [], expr_map);
+    }
+    if is_string(expr_map) {
+        return ng_egraph_add(eg, "var", [], expr_map);
+    }
+    if not is_map(expr_map) {
+        throw "ng_egraph_add_expr: expected expression map, number, or var string";
+    }
+    let op = str(map_get(expr_map, "op", ""));
+    if op == "const" {
+        let cv = if map_has(expr_map, "val") { expr_map["val"] } else { map_get(expr_map, "value", 0) };
+        if is_number(cv) and not num_isfinite(cv) {
+            throw "ng_egraph_add_expr: non-finite numeric constant rejected";
+        }
+        return ng_egraph_add(eg, "const", [], cv);
+    }
+    if op == "var" {
+        let vn = if map_has(expr_map, "val") { expr_map["val"] } else { map_get(expr_map, "name", "x") };
+        return ng_egraph_add(eg, "var", [], str(vn));
+    }
+    let raw_args = [];
+    if map_has(expr_map, "args") and is_array(expr_map["args"]) {
+        raw_args = expr_map["args"];
+    } elif map_has(expr_map, "left") and map_has(expr_map, "right") {
+        raw_args = [expr_map["left"], expr_map["right"]];
+    } elif map_has(expr_map, "a") and map_has(expr_map, "b") and map_has(expr_map, "c") {
+        raw_args = [expr_map["a"], expr_map["b"], expr_map["c"]];
+    } elif map_has(expr_map, "x") {
+        raw_args = [expr_map["x"]];
+    }
+    if len(raw_args) > 16 {
+        throw "ng_egraph_add_expr: node arity exceeds safe limit (16)";
+    }
+    let arg_ids = [];
+    let i = 0;
+    while i < len(raw_args) {
+        push(arg_ids, ng_egraph_add_expr(eg, raw_args[i], depth + 1));
+        i = i + 1;
+    }
+    return ng_egraph_add(eg, op, arg_ids, map_get(expr_map, "val", nil));
+}
+
+// ============================================================================
+// SECTION 3: BOUNDED EQUALITY SATURATION (PHASE-ORDERING-FREE REWRITE ENGINE)
+// ============================================================================
+
+// Builds a lookup map from canonical e-class ID string to its known constant value (if any).
+// Complexity: O(total_nodes).
+fn _ng_collect_consts(eg) {
+    let cmap = map{};
+    let ckeys = map_keys(eg["classes"]);
+    let i = 0;
+    while i < len(ckeys) {
+        let sk = ckeys[i];
+        let cls = eg["classes"][sk];
+        if ng_egraph_find(eg, cls["id"]) == cls["id"] and map_get(cls, "alive", true) {
+            let ni = 0;
+            while ni < len(cls["nodes"]) {
+                let en = cls["nodes"][ni];
+                if en["op"] == "const" and is_number(en["val"]) {
+                    cmap[sk] = en["val"];
+                    break;
+                }
+                ni = ni + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return cmap;
+}
+
+// Evaluates constant binary arithmetic/bitwise folding safely when both operands are known constants.
+// Complexity: O(1).
+fn _ng_fold_binary(op, a, b) {
+    if not _ng_is_exact_int(a) or not _ng_is_exact_int(b) {
+        return map{ ok: false, val: 0 };
+    }
+    let ia = floor(a);
+    let ib = floor(b);
+    if op == "add" { return map{ ok: true, val: ia + ib }; }
+    if op == "sub" { return map{ ok: true, val: ia - ib }; }
+    if op == "mul" {
+        let prod = ia * ib;
+        if prod > 9007199254740991 or prod < -9007199254740991 { return map{ ok: false, val: 0 }; }
+        return map{ ok: true, val: prod };
+    }
+    if op == "div" and ib != 0 { return map{ ok: true, val: floor(ia / ib) }; }
+    if op == "mod" and ib > 0 and ia >= 0 { return map{ ok: true, val: ia % ib }; }
+    if op == "bit_and" { return map{ ok: true, val: bit_and(ia, ib) }; }
+    if op == "bit_or" { return map{ ok: true, val: bit_or(ia, ib) }; }
+    if op == "bit_xor" { return map{ ok: true, val: bit_xor(ia, ib) }; }
+    if op == "shl" and ib >= 0 and ib <= 30 { return map{ ok: true, val: bit_shl(ia, ib) }; }
+    if op == "shr" and ib >= 0 and ib <= 30 { return map{ ok: true, val: bit_shr(ia, ib) }; }
+    return map{ ok: false, val: 0 };
+}
+
+// Queues a deferred union-with-existing-class rewrite action.
+// Complexity: O(1).
+fn _ng_q_union(actions, cid_a, cid_b) {
+    if cid_a != cid_b {
+        push(actions, map{ kind: "union", a: cid_a, b: cid_b });
+    }
+}
+
+// Queues a deferred add-node-and-union rewrite action.
+// Complexity: O(1).
+fn _ng_q_add_union(actions, target_cid, op, args, val = nil) {
+    push(actions, map{ kind: "add_union", target: target_cid, op: op, args: args, val: val });
+}
+
+// Queues a deferred add-const-then-binary-op-and-union rewrite action.
+// Complexity: O(1).
+fn _ng_q_add_const_op(actions, target_cid, op, arg0, const_val) {
+    push(actions, map{ kind: "add_const_op", target: target_cid, op: op, arg0: arg0, cval: const_val });
+}
+
+// Runs bounded equality saturation applying algebraic, strength-reduction, and hardware-fusion rules simultaneously.
+// Eliminates the compiler phase-ordering problem while enforcing deterministic iteration and node limits.
+// Complexity: O(max_iters * node_limit).
+fn ng_saturate(eg, opts = nil) {
+    let max_iters = 12;
+    let node_limit = 1600;
+    if is_map(opts) {
+        if map_has(opts, "max_iters") and is_number(opts["max_iters"]) {
+            max_iters = floor(opts["max_iters"]);
+        }
+        if map_has(opts, "node_limit") and is_number(opts["node_limit"]) {
+            node_limit = floor(opts["node_limit"]);
+        }
+    }
+    if max_iters < 1 { max_iters = 1; }
+    if node_limit < 64 { node_limit = 64; }
+
+    let iters = 0;
+    let saturated = false;
+
+    while iters < max_iters {
+        iters = iters + 1;
+        let merges_before = eg["merges"];
+        let nodes_before = eg["total_nodes"];
+        let consts = _ng_collect_consts(eg);
+        let actions = [];
+
+        let ckeys = map_keys(eg["classes"]);
+        let ci = 0;
+        while ci < len(ckeys) {
+            let sk = ckeys[ci];
+            let cls = eg["classes"][sk];
+            let cid = ng_egraph_find(eg, cls["id"]);
+            if cid != cls["id"] or not map_get(cls, "alive", true) {
+                ci = ci + 1;
+                continue;
+            }
+            let nodes = cls["nodes"];
+            let ni = 0;
+            while ni < len(nodes) {
+                let en = nodes[ni];
+                let op = en["op"];
+                let args = en["args"];
+                let arity = len(args);
+
+                if arity == 2 {
+                    let a = ng_egraph_find(eg, args[0]);
+                    let b = ng_egraph_find(eg, args[1]);
+                    let sa = str(a);
+                    let sb = str(b);
+                    let has_ca = map_has(consts, sa);
+                    let has_cb = map_has(consts, sb);
+                    let ca = if has_ca { consts[sa] } else { nil };
+                    let cb = if has_cb { consts[sb] } else { nil };
+
+                    // 1. Constant folding
+                    if has_ca and has_cb {
+                        let folded = _ng_fold_binary(op, ca, cb);
+                        if folded["ok"] {
+                            _ng_q_add_union(actions, cid, "const", [], folded["val"]);
+                        }
+                    }
+
+                    // 2. Commutativity canonicalization (skip self-loop identity nodes)
+                    if (op == "add" or op == "mul" or op == "bit_and" or op == "bit_or" or op == "bit_xor") and a != b and a != cid and b != cid {
+                        _ng_q_add_union(actions, cid, op, [b, a], nil);
+                    }
+
+                    // 3. Algebraic identities & annihilators
+                    if op == "add" {
+                        if has_cb and cb == 0 { _ng_q_union(actions, cid, a); }
+                        if has_ca and ca == 0 { _ng_q_union(actions, cid, b); }
+                        if a == b and a != cid and not (has_ca and ca == 0) {
+                            _ng_q_add_const_op(actions, cid, "shl", a, 1);
+                        }
+
+                        // Hardware FMA fusion: add(mul(x, y), z) -> fma(x, y, z)
+                        if a != cid and b != cid {
+                            let cls_a = eg["classes"][sa];
+                            let ai = 0;
+                            while ai < len(cls_a["nodes"]) {
+                                let an = cls_a["nodes"][ai];
+                                if an["op"] == "mul" and len(an["args"]) == 2 {
+                                    let mx = ng_egraph_find(eg, an["args"][0]);
+                                    let my = ng_egraph_find(eg, an["args"][1]);
+                                    if mx != a and my != a and mx != cid and my != cid {
+                                        _ng_q_add_union(actions, cid, "fma", [mx, my, b], nil);
+                                    }
+                                }
+                                // Associativity: add(add(x, y), z) -> add(x, add(y, z))
+                                if an["op"] == "add" and len(an["args"]) == 2 and eg["total_nodes"] < node_limit {
+                                    let ax = ng_egraph_find(eg, an["args"][0]);
+                                    let ay = ng_egraph_find(eg, an["args"][1]);
+                                    if ax != a and ay != a and ax != cid and ay != cid and not (has_cb and cb == 0) {
+                                        push(actions, map{ kind: "assoc", target: cid, op: "add", x: ax, y: ay, z: b });
+                                    }
+                                }
+                                ai = ai + 1;
+                            }
+                        }
+                    } elif op == "sub" {
+                        if has_cb and cb == 0 { _ng_q_union(actions, cid, a); }
+                        if a == b { _ng_q_add_union(actions, cid, "const", [], 0); }
+                    } elif op == "mul" {
+                        if (has_cb and cb == 0) or (has_ca and ca == 0) {
+                            _ng_q_add_union(actions, cid, "const", [], 0);
+                        }
+                        if has_cb and cb == 1 { _ng_q_union(actions, cid, a); }
+                        if has_ca and ca == 1 { _ng_q_union(actions, cid, b); }
+
+                        // Strength reduction: x * 2^k <-> shl(x, k); x * 3/5/9 <-> lea3/5/9(x)
+                        if has_cb and a != cid {
+                            let k2 = _ng_exact_log2(cb);
+                            if k2 >= 1 {
+                                _ng_q_add_const_op(actions, cid, "shl", a, k2);
+                            } elif cb == 3 {
+                                _ng_q_add_union(actions, cid, "lea3", [a], nil);
+                            } elif cb == 5 {
+                                _ng_q_add_union(actions, cid, "lea5", [a], nil);
+                            } elif cb == 9 {
+                                _ng_q_add_union(actions, cid, "lea9", [a], nil);
+                            }
+                        }
+                        // Associativity: mul(mul(x, y), z) -> mul(x, mul(y, z))
+                        if a != cid and b != cid and not (has_cb and (cb == 0 or cb == 1)) {
+                            let cls_ma = eg["classes"][sa];
+                            let mai = 0;
+                            while mai < len(cls_ma["nodes"]) {
+                                let man = cls_ma["nodes"][mai];
+                                if man["op"] == "mul" and len(man["args"]) == 2 and eg["total_nodes"] < node_limit {
+                                    let mx = ng_egraph_find(eg, man["args"][0]);
+                                    let my = ng_egraph_find(eg, man["args"][1]);
+                                    if mx != a and my != a and mx != cid and my != cid {
+                                        push(actions, map{ kind: "assoc", target: cid, op: "mul", x: mx, y: my, z: b });
+                                    }
+                                }
+                                mai = mai + 1;
+                            }
+                        }
+                    } elif op == "div" {
+                        if has_cb and cb == 1 { _ng_q_union(actions, cid, a); }
+                        if has_cb and _ng_is_exact_int(cb) and cb >= 2 {
+                            let dk = _ng_exact_log2(cb);
+                            if dk >= 1 {
+                                // Signed power-of-2 division truncates toward zero (CWE-682 safe for negative a!)
+                                _ng_q_add_const_op(actions, cid, "sdiv_pow2", a, dk);
+                            } elif cb >= 3 {
+                                _ng_q_add_union(actions, cid, "magic_div", [a, b], nil);
+                            }
+                        }
+                    } elif op == "udiv" {
+                        if has_cb and cb == 1 { _ng_q_union(actions, cid, a); }
+                        if has_cb and _ng_is_exact_int(cb) and cb >= 2 {
+                            let udk = _ng_exact_log2(cb);
+                            if udk >= 1 {
+                                _ng_q_add_const_op(actions, cid, "shr", a, udk);
+                            }
+                        }
+                    } elif op == "mod" {
+                        if has_cb and _ng_is_exact_int(cb) and cb >= 2 {
+                            let mk = _ng_exact_log2(cb);
+                            if mk >= 1 {
+                                // Signed power-of-2 modulo preserves negative remainder sign (CWE-682 safe!)
+                                _ng_q_add_const_op(actions, cid, "smod_pow2", a, mk);
+                            } elif cb >= 3 {
+                                _ng_q_add_union(actions, cid, "magic_mod", [a, b], nil);
+                            }
+                        }
+                    } elif op == "umod" {
+                        if has_cb and _ng_is_exact_int(cb) and cb >= 2 {
+                            let umk = _ng_exact_log2(cb);
+                            if umk >= 1 {
+                                _ng_q_add_const_op(actions, cid, "bit_and", a, floor(cb) - 1);
+                            }
+                        }
+                    } elif op == "shl" {
+                        if has_cb and cb == 0 { _ng_q_union(actions, cid, a); }
+                        if has_cb and _ng_is_exact_int(cb) and cb >= 1 and cb <= 30 {
+                            _ng_q_add_const_op(actions, cid, "mul", a, _ng_pow2(floor(cb)));
+                        }
+                    } elif op == "shr" {
+                        if has_cb and cb == 0 { _ng_q_union(actions, cid, a); }
+                    } elif op == "bit_xor" {
+                        if a == b { _ng_q_add_union(actions, cid, "const", [], 0); }
+                        if has_cb and cb == 0 { _ng_q_union(actions, cid, a); }
+                        if has_ca and ca == 0 { _ng_q_union(actions, cid, b); }
+                    } elif op == "bit_or" {
+                        if a == b { _ng_q_union(actions, cid, a); }
+                        if has_cb and cb == 0 { _ng_q_union(actions, cid, a); }
+                        if has_ca and ca == 0 { _ng_q_union(actions, cid, b); }
+                    } elif op == "bit_and" {
+                        if a == b { _ng_q_union(actions, cid, a); }
+                        if (has_cb and cb == 0) or (has_ca and ca == 0) {
+                            _ng_q_add_union(actions, cid, "const", [], 0);
+                        }
+                        // Hardware ROL32 fusion: bit_and(bit_or(shl(x, k), shr(x, 32-k)), 4294967295) -> rol32(x, k)
+                        if has_cb and cb == 4294967295 {
+                            let cls_or = eg["classes"][sa];
+                            let oi = 0;
+                            while oi < len(cls_or["nodes"]) {
+                                let orn = cls_or["nodes"][oi];
+                                if orn["op"] == "bit_or" and len(orn["args"]) == 2 {
+                                    let l_id = ng_egraph_find(eg, orn["args"][0]);
+                                    let r_id = ng_egraph_find(eg, orn["args"][1]);
+                                    let l_nodes = eg["classes"][str(l_id)]["nodes"];
+                                    let r_nodes = eg["classes"][str(r_id)]["nodes"];
+                                    let li = 0;
+                                    while li < len(l_nodes) {
+                                        let ln = l_nodes[li];
+                                        if ln["op"] == "shl" and len(ln["args"]) == 2 {
+                                            let lx = ng_egraph_find(eg, ln["args"][0]);
+                                            let lk = ng_egraph_find(eg, ln["args"][1]);
+                                            if map_has(consts, str(lk)) {
+                                                let kv = consts[str(lk)];
+                                                let ri = 0;
+                                                while ri < len(r_nodes) {
+                                                    let rn = r_nodes[ri];
+                                                    if rn["op"] == "shr" and len(rn["args"]) == 2 {
+                                                        let rx = ng_egraph_find(eg, rn["args"][0]);
+                                                        let rk = ng_egraph_find(eg, rn["args"][1]);
+                                                        if rx == lx and map_has(consts, str(rk)) and _ng_is_exact_int(kv) and (kv + consts[str(rk)] == 32) and kv >= 1 and kv <= 31 {
+                                                            _ng_q_add_union(actions, cid, "rol32", [lx, lk], nil);
+                                                        }
+                                                    }
+                                                    ri = ri + 1;
+                                                }
+                                            }
+                                        }
+                                        li = li + 1;
+                                    }
+                                }
+                                oi = oi + 1;
+                            }
+                        }
+                    } elif op == "if_lt_select" {
+                        _ng_q_add_union(actions, cid, "cmov_min", [a, b], nil);
+                    } elif op == "if_gt_select" {
+                        _ng_q_add_union(actions, cid, "cmov_max", [a, b], nil);
+                    } elif op == "cmov_min" {
+                        _ng_q_add_union(actions, cid, "if_lt_select", [a, b], nil);
+                    } elif op == "cmov_max" {
+                        _ng_q_add_union(actions, cid, "if_gt_select", [a, b], nil);
+                    }
+                } elif arity == 3 {
+                    let a3 = ng_egraph_find(eg, args[0]);
+                    let b3 = ng_egraph_find(eg, args[1]);
+                    let c3 = ng_egraph_find(eg, args[2]);
+                    if op == "fma" {
+                        _ng_q_add_union(actions, cid, "avx2_fma", [a3, b3, c3], nil);
+                        _ng_q_add_union(actions, cid, "neon_fma", [a3, b3, c3], nil);
+                    } elif op == "avx2_fma" or op == "neon_fma" {
+                        _ng_q_add_union(actions, cid, "fma", [a3, b3, c3], nil);
+                    }
+                } elif arity == 1 {
+                    let a1 = ng_egraph_find(eg, args[0]);
+                    if op == "lea3" { _ng_q_add_const_op(actions, cid, "mul", a1, 3); }
+                    elif op == "lea5" { _ng_q_add_const_op(actions, cid, "mul", a1, 5); }
+                    elif op == "lea9" { _ng_q_add_const_op(actions, cid, "mul", a1, 9); }
+                }
+
+                ni = ni + 1;
+            }
+            ci = ci + 1;
+        }
+
+        // Write phase: apply queued rewrite actions up to node_limit
+        let ai = 0;
+        while ai < len(actions) {
+            let act = actions[ai];
+            let ak = act["kind"];
+            if ak == "union" {
+                ng_egraph_union(eg, act["a"], act["b"]);
+            } elif eg["total_nodes"] < node_limit {
+                if ak == "add_union" {
+                    let nid = ng_egraph_add(eg, act["op"], act["args"], act["val"]);
+                    ng_egraph_union(eg, act["target"], nid);
+                } elif ak == "add_const_op" {
+                    let cid_k = ng_egraph_add(eg, "const", [], act["cval"]);
+                    let nid2 = ng_egraph_add(eg, act["op"], [act["arg0"], cid_k], nil);
+                    ng_egraph_union(eg, act["target"], nid2);
+                } elif ak == "assoc" {
+                    let rhs_id = ng_egraph_add(eg, act["op"], [act["y"], act["z"]], nil);
+                    let top_id = ng_egraph_add(eg, act["op"], [act["x"], rhs_id], nil);
+                    ng_egraph_union(eg, act["target"], top_id);
+                }
+            }
+            ai = ai + 1;
+        }
+
+        ng_egraph_rebuild(eg);
+
+        if eg["merges"] == merges_before and eg["total_nodes"] == nodes_before {
+            saturated = true;
+            break;
+        }
+    }
+
+    let alive_classes = 0;
+    let all_ck = map_keys(eg["classes"]);
+    let ki = 0;
+    while ki < len(all_ck) {
+        let c = eg["classes"][all_ck[ki]];
+        if ng_egraph_find(eg, c["id"]) == c["id"] and map_get(c, "alive", true) {
+            alive_classes = alive_classes + 1;
+        }
+        ki = ki + 1;
+    }
+
+    return map{
+        ok: true,
+        iterations: iters,
+        merges: eg["merges"],
+        classes: alive_classes,
+        nodes: eg["total_nodes"],
+        saturated: saturated
+    };
+}
+
+// ============================================================================
+// SECTION 4: HARDWARE-AWARE MONOTONIC COST EXTRACTOR (4 SILICON PROFILES)
+// ============================================================================
+
+// Returns the silicon-profile-specific latency/size cost of executing `op`.
+// Supported profiles: "x64_avx2_peak", "x64_eco_6w", "arm64_neon", "mcu_size".
+// Complexity: O(1).
+fn _ng_op_cost(op, profile) {
+    let p = str(profile);
+    if p == "mcu_size" {
+        if op == "const" or op == "var" { return 2; }
+        if op == "add" or op == "sub" or op == "bit_and" or op == "bit_or" or op == "bit_xor" or op == "shl" or op == "shr" { return 2; }
+        if op == "mul" { return 2; }
+        if op == "rol32" or op == "cmov_min" or op == "cmov_max" { return 2; }
+        if op == "lea3" or op == "lea5" or op == "lea9" or op == "sdiv_pow2" or op == "smod_pow2" { return 4; }
+        if op == "fma" { return 4; }
+        if op == "div" or op == "mod" or op == "udiv" or op == "umod" { return 4; }
+        if op == "magic_div" or op == "magic_mod" { return 8; }
+        if op == "if_lt_select" or op == "if_gt_select" { return 8; }
+        if op == "avx2_fma" or op == "neon_fma" { return 999; }
+        return 6;
+    }
+    if p == "arm64_neon" {
+        if op == "const" or op == "var" { return 1; }
+        if op == "add" or op == "sub" or op == "bit_and" or op == "bit_or" or op == "bit_xor" or op == "shl" or op == "shr" { return 1; }
+        if op == "rol32" or op == "cmov_min" or op == "cmov_max" { return 1; }
+        if op == "lea3" or op == "lea5" or op == "lea9" { return 2; }
+        if op == "neon_fma" { return 2; }
+        if op == "fma" or op == "mul" or op == "sdiv_pow2" { return 3; }
+        if op == "magic_div" or op == "smod_pow2" { return 4; }
+        if op == "magic_mod" { return 5; }
+        if op == "if_lt_select" or op == "if_gt_select" { return 12; }
+        if op == "div" or op == "udiv" { return 18; }
+        if op == "mod" or op == "umod" { return 20; }
+        if op == "avx2_fma" { return 999; }
+        return 5;
+    }
+    if p == "x64_eco_6w" {
+        if op == "const" or op == "var" { return 1; }
+        if op == "add" or op == "sub" or op == "bit_and" or op == "bit_or" or op == "bit_xor" or op == "shl" or op == "shr" { return 1; }
+        if op == "lea3" or op == "lea5" or op == "lea9" or op == "rol32" or op == "cmov_min" or op == "cmov_max" { return 1; }
+        if op == "fma" or op == "mul" or op == "sdiv_pow2" { return 3; }
+        if op == "magic_div" or op == "smod_pow2" { return 4; }
+        if op == "magic_mod" { return 5; }
+        if op == "avx2_fma" { return 8; }
+        if op == "if_lt_select" or op == "if_gt_select" { return 15; }
+        if op == "div" or op == "udiv" { return 30; }
+        if op == "mod" or op == "umod" { return 32; }
+        if op == "neon_fma" { return 999; }
+        return 6;
+    }
+    // Default: "x64_avx2_peak"
+    if op == "const" or op == "var" { return 1; }
+    if op == "add" or op == "sub" or op == "bit_and" or op == "bit_or" or op == "bit_xor" or op == "shl" or op == "shr" { return 1; }
+    if op == "lea3" or op == "lea5" or op == "lea9" or op == "rol32" or op == "cmov_min" or op == "cmov_max" { return 1; }
+    if op == "avx2_fma" { return 2; }
+    if op == "fma" or op == "mul" or op == "sdiv_pow2" { return 3; }
+    if op == "magic_div" or op == "smod_pow2" { return 4; }
+    if op == "magic_mod" { return 5; }
+    if op == "if_lt_select" or op == "if_gt_select" { return 14; }
+    if op == "div" or op == "udiv" { return 26; }
+    if op == "mod" or op == "umod" { return 28; }
+    if op == "neon_fma" { return 999; }
+    return 5;
+}
+
+// Reconstructs the original (pre-saturation) expression tree and cost from `initial_nodes` for `root_id`.
+// Complexity: O(|initial_tree|).
+fn _ng_initial_tree_cost_and_str(eg, node_id, profile, depth) {
+    if depth > 48 {
+        return map{ cost: 1, text: "?", expr: map{ op: "var", val: "?" } };
+    }
+    let sk = str(floor(node_id));
+    if not map_has(eg["initial_nodes"], sk) {
+        return map{ cost: 1, text: "id" + sk, expr: map{ op: "var", val: "id" + sk } };
+    }
+    let en = eg["initial_nodes"][sk];
+    let op = en["op"];
+    if op == "const" {
+        return map{ cost: _ng_op_cost("const", profile), text: str(en["val"]), expr: map{ op: "const", val: en["val"] } };
+    }
+    if op == "var" {
+        return map{ cost: _ng_op_cost("var", profile), text: str(en["val"]), expr: map{ op: "var", val: en["val"] } };
+    }
+    let sub_exprs = [];
+    let sub_strs = [];
+    let total_c = _ng_op_cost(op, profile);
+    let i = 0;
+    while i < len(en["args"]) {
+        let ch = _ng_initial_tree_cost_and_str(eg, en["args"][i], profile, depth + 1);
+        total_c = total_c + ch["cost"];
+        push(sub_exprs, ch["expr"]);
+        push(sub_strs, ch["text"]);
+        i = i + 1;
+    }
+    let expr_out = map{ op: op, args: sub_exprs, val: en["val"] };
+    let txt = op + "(" + str_join(sub_strs, ", ") + ")";
+    return map{ cost: total_c, text: txt, expr: expr_out };
+}
+
+// Renders an extracted expression AST map to a concise human-readable string (depth-capped CWE-674).
+// Complexity: O(|AST|).
+fn ng_expr_to_string(expr_map, depth = 0) {
+    if depth > 64 { return "_depth_cap"; }
+    if not is_map(expr_map) { return str(expr_map); }
+    let op = str(map_get(expr_map, "op", ""));
+    if op == "const" or op == "var" {
+        return str(map_get(expr_map, "val", ""));
+    }
+    let args = map_get(expr_map, "args", []);
+    if not is_array(args) { return op + "()"; }
+    let parts = [];
+    let i = 0;
+    while i < len(args) {
+        push(parts, ng_expr_to_string(args[i], depth + 1));
+        i = i + 1;
+    }
+    return op + "(" + str_join(parts, ", ") + ")";
+}
+
+// Renders an expression AST map to standard algebraic infix notation suitable for ring/omega theorem provers.
+// Complexity: O(|AST|).
+fn ng_expr_to_algebra(expr_map, depth = 0) {
+    if depth > 64 { return "_depth_cap"; }
+    if not is_map(expr_map) { return str(expr_map); }
+    let op = str(map_get(expr_map, "op", ""));
+    if op == "const" or op == "var" {
+        return str(map_get(expr_map, "val", ""));
+    }
+    let args = map_get(expr_map, "args", []);
+    if not is_array(args) { return ng_expr_to_string(expr_map, depth + 1); }
+    if op == "add" and len(args) == 2 {
+        return "(" + ng_expr_to_algebra(args[0], depth + 1) + " + " + ng_expr_to_algebra(args[1], depth + 1) + ")";
+    }
+    if op == "sub" and len(args) == 2 {
+        return "(" + ng_expr_to_algebra(args[0], depth + 1) + " - " + ng_expr_to_algebra(args[1], depth + 1) + ")";
+    }
+    if op == "mul" and len(args) == 2 {
+        return "(" + ng_expr_to_algebra(args[0], depth + 1) + " * " + ng_expr_to_algebra(args[1], depth + 1) + ")";
+    }
+    if op == "lea3" and len(args) == 1 {
+        let a0 = ng_expr_to_algebra(args[0], depth + 1);
+        return "(" + a0 + " + 2 * " + a0 + ")";
+    }
+    if op == "lea5" and len(args) == 1 {
+        let a0 = ng_expr_to_algebra(args[0], depth + 1);
+        return "(" + a0 + " + 4 * " + a0 + ")";
+    }
+    if op == "lea9" and len(args) == 1 {
+        let a0 = ng_expr_to_algebra(args[0], depth + 1);
+        return "(" + a0 + " + 8 * " + a0 + ")";
+    }
+    if (op == "fma" or op == "avx2_fma" or op == "neon_fma") and len(args) == 3 {
+        return "((" + ng_expr_to_algebra(args[0], depth + 1) + " * " + ng_expr_to_algebra(args[1], depth + 1) + ") + " + ng_expr_to_algebra(args[2], depth + 1) + ")";
+    }
+    if op == "shl" and len(args) == 2 and is_map(args[1]) and map_get(args[1], "op", "") == "const" {
+        let kv = map_get(args[1], "val", 0);
+        if _ng_is_exact_int(kv) and kv >= 0 and kv <= 30 {
+            return "(" + ng_expr_to_algebra(args[0], depth + 1) + " * " + str(_ng_pow2(floor(kv))) + ")";
+        }
+    }
+    return ng_expr_to_string(expr_map, depth + 1);
+}
+
+// Reconstructs the optimal AST map from the per-e-class chosen best e-nodes.
+// Complexity: O(|extracted_AST|).
+fn _ng_build_best_ast(eg, cid, best_nodes, depth) {
+    if depth > 48 {
+        return map{ op: "var", val: "_depth_cap" };
+    }
+    let rid = ng_egraph_find(eg, cid);
+    let sk = str(rid);
+    if not map_has(best_nodes, sk) {
+        return map{ op: "var", val: "c" + sk };
+    }
+    let en = best_nodes[sk];
+    let op = en["op"];
+    if op == "const" or op == "var" {
+        return map{ op: op, args: [], val: en["val"] };
+    }
+    let out_args = [];
+    let i = 0;
+    while i < len(en["args"]) {
+        push(out_args, _ng_build_best_ast(eg, en["args"][i], best_nodes, depth + 1));
+        i = i + 1;
+    }
+    return map{ op: op, args: out_args, val: en["val"] };
+}
+
+// Extracts the globally lowest-cost equivalent expression for `root_id` under silicon `profile`.
+// Guarantees the Monotonic Zero-Loss Invariant: `best_cost <= original_cost`.
+// Complexity: O(|classes| * |nodes|).
+fn ng_extract_best(eg, root_id, profile = "x64_avx2_peak") {
+    let prof = if is_string(profile) and profile != "" { profile } else { "x64_avx2_peak" };
+    let inf_cost = 1000000000;
+    let best_costs = map{};
+    let best_nodes = map{};
+
+    let ckeys = map_keys(eg["classes"]);
+    let alive = [];
+    let ci = 0;
+    while ci < len(ckeys) {
+        let cls = eg["classes"][ckeys[ci]];
+        if ng_egraph_find(eg, cls["id"]) == cls["id"] and map_get(cls, "alive", true) {
+            push(alive, cls["id"]);
+            best_costs[str(cls["id"])] = inf_cost;
+        }
+        ci = ci + 1;
+    }
+
+    let max_rounds = len(alive) + 6;
+    let round = 0;
+    while round < max_rounds {
+        round = round + 1;
+        let changed = false;
+        let ai = 0;
+        while ai < len(alive) {
+            let cid = alive[ai];
+            let sk = str(cid);
+            let cls = eg["classes"][sk];
+            let nodes = cls["nodes"];
+            let ni = 0;
+            while ni < len(nodes) {
+                let en = nodes[ni];
+                let op_c = _ng_op_cost(en["op"], prof);
+                let total_c = op_c;
+                let valid = true;
+                let k = 0;
+                while k < len(en["args"]) {
+                    let arg_cid = ng_egraph_find(eg, en["args"][k]);
+                    if arg_cid == cid {
+                        valid = false;
+                        break;
+                    }
+                    let ask = str(arg_cid);
+                    if not map_has(best_costs, ask) or best_costs[ask] >= inf_cost {
+                        valid = false;
+                        break;
+                    }
+                    total_c = total_c + best_costs[ask];
+                    k = k + 1;
+                }
+                if valid and total_c < best_costs[sk] {
+                    best_costs[sk] = total_c;
+                    best_nodes[sk] = en;
+                    changed = true;
+                }
+                ni = ni + 1;
+            }
+            ai = ai + 1;
+        }
+        if not changed {
+            break;
+        }
+    }
+
+    let orig_info = _ng_initial_tree_cost_and_str(eg, root_id, prof, 0);
+    let orig_cost = orig_info["cost"];
+    let root_canon = ng_egraph_find(eg, root_id);
+    let rsk = str(root_canon);
+
+    let extracted_cost = if map_has(best_costs, rsk) { best_costs[rsk] } else { orig_cost };
+    let extracted_expr = orig_info["expr"];
+    let extracted_str = orig_info["text"];
+    if extracted_cost <= orig_cost and map_has(best_nodes, rsk) {
+        extracted_expr = _ng_build_best_ast(eg, root_canon, best_nodes, 0);
+        extracted_str = ng_expr_to_string(extracted_expr);
+    } else {
+        // Strict monotonic zero-loss fallback to original tree if extraction ever hit a cycle cap
+        extracted_cost = orig_cost;
+    }
+
+    let savings_pct = if orig_cost > 0 {
+        floor(((orig_cost - extracted_cost) * 10000.0) / orig_cost) / 100.0
+    } else {
+        0.0
+    };
+
+    return map{
+        ok: true,
+        profile: prof,
+        original_cost: orig_cost,
+        best_cost: extracted_cost,
+        savings_pct: savings_pct,
+        monotonic_zero_loss: extracted_cost <= orig_cost,
+        expr: extracted_expr,
+        expr_str: extracted_str,
+        original_expr_str: orig_info["text"],
+        algebraic_lhs: ng_expr_to_algebra(orig_info["expr"]),
+        algebraic_rhs: ng_expr_to_algebra(extracted_expr)
+    };
+}
+
+// One-shot helper: inserts `expr_map`, saturates the E-Graph, extracts best plan for `profile`,
+// and attaches the proof obligation string (`orig_str + " = " + best_str`).
+// Complexity: O(saturation + extraction).
+fn ng_optimize_expr(expr_map, profile = "x64_avx2_peak", opts = nil) {
+    let eg = ng_egraph_new();
+    let root_id = ng_egraph_add_expr(eg, expr_map);
+    let sat = ng_saturate(eg, opts);
+    let ext = ng_extract_best(eg, root_id, profile);
+    return map{
+        ok: true,
+        version: NOOGRAPH_VERSION,
+        profile: ext["profile"],
+        original_cost: ext["original_cost"],
+        best_cost: ext["best_cost"],
+        savings_pct: ext["savings_pct"],
+        monotonic_zero_loss: ext["monotonic_zero_loss"],
+        original_expr_str: ext["original_expr_str"],
+        expr_str: ext["expr_str"],
+        expr: ext["expr"],
+        proof_obligation: ext["original_expr_str"] + " = " + ext["expr_str"],
+        algebraic_lhs: ext["algebraic_lhs"],
+        algebraic_rhs: ext["algebraic_rhs"],
+        saturation: sat
+    };
+}
+
+// ============================================================================
+// SECTION 5: STREAM & LOOP DEFORESTATION FUSION (0 INTERMEDIATE DRAM ALLOC)
+// ============================================================================
+
+// Extracts a bounded finite integer from `m[key]` (CWE-20 / CWE-94 / CWE-190 guard).
+// Complexity: O(1).
+fn _ng_safe_int(m, key, fallback, lo, hi) {
+    if not is_map(m) or not map_has(m, key) { return fallback; }
+    let v = m[key];
+    if not is_number(v) or not num_isfinite(v) { return fallback; }
+    let iv = floor(v);
+    if iv < lo { return lo; }
+    if iv > hi { return hi; }
+    return iv;
+}
+
+// Analyzes declarative stream pipeline stages for escaping intermediate buffers,
+// computes DRAM traffic savings, and emits compilable Stage-4 Pure-PBLang fused & unfused code.
+// Strictly validates every stage map and numeric parameter (fail-closed against CWE-20/CWE-94/CWE-190).
+// Complexity: O(len(stages_arr)).
+fn ng_fuse_pipeline(stages_arr) {
+    if not is_array(stages_arr) or len(stages_arr) < 2 {
+        return map{
+            ok: false,
+            error: "FUSION_REQUIRES_AT_LEAST_2_STAGES",
+            fused: false
+        };
+    }
+    if len(stages_arr) > 32 {
+        return map{
+            ok: false,
+            error: "FUSION_STAGE_LIMIT_EXCEEDED",
+            fused: false
+        };
+    }
+    let vi = 0;
+    while vi < len(stages_arr) {
+        if not is_map(stages_arr[vi]) {
+            return map{
+                ok: false,
+                error: "INVALID_STAGE_NON_MAP",
+                fused: false
+            };
+        }
+        vi = vi + 1;
+    }
+
+    let prod = stages_arr[0];
+    let prod_kind = str(map_get(prod, "kind", "fill_linear"));
+    let n = _ng_safe_int(prod, "n", 100000, 0, 100000000);
+    let prod_mul = _ng_safe_int(prod, "mul", 31, -1000000000, 1000000000);
+    let prod_add = _ng_safe_int(prod, "add", 17, -1000000000, 1000000000);
+    let prod_mod = _ng_safe_int(prod, "mod", 0, 0, 1000000000);
+
+    let num_stages = len(stages_arr);
+    let escaping_count = 0;
+    let si = 0;
+    while si < num_stages - 1 {
+        if map_get(stages_arr[si], "escapes", false) == true {
+            escaping_count = escaping_count + 1;
+        }
+        si = si + 1;
+    }
+
+    let can_fuse = escaping_count == 0;
+    let inter_buffers = num_stages - 1;
+    let elem_bytes = 8;
+    let inter_alloc_before = inter_buffers * n * elem_bytes;
+    let dram_bytes_before = inter_alloc_before * 2;
+    let inter_alloc_after = if can_fuse { 0 } else { escaping_count * n * elem_bytes };
+    let dram_bytes_after = inter_alloc_after * 2;
+    let dram_reduction_x = if dram_bytes_after == 0 {
+        if dram_bytes_before > 0 { dram_bytes_before } else { 1 }
+    } else {
+        floor((dram_bytes_before * 100.0) / dram_bytes_after) / 100.0
+    };
+
+    // Build single-pass register-only fused Stage-4 Pure-PBLang source
+    let prod_expr = if prod_kind == "fill_range" {
+        let st = _ng_safe_int(prod, "start", 0, -1000000000, 1000000000);
+        let sp = _ng_safe_int(prod, "step", 1, -1000000000, 1000000000);
+        "(" + str(st) + " + i * " + str(sp) + ")"
+    } else {
+        let base_e = "(i * " + str(prod_mul) + " + " + str(prod_add) + ")";
+        if prod_mod > 0 { "(" + base_e + " % " + str(prod_mod) + ")" } else { base_e }
+    };
+
+    let fused_body = [];
+    push(fused_body, "let n = " + str(n) + ";");
+    push(fused_body, "let acc = 0;");
+    push(fused_body, "let i = 0;");
+    push(fused_body, "while i < n {");
+    push(fused_body, "    let v = " + prod_expr + ";");
+
+    let indent = "    ";
+    let close_braces = 0;
+    let mi = 1;
+    while mi < num_stages - 1 {
+        let stg = stages_arr[mi];
+        let sk = str(map_get(stg, "kind", ""));
+        if sk == "map_xor" {
+            let km = _ng_safe_int(stg, "key_mul", 7, -1000000000, 1000000000);
+            let ka = _ng_safe_int(stg, "key_add", 91, -1000000000, 1000000000);
+            push(fused_body, indent + "v = bit_xor(v, i * " + str(km) + " + " + str(ka) + ");");
+        } elif sk == "map_scale" {
+            let sm = _ng_safe_int(stg, "mul", 3, -1000000000, 1000000000);
+            let sa = _ng_safe_int(stg, "add", 0, -1000000000, 1000000000);
+            push(fused_body, indent + "v = v * " + str(sm) + " + " + str(sa) + ";");
+        } elif sk == "map_mod" {
+            let dv = _ng_safe_int(stg, "divisor", 1000003, 1, 1000000000);
+            push(fused_body, indent + "v = v % " + str(dv) + ";");
+        } elif sk == "filter_eq" {
+            let fdv = _ng_safe_int(stg, "divisor", 2, 1, 1000000000);
+            let frem = _ng_safe_int(stg, "rem", 0, -1000000000, 1000000000);
+            push(fused_body, indent + "if (v % " + str(fdv) + ") == " + str(frem) + " {");
+            indent = indent + "    ";
+            close_braces = close_braces + 1;
+        } elif sk == "filter_gt" {
+            let thr = _ng_safe_int(stg, "threshold", 0, -1000000000, 1000000000);
+            push(fused_body, indent + "if v > " + str(thr) + " {");
+            indent = indent + "    ";
+            close_braces = close_braces + 1;
+        }
+        mi = mi + 1;
+    }
+
+    let cons = stages_arr[num_stages - 1];
+    let ck = str(map_get(cons, "kind", "reduce_sum"));
+    if ck == "reduce_dot" {
+        let wm = _ng_safe_int(cons, "w_mul", 5, -1000000000, 1000000000);
+        let wa = _ng_safe_int(cons, "w_add", 3, -1000000000, 1000000000);
+        push(fused_body, indent + "acc = acc + v * (i * " + str(wm) + " + " + str(wa) + ");");
+    } elif ck == "reduce_xor" {
+        push(fused_body, indent + "acc = bit_xor(acc, v);");
+    } elif ck == "reduce_count" {
+        push(fused_body, indent + "acc = acc + 1;");
+    } else {
+        push(fused_body, indent + "acc = acc + v;");
+    }
+
+    while close_braces > 0 {
+        close_braces = close_braces - 1;
+        push(fused_body, "    }");
+    }
+    push(fused_body, "    i = i + 1;");
+    push(fused_body, "}");
+    push(fused_body, "print acc;");
+    let fused_src = str_join(fused_body, "\n");
+
+    // Build multi-pass allocating unfused Stage-4 Pure-PBLang baseline source for live comparison
+    let unfused_body = [];
+    push(unfused_body, "let n = " + str(n) + ";");
+    push(unfused_body, "let b0 = [];");
+    push(unfused_body, "let i = 0;");
+    push(unfused_body, "while i < n {");
+    push(unfused_body, "    push(b0, " + prod_expr + ");");
+    push(unfused_body, "    i = i + 1;");
+    push(unfused_body, "}");
+
+    let cur_buf = "b0";
+    let ui = 1;
+    while ui < num_stages - 1 {
+        let stg = stages_arr[ui];
+        let sk = str(map_get(stg, "kind", ""));
+        let nxt_buf = "b" + str(ui);
+        push(unfused_body, "let " + nxt_buf + " = [];");
+        push(unfused_body, "i = 0;");
+        push(unfused_body, "while i < len(" + cur_buf + ") {");
+        push(unfused_body, "    let v = " + cur_buf + "[i];");
+        if sk == "map_xor" {
+            let km = _ng_safe_int(stg, "key_mul", 7, -1000000000, 1000000000);
+            let ka = _ng_safe_int(stg, "key_add", 91, -1000000000, 1000000000);
+            push(unfused_body, "    push(" + nxt_buf + ", bit_xor(v, i * " + str(km) + " + " + str(ka) + "));");
+        } elif sk == "map_scale" {
+            let sm = _ng_safe_int(stg, "mul", 3, -1000000000, 1000000000);
+            let sa = _ng_safe_int(stg, "add", 0, -1000000000, 1000000000);
+            push(unfused_body, "    push(" + nxt_buf + ", v * " + str(sm) + " + " + str(sa) + ");");
+        } elif sk == "map_mod" {
+            let dv = _ng_safe_int(stg, "divisor", 1000003, 1, 1000000000);
+            push(unfused_body, "    push(" + nxt_buf + ", v % " + str(dv) + ");");
+        } elif sk == "filter_eq" {
+            let fdv = _ng_safe_int(stg, "divisor", 2, 1, 1000000000);
+            let frem = _ng_safe_int(stg, "rem", 0, -1000000000, 1000000000);
+            push(unfused_body, "    if (v % " + str(fdv) + ") == " + str(frem) + " { push(" + nxt_buf + ", v); }");
+        } elif sk == "filter_gt" {
+            let thr = _ng_safe_int(stg, "threshold", 0, -1000000000, 1000000000);
+            push(unfused_body, "    if v > " + str(thr) + " { push(" + nxt_buf + ", v); }");
+        } else {
+            push(unfused_body, "    push(" + nxt_buf + ", v);");
+        }
+        push(unfused_body, "    i = i + 1;");
+        push(unfused_body, "}");
+        cur_buf = nxt_buf;
+        ui = ui + 1;
+    }
+
+    push(unfused_body, "let acc = 0;");
+    push(unfused_body, "i = 0;");
+    push(unfused_body, "while i < len(" + cur_buf + ") {");
+    push(unfused_body, "    let v = " + cur_buf + "[i];");
+    if ck == "reduce_dot" {
+        let wm = _ng_safe_int(cons, "w_mul", 5, -1000000000, 1000000000);
+        let wa = _ng_safe_int(cons, "w_add", 3, -1000000000, 1000000000);
+        push(unfused_body, "    acc = acc + v * (i * " + str(wm) + " + " + str(wa) + ");");
+    } elif ck == "reduce_xor" {
+        push(unfused_body, "    acc = bit_xor(acc, v);");
+    } elif ck == "reduce_count" {
+        push(unfused_body, "    acc = acc + 1;");
+    } else {
+        push(unfused_body, "    acc = acc + v;");
+    }
+    push(unfused_body, "    i = i + 1;");
+    push(unfused_body, "}");
+    push(unfused_body, "print acc;");
+    let unfused_src = str_join(unfused_body, "\n");
+
+    let stage_names = [];
+    let ni = 0;
+    while ni < num_stages {
+        push(stage_names, str(map_get(stages_arr[ni], "kind", "stage")));
+        ni = ni + 1;
+    }
+
+    return map{
+        ok: true,
+        version: NOOGRAPH_VERSION,
+        fused: can_fuse,
+        pipeline: str_join(stage_names, " -> "),
+        stage_count: num_stages,
+        elements: n,
+        escaping_buffers: escaping_count,
+        intermediate_alloc_before_bytes: inter_alloc_before,
+        intermediate_alloc_bytes: inter_alloc_after,
+        dram_bytes_before: dram_bytes_before,
+        dram_bytes_after: dram_bytes_after,
+        dram_reduction_x: dram_reduction_x,
+        fused_stage4_source: fused_src,
+        unfused_stage4_source: unfused_src
+    };
+}
+
+export NOOGRAPH_VERSION;
+export ng_egraph_new;
+export ng_egraph_find;
+export ng_egraph_add;
+export ng_egraph_union;
+export ng_egraph_rebuild;
+export ng_egraph_add_expr;
+export ng_saturate;
+export ng_extract_best;
+export ng_optimize_expr;
+export ng_expr_to_string;
+export ng_expr_to_algebra;
+export ng_fuse_pipeline;
