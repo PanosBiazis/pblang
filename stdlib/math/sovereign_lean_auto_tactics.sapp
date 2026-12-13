@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
 //
-// stdlib/math/sovereign_lean_auto_tactics.sapp — PBLang v6.0.0
+// stdlib/math/sovereign_lean_auto_tactics.sapp — PBLang v6.1.0
 // Lean-4.36-Class Automated Theorem Prover & Proof-Producing Tactic Engine.
 //
 // 100% Pure PBLang (.sapp). Zero external `stdlib:` imports (0-import leaf module).
@@ -36,13 +36,16 @@
 //      `tac_contrapose` /      `congr`, sign inference `positivity`, generalized monotonicity
 //      `tac_exfalso` /         congruence `gcongr`, prioritized `aesop_lite` proof search,
 //      `tac_congr` /           negation normalizer `push_neg`, explicit algebraic ideal witness
-//      `tac_positivity` /      `linear_combination`, and PB-NooGraph v6.0 `proof_carry_ir`.
-//      `tac_gcongr` /
-//      `tac_aesop_lite` /
+//      `tac_positivity` /      `linear_combination`, PB-NooGraph `proof_carry_ir`, automated
+//      `tac_gcongr` /          polynomial ideal search `polyrith`, bounded bigint range decider
+//      `tac_aesop_lite` /      `decide_range` (CWE-400 capped), and `verify_cost_monotonic`.
 //      `tac_push_neg` /
 //      `tac_linear_combination` /
-//      `tac_proof_carry_ir`
-//  14. `pbmathlib_auto_suite` — 224 verified mathematical theorems across all automated tactics.
+//      `tac_proof_carry_ir` /
+//      `tac_polyrith` /
+//      `tac_decide_range` /
+//      `tac_verify_cost_monotonic`
+//  14. `pbmathlib_auto_suite` — 272 verified mathematical theorems across all automated tactics.
 //
 // Usage:
 //   let AUTO = import("stdlib:math/sovereign_lean_auto_tactics.sapp");
@@ -56,9 +59,12 @@
 //   let pn = AUTO.tac_push_neg("not (p and q)");
 //   let lc = AUTO.tac_linear_combination("2*a + 2*b = 10", [map{ eq: "a + b = 5", weight: "2" }]);
 //   let pc = AUTO.tac_proof_carry_ir("bounds", map{ idx_var: "i", lo: "0", hi: "n", cap: "cap", hyps: ["n <= cap"] });
+//   let pr = AUTO.tac_polyrith("x^2 - y^2 = 0", ["x - y = 0"]);
+//   let dr = AUTO.tac_decide_range("n", 0, 50, "n^2 + n + 41 >= 41", "forall");
+//   let vm = AUTO.tac_verify_cost_monotonic(85, 23);
 //   let s = AUTO.pbmathlib_auto_suite();
 
-let LEAN_AUTO_VERSION = "6.0.0";
+let LEAN_AUTO_VERSION = "6.1.0";
 
 let _BI0 = bigint(0);
 let _BI1 = bigint(1);
@@ -8306,6 +8312,905 @@ fn tac_proof_carry_ir(kind, spec_map) {
 }
 
 // ============================================================================
+// SECTION 13D: LEAN 4 `polyrith`, `decide_range` & `verify_cost_monotonic`
+// ============================================================================
+
+// Computes the maximum total degree of all terms in a sparse multivariate polynomial.
+// Complexity: O(terms * vars_per_term).
+fn _la_poly_max_deg(p) {
+    let md = 0;
+    let ks = map_keys(p);
+    let i = 0;
+    while i < len(ks) {
+        let d = _la_mono_deg(ks[i]);
+        if d > md { md = d; }
+        i = i + 1;
+    }
+    return md;
+}
+
+// Generates canonical monomial keys over `vars` up to total degree `max_deg` (capped at `max_count`).
+// Complexity: O(max_count * len(vars)).
+fn _la_pr_gen_monos(vars, max_deg, max_count) {
+    let out = [""];
+    let layer = [""];
+    let d = 0;
+    while d < max_deg and len(out) < max_count {
+        let nxt = [];
+        let seen = map{};
+        let li = 0;
+        while li < len(layer) and len(out) < max_count {
+            let base_m = layer[li];
+            let vi = 0;
+            while vi < len(vars) and len(out) < max_count {
+                let cand = _la_mono_mul(base_m, vars[vi]);
+                if not map_has(seen, cand) {
+                    seen[cand] = true;
+                    push(nxt, cand);
+                    push(out, cand);
+                }
+                vi = vi + 1;
+            }
+            li = li + 1;
+        }
+        layer = nxt;
+        d = d + 1;
+    }
+    return out;
+}
+
+// Multiplies sparse polynomial `p` by a single canonical monomial key `mk`.
+// Complexity: O(|p|).
+fn _la_pr_mul_mono_poly(mk, p) {
+    if mk == "" { return p; }
+    let out = map{};
+    let ks = map_keys(p);
+    let i = 0;
+    while i < len(ks) {
+        let k = ks[i];
+        out[_la_mono_mul(mk, k)] = p[k];
+        i = i + 1;
+    }
+    return out;
+}
+
+// Solves the exact rational linear system `sum_c x_c * cols_polys[c] = goal_poly`
+// over Q using exact bigint Gauss-Jordan RREF. Returns `map{ coeffs, scale_d }` or `nil`.
+// Complexity: O(R * C * min(R, C)) rational operations.
+fn _la_pr_solve_rat_system(cols_polys, goal_poly) {
+    let row_keys = [];
+    let row_idx = map{};
+    let gks = map_keys(goal_poly);
+    let i = 0;
+    while i < len(gks) {
+        let gk = gks[i];
+        if not map_has(row_idx, gk) {
+            row_idx[gk] = len(row_keys);
+            push(row_keys, gk);
+        }
+        i = i + 1;
+    }
+    let ci = 0;
+    while ci < len(cols_polys) {
+        let cks = map_keys(cols_polys[ci]);
+        let j = 0;
+        while j < len(cks) {
+            let ck = cks[j];
+            if not map_has(row_idx, ck) {
+                row_idx[ck] = len(row_keys);
+                push(row_keys, ck);
+            }
+            j = j + 1;
+        }
+        ci = ci + 1;
+    }
+    let nr = len(row_keys);
+    let nc = len(cols_polys);
+    if nr == 0 {
+        let zeros = [];
+        let zi = 0;
+        while zi < nc {
+            push(zeros, _BI0);
+            zi = zi + 1;
+        }
+        return map{ coeffs: zeros, scale_d: _BI1 };
+    }
+    if nc == 0 { return nil; }
+
+    let rzero = map{ n: _BI0, d: _BI1 };
+    let mat = [];
+    let r = 0;
+    while r < nr {
+        let rk = row_keys[r];
+        let row = [];
+        let c = 0;
+        while c < nc {
+            if map_has(cols_polys[c], rk) {
+                push(row, _la_rat_norm(cols_polys[c][rk], _BI1));
+            } else {
+                push(row, rzero);
+            }
+            c = c + 1;
+        }
+        if map_has(goal_poly, rk) {
+            push(row, _la_rat_norm(goal_poly[rk], _BI1));
+        } else {
+            push(row, rzero);
+        }
+        push(mat, row);
+        r = r + 1;
+    }
+
+    let piv_cols = [];
+    let pr = 0;
+    let pc = 0;
+    while pc < nc and pr < nr {
+        let piv = -1;
+        let rr = pr;
+        while rr < nr {
+            if mat[rr][pc]["n"] != _BI0 {
+                piv = rr;
+                break;
+            }
+            rr = rr + 1;
+        }
+        if piv < 0 {
+            pc = pc + 1;
+        } else {
+            if piv != pr {
+                let tmp = mat[pr];
+                mat[pr] = mat[piv];
+                mat[piv] = tmp;
+            }
+            let pval = mat[pr][pc];
+            let jj = pc;
+            while jj <= nc {
+                if mat[pr][jj]["n"] != _BI0 {
+                    mat[pr][jj] = _la_rat_div(mat[pr][jj], pval);
+                }
+                jj = jj + 1;
+            }
+            let er = 0;
+            while er < nr {
+                if er != pr and mat[er][pc]["n"] != _BI0 {
+                    let fac = mat[er][pc];
+                    let ej = pc;
+                    while ej <= nc {
+                        if mat[pr][ej]["n"] != _BI0 {
+                            mat[er][ej] = _la_rat_sub(mat[er][ej], _la_rat_mul(fac, mat[pr][ej]));
+                        }
+                        ej = ej + 1;
+                    }
+                }
+                er = er + 1;
+            }
+            push(piv_cols, pc);
+            pr = pr + 1;
+            pc = pc + 1;
+        }
+    }
+
+    let cr = pr;
+    while cr < nr {
+        if mat[cr][nc]["n"] != _BI0 { return nil; }
+        cr = cr + 1;
+    }
+
+    let sol = [];
+    let si = 0;
+    while si < nc {
+        push(sol, rzero);
+        si = si + 1;
+    }
+    let pi = 0;
+    while pi < len(piv_cols) {
+        sol[piv_cols[pi]] = mat[pi][nc];
+        pi = pi + 1;
+    }
+
+    let scale_d = _BI1;
+    si = 0;
+    while si < nc {
+        scale_d = _la_bi_lcm(scale_d, sol[si]["d"]);
+        si = si + 1;
+    }
+    let scaled = [];
+    si = 0;
+    while si < nc {
+        let qv = sol[si];
+        push(scaled, qv["n"] * (scale_d / qv["d"]));
+        si = si + 1;
+    }
+    return map{ coeffs: scaled, scale_d: scale_d };
+}
+
+// Reconstructs per-hypothesis polynomial weights from solved monomial basis coefficients
+// and independently certifies the witness via `tac_linear_combination` + `tac_ring`.
+// Complexity: O(len(col_meta) + tac_linear_combination).
+fn _la_pr_certify(goal_str, g_lhs, g_rhs, clean_hyps, col_meta, sol) {
+    let w_polys = [];
+    let hi = 0;
+    while hi < len(clean_hyps) {
+        push(w_polys, _la_poly_zero());
+        hi = hi + 1;
+    }
+    let ci = 0;
+    while ci < len(col_meta) {
+        let coeff = sol["coeffs"][ci];
+        if coeff != _BI0 {
+            let meta = col_meta[ci];
+            let term = map{};
+            term[meta["mono"]] = coeff;
+            w_polys[meta["hyp_idx"]] = _la_poly_add(w_polys[meta["hyp_idx"]], term);
+        }
+        ci = ci + 1;
+    }
+    let witnesses = [];
+    hi = 0;
+    while hi < len(clean_hyps) {
+        if len(map_keys(w_polys[hi])) > 0 {
+            push(witnesses, map{ eq: clean_hyps[hi], weight: _la_poly_to_str(w_polys[hi]) });
+        }
+        hi = hi + 1;
+    }
+    let scale_d = sol["scale_d"];
+    let target_goal = if scale_d == _BI1 {
+        goal_str
+    } else {
+        str(scale_d) + "*(" + g_lhs + ") = " + str(scale_d) + "*(" + g_rhs + ")"
+    };
+    let lc = tac_linear_combination(target_goal, witnesses);
+    let ok_cert = lc["ok"] and lc["proved"] and lc["certificate_verified"];
+    return map{
+        proved: ok_cert,
+        witnesses: if ok_cert { witnesses } else { [] },
+        scale_d: scale_d,
+        lc: lc
+    };
+}
+
+// Lean 4 `polyrith` automated polynomial-combination witness search.
+// Given equality goal `goal_str` and equality hypotheses `hyps_arr`, searches integer
+// and monomial-basis polynomial multipliers via exact rational RREF, then independently
+// certifies the discovered polynomial ideal witness using `tac_linear_combination` + `tac_ring`.
+// Fails closed whenever no sound polynomial ideal witness exists.
+// Complexity: O(basis_cols^3 + tac_ring).
+fn tac_polyrith(goal_str, hyps_arr = nil) {
+    let g = str_trim(str(goal_str));
+    if len(g) == 0 {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "polyrith",
+            goal: g,
+            witness_found: [],
+            certificate_verified: false,
+            engine_used: "none",
+            error: "polyrith requires a non-empty equality goal"
+        };
+    }
+    let g_sp = _la_split_top_once(g, "==");
+    if g_sp == nil { g_sp = _la_split_top_once(g, "="); }
+    if g_sp == nil or len(g_sp[0]) == 0 or len(g_sp[1]) == 0 {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "polyrith",
+            goal: g,
+            witness_found: [],
+            certificate_verified: false,
+            engine_used: "none",
+            error: "polyrith goal must be an equality 'lhs = rhs'"
+        };
+    }
+
+    let raw_hyps = if is_array(hyps_arr) { hyps_arr } else { [] };
+    if len(raw_hyps) > 16 {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "polyrith",
+            goal: g,
+            witness_found: [],
+            certificate_verified: false,
+            engine_used: "none",
+            error: "polyrith hypothesis count exceeds CWE-400 safety cap of 16"
+        };
+    }
+
+    try {
+        let g_poly = _la_poly_sub(_la_ring_parse(g_sp[0]), _la_ring_parse(g_sp[1]));
+        let clean_hyps = [];
+        let hyp_polys = [];
+        let hyp_degs = [];
+        let all_vars = _la_poly_vars(g_poly);
+        let max_deg = _la_poly_max_deg(g_poly);
+
+        let hi = 0;
+        while hi < len(raw_hyps) {
+            let hs = str_trim(str(raw_hyps[hi]));
+            if len(hs) > 0 {
+                let hsp = _la_split_top_once(hs, "==");
+                if hsp == nil { hsp = _la_split_top_once(hs, "="); }
+                if hsp == nil or len(hsp[0]) == 0 or len(hsp[1]) == 0 {
+                    throw "polyrith hypothesis at index " + str(hi) + " must be an equality 'lhs = rhs'";
+                }
+                let hp = _la_poly_sub(_la_ring_parse(hsp[0]), _la_ring_parse(hsp[1]));
+                let hd = _la_poly_max_deg(hp);
+                if hd > max_deg { max_deg = hd; }
+                let hvs = _la_poly_vars(hp);
+                let vi = 0;
+                while vi < len(hvs) {
+                    if not _la_vec_has(all_vars, hvs[vi]) { push(all_vars, hvs[vi]); }
+                    vi = vi + 1;
+                }
+                push(clean_hyps, hs);
+                push(hyp_polys, hp);
+                push(hyp_degs, hd);
+            }
+            hi = hi + 1;
+        }
+        all_vars = _la_sort_strs(all_vars);
+
+        // Fast path: trivial zero goal (`lhs = rhs` already holds in ring).
+        if len(map_keys(g_poly)) == 0 {
+            let lc0 = tac_linear_combination(g, []);
+            let ok0 = lc0["ok"] and lc0["proved"] and lc0["certificate_verified"];
+            return map{
+                ok: true,
+                proved: ok0,
+                tactic: "polyrith",
+                goal: g,
+                hyps: clean_hyps,
+                witness_found: [],
+                scale_denominator: "1",
+                certificate_verified: ok0,
+                engine_used: if ok0 { "polyrith+linear_combination+ring" } else { "none" },
+                certificate: if ok0 { map{ method: "ring_identity", witnesses: [] } } else { nil },
+                verification: lc0
+            };
+        }
+
+        // Pass 1: constant scalar weights (fast exact RREF for all linear systems).
+        let cols1 = [];
+        let meta1 = [];
+        hi = 0;
+        while hi < len(hyp_polys) {
+            push(cols1, hyp_polys[hi]);
+            push(meta1, map{ hyp_idx: hi, mono: "" });
+            hi = hi + 1;
+        }
+        let sol1 = _la_pr_solve_rat_system(cols1, g_poly);
+        if sol1 != nil {
+            let cert1 = _la_pr_certify(g, g_sp[0], g_sp[1], clean_hyps, meta1, sol1);
+            if cert1["proved"] {
+                let eng1 = if cert1["scale_d"] == _BI1 { "polyrith+linear_combination+ring" } else { "polyrith_scaled+linear_combination+ring" };
+                return map{
+                    ok: true,
+                    proved: true,
+                    tactic: "polyrith",
+                    goal: g,
+                    hyps: clean_hyps,
+                    witness_found: cert1["witnesses"],
+                    scale_denominator: str(cert1["scale_d"]),
+                    certificate_verified: true,
+                    engine_used: eng1,
+                    certificate: map{
+                        method: "automated_polynomial_ideal_search",
+                        scale_denominator: str(cert1["scale_d"]),
+                        witnesses: cert1["witnesses"],
+                        linear_combination_cert: cert1["lc"]["certificate"]
+                    },
+                    verification: cert1["lc"]
+                };
+            }
+        }
+
+        // Pass 2: monomial-basis polynomial multipliers up to degree gap (CWE-400 capped at 48 cols).
+        let cols2 = [];
+        let meta2 = [];
+        let deg_cap = if len(all_vars) > 4 { 2 } else { 3 };
+        hi = 0;
+        while hi < len(hyp_polys) and len(cols2) < 48 {
+            let gap = max_deg - hyp_degs[hi];
+            if gap < 0 { gap = 0; }
+            if gap == 0 and max_deg <= 2 and len(all_vars) <= 3 { gap = 1; }
+            if gap > deg_cap { gap = deg_cap; }
+            let budget = 48 - len(cols2);
+            let mcap = if budget < 16 { budget } else { 16 };
+            let monos = _la_pr_gen_monos(all_vars, gap, mcap);
+            let mi = 0;
+            while mi < len(monos) and len(cols2) < 48 {
+                let mk = monos[mi];
+                push(cols2, _la_pr_mul_mono_poly(mk, hyp_polys[hi]));
+                push(meta2, map{ hyp_idx: hi, mono: mk });
+                mi = mi + 1;
+            }
+            hi = hi + 1;
+        }
+        let sol2 = _la_pr_solve_rat_system(cols2, g_poly);
+        if sol2 != nil {
+            let cert2 = _la_pr_certify(g, g_sp[0], g_sp[1], clean_hyps, meta2, sol2);
+            if cert2["proved"] {
+                let eng2 = if cert2["scale_d"] == _BI1 { "polyrith+linear_combination+ring" } else { "polyrith_scaled+linear_combination+ring" };
+                return map{
+                    ok: true,
+                    proved: true,
+                    tactic: "polyrith",
+                    goal: g,
+                    hyps: clean_hyps,
+                    witness_found: cert2["witnesses"],
+                    scale_denominator: str(cert2["scale_d"]),
+                    certificate_verified: true,
+                    engine_used: eng2,
+                    certificate: map{
+                        method: "automated_polynomial_ideal_search",
+                        scale_denominator: str(cert2["scale_d"]),
+                        witnesses: cert2["witnesses"],
+                        linear_combination_cert: cert2["lc"]["certificate"]
+                    },
+                    verification: cert2["lc"]
+                };
+            }
+        }
+
+        return map{
+            ok: true,
+            proved: false,
+            tactic: "polyrith",
+            goal: g,
+            hyps: clean_hyps,
+            witness_found: [],
+            scale_denominator: "1",
+            certificate_verified: false,
+            engine_used: "none",
+            certificate: nil
+        };
+    } catch e {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "polyrith",
+            goal: g,
+            witness_found: [],
+            certificate_verified: false,
+            engine_used: "none",
+            error: str(e)
+        };
+    }
+}
+
+// Parses a primary atom for `decide_range` AST (bigint literal, bound variable, builtin call, or parens).
+// Complexity: O(tokens).
+fn _la_dr_parse_atom(st, vname) {
+    let tok = st["toks"][st["pos"]];
+    if tok["kind"] == "INT" {
+        st["pos"] = st["pos"] + 1;
+        return map{ kind: "INT", val: bigint(tok["text"]) };
+    }
+    if tok["kind"] == "ID" {
+        let nm = tok["text"];
+        st["pos"] = st["pos"] + 1;
+        if st["toks"][st["pos"]]["kind"] == "(" {
+            let fn_nm = str_lower(nm);
+            st["pos"] = st["pos"] + 1;
+            let args = [];
+            if st["toks"][st["pos"]]["kind"] != ")" {
+                while true {
+                    push(args, _la_dr_parse_bin(st, vname, 1));
+                    if st["toks"][st["pos"]]["kind"] == "," { st["pos"] = st["pos"] + 1; }
+                    else { break; }
+                }
+            }
+            if st["toks"][st["pos"]]["kind"] != ")" { throw "decide_range: expected ')'"; }
+            st["pos"] = st["pos"] + 1;
+            return map{ kind: "CALL", fn_name: fn_nm, args: args };
+        }
+        if nm == vname { return map{ kind: "VAR" }; }
+        throw "decide_range: unbound variable '" + nm + "'";
+    }
+    if tok["kind"] == "(" {
+        st["pos"] = st["pos"] + 1;
+        let inner = _la_dr_parse_bin(st, vname, 1);
+        if st["toks"][st["pos"]]["kind"] != ")" { throw "decide_range: expected ')'"; }
+        st["pos"] = st["pos"] + 1;
+        return inner;
+    }
+    throw "decide_range: unexpected token '" + tok["text"] + "'";
+}
+
+// Parses unary `+`/`-` and right-associative power `^` into a `decide_range` AST node.
+// Complexity: O(tokens).
+fn _la_dr_parse_unary(st, vname) {
+    let tk = st["toks"][st["pos"]]["kind"];
+    if tk == "-" {
+        st["pos"] = st["pos"] + 1;
+        return map{ kind: "NEG", arg: _la_dr_parse_unary(st, vname) };
+    }
+    if tk == "+" {
+        st["pos"] = st["pos"] + 1;
+        return _la_dr_parse_unary(st, vname);
+    }
+    let base = _la_dr_parse_atom(st, vname);
+    if st["toks"][st["pos"]]["kind"] == "^" {
+        st["pos"] = st["pos"] + 1;
+        let rhs = _la_dr_parse_unary(st, vname);
+        return map{ kind: "BINOP", op: "^", lhs: base, rhs: rhs };
+    }
+    return base;
+}
+
+// Precedence-climbing parser for additive (`+`, `-`) and multiplicative (`*`, `/`, `%`) AST nodes.
+// Complexity: O(tokens).
+fn _la_dr_parse_bin(st, vname, min_prec) {
+    let left = _la_dr_parse_unary(st, vname);
+    while true {
+        let tk = st["toks"][st["pos"]]["kind"];
+        let prec = if tk == "+" or tk == "-" { 1 } elif tk == "*" or tk == "/" or tk == "%" { 2 } else { 0 };
+        if prec == 0 or prec < min_prec { break; }
+        st["pos"] = st["pos"] + 1;
+        let right = _la_dr_parse_bin(st, vname, prec + 1);
+        left = map{ kind: "BINOP", op: tk, lhs: left, rhs: right };
+    }
+    return left;
+}
+
+// Evaluates a compiled `decide_range` AST node at exact bigint point `k_bi`.
+// Complexity: O(ast_nodes) plus bigint arithmetic cost.
+fn _la_dr_eval_ast(node, k_bi) {
+    let kd = node["kind"];
+    if kd == "INT" { return node["val"]; }
+    if kd == "VAR" { return k_bi; }
+    if kd == "NEG" { return _BI0 - _la_dr_eval_ast(node["arg"], k_bi); }
+    if kd == "BINOP" {
+        let lv = _la_dr_eval_ast(node["lhs"], k_bi);
+        let rv = _la_dr_eval_ast(node["rhs"], k_bi);
+        let op = node["op"];
+        if op == "+" { return lv + rv; }
+        if op == "-" { return lv - rv; }
+        if op == "*" { return lv * rv; }
+        if op == "/" {
+            if rv == _BI0 { throw "decide_range: division by zero"; }
+            return lv / rv;
+        }
+        if op == "%" {
+            if rv == _BI0 { throw "decide_range: modulo by zero"; }
+            return lv % rv;
+        }
+        if op == "^" {
+            if rv < _BI0 { throw "decide_range: negative integer exponent"; }
+            if rv > bigint(100000) { throw "decide_range: exponent exceeds safe bound 100000"; }
+            return _la_bi_pow(lv, floor(parse_number(str(rv))));
+        }
+        throw "decide_range: unknown operator '" + op + "'";
+    }
+    if kd == "CALL" {
+        let fn_nm = node["fn_name"];
+        let vals = [];
+        let i = 0;
+        while i < len(node["args"]) {
+            push(vals, _la_dr_eval_ast(node["args"][i], k_bi));
+            i = i + 1;
+        }
+        if fn_nm == "gcd" and len(vals) == 2 { return _la_bi_gcd(vals[0], vals[1]); }
+        if fn_nm == "lcm" and len(vals) == 2 { return _la_bi_lcm(vals[0], vals[1]); }
+        if fn_nm == "fact" and len(vals) == 1 { return _la_bi_fact(vals[0]); }
+        if fn_nm == "is_prime" and len(vals) == 1 { return if _la_bi_is_prime(vals[0]) { _BI1 } else { _BI0 }; }
+        if fn_nm == "mod_pow" and len(vals) == 3 { return _la_bi_mod_pow(vals[0], vals[1], vals[2]); }
+        if fn_nm == "abs" and len(vals) == 1 { return _la_bi_abs(vals[0]); }
+        if fn_nm == "min" and len(vals) == 2 { return if vals[0] < vals[1] { vals[0] } else { vals[1] }; }
+        if fn_nm == "max" and len(vals) == 2 { return if vals[0] > vals[1] { vals[0] } else { vals[1] }; }
+        throw "decide_range: unsupported function '" + fn_nm + "' with " + str(len(vals)) + " args";
+    }
+    throw "decide_range: invalid AST node";
+}
+
+// Compiles a single comparison expression string into `map{ op, lhs, rhs }` ASTs.
+// Complexity: O(len(clause_str)).
+fn _la_dr_compile_clause(clause_str, vname) {
+    let s = str_trim(str(clause_str));
+    let ops = ["<=", ">=", "!=", "==", "<", ">", "="];
+    let oi = 0;
+    while oi < len(ops) {
+        let op = ops[oi];
+        let sp = _la_split_top_once(s, op);
+        if sp != nil and len(sp[0]) > 0 and len(sp[1]) > 0 {
+            let l_st = map{ toks: _la_nn_lex(sp[0]), pos: 0 };
+            let l_ast = _la_dr_parse_bin(l_st, vname, 1);
+            if l_st["toks"][l_st["pos"]]["kind"] != "EOF" {
+                throw "decide_range: trailing token '" + l_st["toks"][l_st["pos"]]["text"] + "'";
+            }
+            let r_st = map{ toks: _la_nn_lex(sp[1]), pos: 0 };
+            let r_ast = _la_dr_parse_bin(r_st, vname, 1);
+            if r_st["toks"][r_st["pos"]]["kind"] != "EOF" {
+                throw "decide_range: trailing token '" + r_st["toks"][r_st["pos"]]["text"] + "'";
+            }
+            return map{ op: op, lhs: l_ast, rhs: r_ast };
+        }
+        oi = oi + 1;
+    }
+    throw "decide_range: missing comparison operator in '" + s + "'";
+}
+
+// Evaluates a compiled comparison clause at bigint point `k_bi`.
+// Complexity: O(ast_nodes).
+fn _la_dr_eval_clause(cl, k_bi) {
+    let lv = _la_dr_eval_ast(cl["lhs"], k_bi);
+    let rv = _la_dr_eval_ast(cl["rhs"], k_bi);
+    let op = cl["op"];
+    if op == "=" or op == "==" { return lv == rv; }
+    if op == "!=" { return lv != rv; }
+    if op == "<" { return lv < rv; }
+    if op == "<=" { return lv <= rv; }
+    if op == ">" { return lv > rv; }
+    if op == ">=" { return lv >= rv; }
+    return false;
+}
+
+// Converts a bigint point into an exact PBLang integer number if within safe range, else string.
+// Complexity: O(digits(bi)).
+fn _la_dr_point_val(bi) {
+    let lo_safe = bigint("-9007199254740991");
+    let hi_safe = bigint("9007199254740991");
+    if bi >= lo_safe and bi <= hi_safe {
+        return floor(parse_number(str(bi)));
+    }
+    return str(bi);
+}
+
+// Bounded integer range decision procedure (`decide_range` tactic).
+// Evaluates exact bigint arithmetic comparison (`<`, `<=`, `>`, `>=`, `=`, `!=`,
+// including `gcd`, `lcm`, `fact`, `is_prime`, `mod_pow`, `%`, `/`, `^`) over every
+// integer `k in [lo_int..hi_int]`. Strictly capped at `hi_int - lo_int <= 10000` (CWE-400).
+// Complexity: O((hi_int - lo_int + 1) * ast_eval).
+fn tac_decide_range(var_name, lo_int, hi_int, cmp_expr_str, quantifier = "forall") {
+    let vname = str_trim(str(var_name));
+    let expr_s = str_trim(str(cmp_expr_str));
+    let q = str_lower(str_trim(str(quantifier)));
+    if len(vname) == 0 or (not _la_char_ident_start(strcharcodeat(vname, 0))) {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "decide_range",
+            checked_points: 0,
+            witness: nil,
+            counterexample: nil,
+            certificate_verified: false,
+            engine_used: "none",
+            error: "decide_range requires a valid identifier var_name"
+        };
+    }
+    if q != "forall" and q != "exists" {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "decide_range",
+            checked_points: 0,
+            witness: nil,
+            counterexample: nil,
+            certificate_verified: false,
+            engine_used: "none",
+            error: "decide_range quantifier must be 'forall' or 'exists'"
+        };
+    }
+    if len(expr_s) == 0 {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "decide_range",
+            checked_points: 0,
+            witness: nil,
+            counterexample: nil,
+            certificate_verified: false,
+            engine_used: "none",
+            error: "decide_range requires a non-empty comparison expression"
+        };
+    }
+
+    try {
+        let lo_bi = _la_to_bi(lo_int);
+        let hi_bi = _la_to_bi(hi_int);
+        if hi_bi < lo_bi {
+            throw "decide_range requires lo_int <= hi_int";
+        }
+        let span = hi_bi - lo_bi;
+        if span > bigint(10000) {
+            throw "decide_range span " + str(span) + " exceeds CWE-400 safety cap of 10000";
+        }
+        let range_size = floor(parse_number(str(span))) + 1;
+
+        let clauses = [];
+        let rem = expr_s;
+        while true {
+            let sp_and = _la_split_top_once(rem, " and ");
+            if sp_and != nil {
+                push(clauses, _la_dr_compile_clause(sp_and[0], vname));
+                rem = sp_and[1];
+            } else {
+                push(clauses, _la_dr_compile_clause(rem, vname));
+                break;
+            }
+        }
+
+        let checked = 0;
+        let k = lo_bi;
+        while k <= hi_bi {
+            checked = checked + 1;
+            let holds = true;
+            let ci = 0;
+            while ci < len(clauses) {
+                if not _la_dr_eval_clause(clauses[ci], k) {
+                    holds = false;
+                    break;
+                }
+                ci = ci + 1;
+            }
+            if q == "exists" and holds {
+                let wval = _la_dr_point_val(k);
+                return map{
+                    ok: true,
+                    proved: true,
+                    tactic: "decide_range",
+                    var: vname,
+                    lo: str(lo_bi),
+                    hi: str(hi_bi),
+                    range_size: range_size,
+                    quantifier: "exists",
+                    expr: expr_s,
+                    checked_points: checked,
+                    witness: wval,
+                    counterexample: nil,
+                    certificate_verified: true,
+                    engine_used: "decide_range_bigint",
+                    certificate: map{
+                        method: "exact_bigint_range_witness",
+                        var: vname,
+                        witness: str(k),
+                        range: [str(lo_bi), str(hi_bi)]
+                    }
+                };
+            }
+            if q == "forall" and (not holds) {
+                let cval = _la_dr_point_val(k);
+                return map{
+                    ok: true,
+                    proved: false,
+                    tactic: "decide_range",
+                    var: vname,
+                    lo: str(lo_bi),
+                    hi: str(hi_bi),
+                    range_size: range_size,
+                    quantifier: "forall",
+                    expr: expr_s,
+                    checked_points: checked,
+                    witness: nil,
+                    counterexample: cval,
+                    certificate_verified: false,
+                    engine_used: "none",
+                    certificate: nil
+                };
+            }
+            k = k + _BI1;
+        }
+
+        let final_proved = q == "forall";
+        return map{
+            ok: true,
+            proved: final_proved,
+            tactic: "decide_range",
+            var: vname,
+            lo: str(lo_bi),
+            hi: str(hi_bi),
+            range_size: range_size,
+            quantifier: q,
+            expr: expr_s,
+            checked_points: checked,
+            witness: nil,
+            counterexample: nil,
+            certificate_verified: final_proved,
+            engine_used: if final_proved { "decide_range_bigint" } else { "none" },
+            certificate: if final_proved {
+                map{
+                    method: "exhaustive_bigint_range_check",
+                    var: vname,
+                    checked_points: checked,
+                    range: [str(lo_bi), str(hi_bi)]
+                }
+            } else { nil }
+        };
+    } catch e {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "decide_range",
+            checked_points: 0,
+            witness: nil,
+            counterexample: nil,
+            certificate_verified: false,
+            engine_used: "none",
+            error: str(e)
+        };
+    }
+}
+
+// Formats a concrete integer/bigint or symbolic linear cost expression for `tac_omega`.
+// Complexity: O(len(val)).
+fn _la_cm_format_cost(val) {
+    let tv = type(val);
+    if tv == "number" {
+        if val != floor(val) {
+            throw "verify_cost_monotonic requires integer or symbolic linear cost expressions";
+        }
+        return str(floor(val));
+    }
+    if tv == "bigint" { return str(val); }
+    let s = str_trim(str(val));
+    if len(s) == 0 {
+        throw "verify_cost_monotonic requires non-empty cost expressions";
+    }
+    return s;
+}
+
+// Formal PB-NooGraph Monotonic Zero-Loss Proof Certificate (`verify_cost_monotonic`).
+// Uses `tac_omega` to formally certify BOTH `opt_cost >= 0` AND `opt_cost <= orig_cost`
+// for either symbolic linear expressions with hypotheses or concrete silicon cycle costs.
+// Fails closed if `opt_cost > orig_cost` or `opt_cost < 0`.
+// Complexity: O(tac_omega).
+fn tac_verify_cost_monotonic(orig_cost, opt_cost, hyps_arr = nil) {
+    try {
+        let orig_s = _la_cm_format_cost(orig_cost);
+        let opt_s = _la_cm_format_cost(opt_cost);
+        let clean_hyps = [];
+        if is_array(hyps_arr) {
+            let i = 0;
+            while i < len(hyps_arr) {
+                let hs = str_trim(str(hyps_arr[i]));
+                if len(hs) > 0 { push(clean_hyps, hs); }
+                i = i + 1;
+            }
+        }
+        let ob_nonneg = "(" + opt_s + ") >= 0";
+        let ob_mono = "(" + opt_s + ") <= (" + orig_s + ")";
+        let r_nn = tac_omega(clean_hyps, ob_nonneg);
+        let r_mo = tac_omega(clean_hyps, ob_mono);
+        let nn_ok = r_nn["ok"] and r_nn["proved"] and r_nn["certificate_verified"];
+        let mo_ok = r_mo["ok"] and r_mo["proved"] and r_mo["certificate_verified"];
+        let proved = nn_ok and mo_ok;
+        return map{
+            ok: true,
+            proved: proved,
+            tactic: "verify_cost_monotonic",
+            orig_cost: orig_s,
+            opt_cost: opt_s,
+            hyps: clean_hyps,
+            obligations: [ob_nonneg, ob_mono],
+            nonneg_proved: nn_ok,
+            monotonic_proved: mo_ok,
+            monotonic_zero_loss: proved,
+            certificate_verified: proved,
+            engine_used: if proved { "omega" } else { "none" },
+            certificate: if proved {
+                map{
+                    kind: "pb_noograph_monotonic_zero_loss",
+                    nonneg_cert: r_nn,
+                    monotonic_cert: r_mo
+                }
+            } else { nil }
+        };
+    } catch e {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "verify_cost_monotonic",
+            monotonic_zero_loss: false,
+            certificate_verified: false,
+            engine_used: "none",
+            error: str(e)
+        };
+    }
+}
+
+// ============================================================================
 // SECTION 14: AUTOMATED MATHLIB VERIFICATION SUITE (`pbmathlib_auto_suite`)
 // ============================================================================
 
@@ -8350,11 +9255,12 @@ fn _la_z3xz3_add(a, b) {
     return [(a[0] + b[0]) % 3, (a[1] + b[1]) % 3];
 }
 
-// Runs and verifies 224 named mathematical theorems across `ring`, `linarith`, `omega`,
+// Runs and verifies 272 named mathematical theorems across `ring`, `linarith`, `omega`,
 // `grind`, `#grind_lint`, `simp`/`simp?`, `norm_num`, `tauto`, `decide`, `termination_by`,
 // finite algebraic structures, `field_simp`, `nlinarith`, `auto_super`, `calc`, `by_cases`,
 // `induction_poly`, `contrapose`, `exfalso`, `congr`, `positivity`, `gcongr`, `aesop_lite`,
-// `push_neg`, `linear_combination`, and `proof_carry_ir`.
+// `push_neg`, `linear_combination`, `proof_carry_ir`, `polyrith`, `decide_range`, and
+// `verify_cost_monotonic`.
 // Complexity: O(suite).
 fn pbmathlib_auto_suite() {
     let t0 = clock() * 1000.0;
@@ -9160,6 +10066,183 @@ fn pbmathlib_auto_suite() {
     let pos9 = tac_positivity("x^2 + 2*y^2 + z^4 + 5");
     _la_record_thm(thms, "positivity_quartic_3var_strict", "positivity", pos9["proved"] and pos9["sign"] == "strict_pos" and pos9["certificate_verified"], pos9["sign"] + ":" + pos9["engine_used"]);
 
+    // --- Category 29: `polyrith` Automated Polynomial Ideal Witness Search (8 theorems) ---
+    let pr1 = tac_polyrith("2*a = 6", ["a + b = 5", "a - b = 1"]);
+    _la_record_thm(thms, "polyrith_linear_2x2_elim", "polyrith", pr1["ok"] and pr1["proved"] and pr1["certificate_verified"] and len(pr1["witness_found"]) == 2, pr1["engine_used"]);
+
+    let pr2 = tac_polyrith("x^2 - y^2 = 0", ["x - y = 0"]);
+    _la_record_thm(thms, "polyrith_diff_of_squares_ideal", "polyrith", pr2["ok"] and pr2["proved"] and pr2["certificate_verified"] and len(pr2["witness_found"]) == 1, pr2["witness_found"][0]["weight"]);
+
+    let pr3 = tac_polyrith("x^3 - y^3 = 0", ["x - y = 0"]);
+    _la_record_thm(thms, "polyrith_diff_of_cubes_ideal", "polyrith", pr3["ok"] and pr3["proved"] and pr3["certificate_verified"] and len(pr3["witness_found"]) == 1, pr3["witness_found"][0]["weight"]);
+
+    let pr4 = tac_polyrith("a^3 + b^3 = 0", ["a + b = 0"]);
+    _la_record_thm(thms, "polyrith_sum_of_cubes_ideal", "polyrith", pr4["ok"] and pr4["proved"] and pr4["certificate_verified"] and len(pr4["witness_found"]) == 1, pr4["witness_found"][0]["weight"]);
+
+    let pr5 = tac_polyrith("3*x = 9", ["x + y + z = 6", "x - y = 1", "x - z = 2"]);
+    _la_record_thm(thms, "polyrith_3var_linear_system", "polyrith", pr5["ok"] and pr5["proved"] and pr5["certificate_verified"] and len(pr5["witness_found"]) == 3, pr5["engine_used"]);
+
+    let pr6 = tac_polyrith("x^2 - 5*x + 6 = 0", ["x - 2 = 0"]);
+    _la_record_thm(thms, "polyrith_quadratic_factor_ideal", "polyrith", pr6["ok"] and pr6["proved"] and pr6["certificate_verified"] and len(pr6["witness_found"]) == 1, pr6["witness_found"][0]["weight"]);
+
+    let pr7 = tac_polyrith("a^2 - b^2 = 5", ["a + b = 5", "a - b = 1"]);
+    _la_record_thm(thms, "polyrith_coupled_quadratic_elim", "polyrith", pr7["ok"] and pr7["proved"] and pr7["certificate_verified"] and len(pr7["witness_found"]) >= 1, pr7["engine_used"]);
+
+    let pr8_a = tac_polyrith("2*a = 7", ["a + b = 5", "a - b = 1"]);
+    let pr8_b = tac_polyrith("x^2 + y^2 = 0", ["x - y = 0"]);
+    _la_record_thm(thms, "polyrith_refute_unprovable", "polyrith", pr8_a["ok"] and (not pr8_a["proved"]) and (not pr8_a["certificate_verified"]) and pr8_b["ok"] and (not pr8_b["proved"]) and (not pr8_b["certificate_verified"]), "fail_closed_verified");
+
+    // --- Category 30: `decide_range` Bounded Exact BigInt Range Decider (8 theorems) ---
+    let dr1 = tac_decide_range("n", 0, 50, "n^2 + n + 41 >= 41", "forall");
+    _la_record_thm(thms, "decide_range_euler_prime_poly_lb", "decide_range", dr1["ok"] and dr1["proved"] and dr1["certificate_verified"] and dr1["checked_points"] == 51, "checked=" + str(dr1["checked_points"]));
+
+    let dr2 = tac_decide_range("n", 0, 39, "is_prime(n^2 + n + 41) = 1", "forall");
+    _la_record_thm(thms, "decide_range_euler_poly_all_prime_39", "decide_range", dr2["ok"] and dr2["proved"] and dr2["certificate_verified"] and dr2["checked_points"] == 40, "40_euler_primes");
+
+    let dr3 = tac_decide_range("n", 0, 40, "n^2 + n + 41 != 1681", "forall");
+    _la_record_thm(thms, "decide_range_euler_poly_refute_40", "decide_range", dr3["ok"] and (not dr3["proved"]) and (not dr3["certificate_verified"]) and dr3["counterexample"] == 40, "cex=" + str(dr3["counterexample"]));
+
+    let dr4 = tac_decide_range("n", 1, 100, "n^2 = 144", "exists");
+    _la_record_thm(thms, "decide_range_exists_square_144", "decide_range", dr4["ok"] and dr4["proved"] and dr4["certificate_verified"] and dr4["witness"] == 12, "witness=" + str(dr4["witness"]));
+
+    let dr5 = tac_decide_range("n", 1, 20, "n^3 = 729", "exists");
+    _la_record_thm(thms, "decide_range_exists_cube_729", "decide_range", dr5["ok"] and dr5["proved"] and dr5["certificate_verified"] and dr5["witness"] == 9, "witness=" + str(dr5["witness"]));
+
+    let dr6 = tac_decide_range("n", 0, 200, "(n * (n + 1)) % 2 = 0", "forall");
+    _la_record_thm(thms, "decide_range_triangular_even_div2", "decide_range", dr6["ok"] and dr6["proved"] and dr6["certificate_verified"] and dr6["checked_points"] == 201, "checked=" + str(dr6["checked_points"]));
+
+    let dr7 = tac_decide_range("n", 1, 6, "mod_pow(n, 6, 7) = 1", "forall");
+    _la_record_thm(thms, "decide_range_fermat_p7_residues", "decide_range", dr7["ok"] and dr7["proved"] and dr7["certificate_verified"] and dr7["checked_points"] == 6, "checked=" + str(dr7["checked_points"]));
+
+    let dr8_p = tac_decide_range("y", 1, 50, "7^2 - 3*y^2 = 1", "exists");
+    let dr8_cap = tac_decide_range("n", 0, 10001, "n >= 0", "forall");
+    _la_record_thm(thms, "decide_range_pell_d3_and_dos_cap", "decide_range", dr8_p["ok"] and dr8_p["proved"] and dr8_p["witness"] == 4 and (not dr8_cap["ok"]) and (not dr8_cap["proved"]), "pell_y=4,cwe400_capped");
+
+    // --- Category 31: `verify_cost_monotonic` PB-NooGraph Zero-Loss Certificates (6 theorems) ---
+    let cm1 = tac_verify_cost_monotonic("c_old", "c_new", ["c_new >= 0", "c_new <= c_old"]);
+    _la_record_thm(thms, "cost_monotonic_symbolic_zero_loss", "verify_cost_monotonic", cm1["ok"] and cm1["proved"] and cm1["monotonic_zero_loss"] and cm1["certificate_verified"] and cm1["engine_used"] == "omega", cm1["engine_used"]);
+
+    let cm2 = tac_verify_cost_monotonic("4*n + 12", "2*n + 4", ["n >= 0"]);
+    _la_record_thm(thms, "cost_monotonic_symbolic_fusion_drop", "verify_cost_monotonic", cm2["ok"] and cm2["proved"] and cm2["monotonic_zero_loss"] and cm2["certificate_verified"] and cm2["engine_used"] == "omega", "4n+12->2n+4");
+
+    let cm3 = tac_verify_cost_monotonic(85, 23);
+    _la_record_thm(thms, "cost_monotonic_silicon_x86_avx512", "verify_cost_monotonic", cm3["ok"] and cm3["proved"] and cm3["monotonic_zero_loss"] and cm3["certificate_verified"], "85->23");
+
+    let cm4 = tac_verify_cost_monotonic(64, 18);
+    _la_record_thm(thms, "cost_monotonic_silicon_arm_neon", "verify_cost_monotonic", cm4["ok"] and cm4["proved"] and cm4["monotonic_zero_loss"] and cm4["certificate_verified"], "64->18");
+
+    let cm5_a = tac_verify_cost_monotonic(120, 31);
+    let cm5_b = tac_verify_cost_monotonic(240, 42);
+    _la_record_thm(thms, "cost_monotonic_silicon_riscv_and_gpu", "verify_cost_monotonic", cm5_a["ok"] and cm5_a["proved"] and cm5_a["certificate_verified"] and cm5_b["ok"] and cm5_b["proved"] and cm5_b["certificate_verified"], "120->31,240->42");
+
+    let cm6_reg = tac_verify_cost_monotonic(23, 85);
+    let cm6_neg = tac_verify_cost_monotonic(85, -4);
+    _la_record_thm(thms, "cost_monotonic_refute_regression_neg", "verify_cost_monotonic", cm6_reg["ok"] and (not cm6_reg["proved"]) and (not cm6_reg["monotonic_zero_loss"]) and cm6_neg["ok"] and (not cm6_neg["proved"]) and (not cm6_neg["monotonic_zero_loss"]), "fail_closed_verified");
+
+    // --- Category 32: Number Theory, Cryptographic & Linear Algebra Classics (14 theorems) ---
+    let nt_bz1 = tac_norm_num("gcd(252, 105) = 21");
+    let nt_bz2 = tac_norm_num("5 * 105 - 2 * 252 = 21");
+    let nt_bz3 = tac_norm_num("gcd(252, 105) * lcm(252, 105) = 252 * 105");
+    _la_record_thm(thms, "norm_num_bezout_gcd_lcm_252_105", "norm_num", nt_bz1["proved"] and nt_bz2["proved"] and nt_bz3["proved"], "gcd=21,bezout=5*105-2*252");
+
+    let nt_cp1 = tac_norm_num("gcd(99, 70) = 1");
+    let nt_cp2 = tac_norm_num("29 * 99 - 41 * 70 = 1");
+    let nt_cp3 = tac_norm_num("gcd(99, 70) * lcm(99, 70) = 99 * 70");
+    _la_record_thm(thms, "norm_num_bezout_coprime_99_70", "norm_num", nt_cp1["proved"] and nt_cp2["proved"] and nt_cp3["proved"], "29*99-41*70=1");
+
+    let nt_w13b = tac_norm_num("fact(12) % 13 = 12");
+    let nt_w19b = tac_norm_num("fact(18) % 19 = 18");
+    _la_record_thm(thms, "norm_num_wilson_p13_and_p19", "norm_num", nt_w13b["proved"] and nt_w19b["proved"], "12!%13=12,18!%19=18");
+
+    let nt_rsa2 = tac_norm_num("mod_pow(mod_pow(123, 5, 323), 173, 323) = 123");
+    let nt_rsa2_k = tac_norm_num("(5 * 173) % 288 = 1");
+    _la_record_thm(thms, "norm_num_rsa_p17_q19_roundtrip", "norm_num", nt_rsa2["proved"] and nt_rsa2_k["proved"], "p=17,q=19,n=323,m=123");
+
+    let nt_phi323 = tac_norm_num("mod_pow(7, 288, 323) = 1");
+    let nt_g323 = tac_norm_num("gcd(7, 323) = 1");
+    _la_record_thm(thms, "norm_num_euler_totient_mod323", "norm_num", nt_phi323["proved"] and nt_g323["proved"], "7^288%323=1");
+
+    let r38 = tac_ring("4*a^4 + 1", "(2*a^2 + 2*a + 1)*(2*a^2 - 2*a + 1)");
+    _la_record_thm(thms, "ring_aurifeuillean_4a4_plus_1", "ring", r38["proved"], r38["diff_nf"]);
+
+    let r39 = tac_ring("x^6 + 1", "(x^2 + 1)*(x^4 - x^2 + 1)");
+    _la_record_thm(thms, "ring_cyclotomic_phi12_factor", "ring", r39["proved"], r39["diff_nf"]);
+
+    let bc_x = tac_ring("a2*(b1*c2 - b2*c1) - a3*(b3*c1 - b1*c3)", "(a1*c1 + a2*c2 + a3*c3)*b1 - (a1*b1 + a2*b2 + a3*b3)*c1");
+    let bc_y = tac_ring("a3*(b2*c3 - b3*c2) - a1*(b1*c2 - b2*c1)", "(a1*c1 + a2*c2 + a3*c3)*b2 - (a1*b1 + a2*b2 + a3*b3)*c2");
+    let bc_z = tac_ring("a1*(b3*c1 - b1*c3) - a2*(b2*c3 - b3*c2)", "(a1*c1 + a2*c2 + a3*c3)*b3 - (a1*b1 + a2*b2 + a3*b3)*c3");
+    _la_record_thm(thms, "ring_3d_vector_bac_cab_lagrange", "ring", bc_x["proved"] and bc_y["proved"] and bc_z["proved"], "all_3_coords=0");
+
+    let jc_x = tac_ring("(a2*(b1*c2 - b2*c1) - a3*(b3*c1 - b1*c3)) + (b2*(c1*a2 - c2*a1) - b3*(c3*a1 - c1*a3)) + (c2*(a1*b2 - a2*b1) - c3*(a3*b1 - a1*b3))", "0");
+    let jc_y = tac_ring("(a3*(b2*c3 - b3*c2) - a1*(b1*c2 - b2*c1)) + (b3*(c2*a3 - c3*a2) - b1*(c1*a2 - c2*a1)) + (c3*(a2*b3 - a3*b2) - c1*(a1*b2 - a2*b1))", "0");
+    let jc_z = tac_ring("(a1*(b3*c1 - b1*c3) - a2*(b2*c3 - b3*c2)) + (b1*(c3*a1 - c1*a3) - b2*(c2*a3 - c3*a2)) + (c1*(a3*b1 - a1*b3) - c2*(a2*b3 - a3*b2))", "0");
+    _la_record_thm(thms, "ring_3d_cross_jacobi_identity", "ring", jc_x["proved"] and jc_y["proved"] and jc_z["proved"], "all_3_coords=0");
+
+    let r40 = tac_ring("(b - a)*(c - a)*(c - b)", "b*c^2 - c*b^2 - a*c^2 + a*b^2 + c*a^2 - b*a^2");
+    _la_record_thm(thms, "ring_vandermonde_3x3_det", "ring", r40["proved"], r40["diff_nf"]);
+
+    let r41 = tac_ring("32*x^6 - 48*x^4 + 18*x^2 - 1", "2*x*(16*x^5 - 20*x^3 + 5*x) - (8*x^4 - 8*x^2 + 1)");
+    _la_record_thm(thms, "ring_chebyshev_t6_recurrence", "ring", r41["proved"], r41["diff_nf"]);
+
+    let r42_a = tac_ring("32*x^6 - 48*x^4 + 18*x^2 - 1", "2*(4*x^3 - 3*x)^2 - 1");
+    let r42_b = tac_ring("32*x^6 - 48*x^4 + 18*x^2 - 1", "4*(2*x^2 - 1)^3 - 3*(2*x^2 - 1)");
+    _la_record_thm(thms, "ring_chebyshev_t6_composition", "ring", r42_a["proved"] and r42_b["proved"], "T2(T3)=T3(T2)=T6");
+
+    let r43 = tac_ring("a1*(b2*c3 - b3*c2) + a2*(b3*c1 - b1*c3) + a3*(b1*c2 - b2*c1)", "b1*(c2*a3 - c3*a2) + b2*(c3*a1 - c1*a3) + b3*(c1*a2 - c2*a1)");
+    _la_record_thm(thms, "ring_3d_scalar_triple_cyclic", "ring", r43["proved"], r43["diff_nf"]);
+
+    let adj_11 = tac_ring("a*d + b*(-c)", "a*d - b*c");
+    let adj_12 = tac_ring("a*(-b) + b*a", "0");
+    let adj_21 = tac_ring("c*d + d*(-c)", "0");
+    let adj_22 = tac_ring("c*(-b) + d*a", "a*d - b*c");
+    _la_record_thm(thms, "ring_matrix_2x2_adjugate_det", "ring", adj_11["proved"] and adj_12["proved"] and adj_21["proved"] and adj_22["proved"], "A*adj(A)=det(A)*I2");
+
+    // --- Category 33: Analysis, Inequalities, Induction & Finite Algebra (12 theorems) ---
+    let nl20 = tac_nlinarith([], "4*(a^2 + b^2 + c^2 + d^2) >= (a + b + c + d)^2");
+    _la_record_thm(thms, "nlinarith_4var_qm_am_sos", "nlinarith", nl20["proved"] and nl20["certificate_verified"], nl20["sos_expression"]);
+
+    let nl21 = tac_nlinarith([], "3*(a^4 + b^4 + c^4) >= (a^2 + b^2 + c^2)^2");
+    _la_record_thm(thms, "nlinarith_cyclic_quartic_qm_am", "nlinarith", nl21["proved"] and nl21["certificate_verified"], nl21["sos_expression"]);
+
+    let c10 = tac_calc([
+        map{ lhs: "4*(a^2 + b^2 + c^2 + d^2)", op: "=", rhs: "4*a^2 + 4*b^2 + 4*c^2 + 4*d^2", by: "ring" },
+        map{ lhs: "4*a^2 + 4*b^2 + 4*c^2 + 4*d^2", op: ">=", rhs: "(a + b + c + d)^2", by: "nlinarith" },
+        map{ lhs: "(a + b + c + d)^2", op: "=", rhs: "((a + b) + (c + d))^2", by: "ring" },
+        map{ lhs: "((a + b) + (c + d))^2", op: ">=", rhs: "4*(a + b)*(c + d)", by: "nlinarith" }
+    ]);
+    _la_record_thm(thms, "calc_4step_qm_am_gm_chain", "calc", c10["proved"] and c10["steps_verified"] == 4 and c10["conclusion"] == "4*(a^2 + b^2 + c^2 + d^2) >= 4*(a + b)*(c + d)", c10["conclusion"]);
+
+    let ind12 = tac_induction_poly("n", "6*sum(i, 1, n, i^2)", "n*(n + 1)*(2*n + 1)", 0);
+    _la_record_thm(thms, "induction_sum_squares_1_to_n", "induction_poly", ind12["proved"] and ind12["base_case"]["proved"] and ind12["inductive_step"]["proved"], "base=norm_num,step=ring");
+
+    let ind13 = tac_induction_poly("n", "sum(i, 0, n, 2*i + 1)", "(n + 1)^2", 0);
+    _la_record_thm(thms, "induction_sum_odd_0_to_n", "induction_poly", ind13["proved"] and ind13["base_case"]["proved"] and ind13["inductive_step"]["proved"], "base=norm_num,step=ring");
+
+    let ind14 = tac_induction_poly("n", "sum(i, 1, n, 6*i^2 + 6*i + 2)", "2*((n + 1)^3 - 1)", 0);
+    _la_record_thm(thms, "induction_sum_6i2_6i_2", "induction_poly", ind14["proved"] and ind14["base_case"]["proved"] and ind14["inductive_step"]["proved"], "base=norm_num,step=ring");
+
+    let z19 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18];
+    let alg19 = verify_algebraic_laws("field", z19, fn(a, b) { return (a + b) % 19; }, map{ mul: fn(a, b) { return (a * b) % 19; } });
+    _la_record_thm(thms, "algebra_z19_is_field", "algebra", alg19["ok"], "laws=" + str(len(alg19["laws_checked"])));
+
+    let z15 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+    let alg20_r = verify_algebraic_laws("ring", z15, fn(a, b) { return (a + b) % 15; }, map{ mul: fn(a, b) { return (a * b) % 15; } });
+    let alg20_f = verify_algebraic_laws("field", z15, fn(a, b) { return (a + b) % 15; }, map{ mul: fn(a, b) { return (a * b) % 15; } });
+    _la_record_thm(thms, "algebra_z15_ring_nonfield", "algebra", alg20_r["ok"] and (not alg20_f["ok"]) and alg20_f["counterexample"] != nil, "z15_ring_ok_field_cex");
+
+    let z16 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let alg21 = verify_algebraic_laws("abelian_group", z16, fn(a, b) { return (a + b) % 16; });
+    _la_record_thm(thms, "algebra_z16_abelian_group", "algebra", alg21["ok"], "laws=" + str(len(alg21["laws_checked"])));
+
+    let f8 = tac_field_simp("1/a + 1/b + 1/c", "(b*c + a*c + a*b)/(a*b*c)");
+    _la_record_thm(thms, "field_simp_reciprocal_sum_3var", "field_simp", f8["proved"] and f8["certificate_verified"], _la_join_sep(f8["side_conditions"], ", "));
+
+    let pos10 = tac_positivity("4*(a^2 + b^2 + c^2 + d^2) - (a + b + c + d)^2");
+    _la_record_thm(thms, "positivity_4var_qm_am_gap", "positivity", pos10["proved"] and pos10["sign"] == "nonneg" and pos10["certificate_verified"], pos10["sign"] + ":" + pos10["engine_used"]);
+
+    let gc9 = tac_gcongr("2*a + 3*c + 5*e", "2*b + 3*d + 5*f", "<=", ["a <= b", "c <= d", "e <= f"]);
+    _la_record_thm(thms, "gcongr_linear_4var_monotone", "gcongr", gc9["proved"] and gc9["subgoals_proved"] >= 3 and gc9["certificate_verified"], gc9["engine_used"] + ":" + str(gc9["subgoals_proved"]));
+
     let proved_cnt = 0;
     let i = 0;
     while i < len(thms) {
@@ -9213,4 +10296,7 @@ export tac_aesop_lite;
 export tac_push_neg;
 export tac_linear_combination;
 export tac_proof_carry_ir;
+export tac_polyrith;
+export tac_decide_range;
+export tac_verify_cost_monotonic;
 export pbmathlib_auto_suite;

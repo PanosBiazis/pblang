@@ -1,8 +1,9 @@
 // Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
 //
-// stdlib/compiler/pb_noograph_core.sapp — PBLang v6.0.0
-// PB-NooGraph Core: Equality Saturation E-Graph Optimizer, Hardware-Aware Monotonic
-// Cost Extractor, and Zero-Allocation Stream/Loop Deforestation Fusion Engine.
+// stdlib/compiler/pb_noograph_core.sapp — PBLang v6.1.0
+// PB-NooGraph Core: Equality Saturation E-Graph Optimizer, Universal 8-Silicon
+// Hardware-Aware Monotonic Cost Extractor, and Zero-Allocation Stream/Loop
+// Deforestation Fusion Engine.
 //
 // 100% Pure PBLang (.sapp). Zero external `stdlib:` imports (0-import leaf module).
 //
@@ -21,7 +22,7 @@
 //       map{ kind: "reduce_sum" }
 //   ]);
 
-let NOOGRAPH_VERSION = "6.0.0";
+let NOOGRAPH_VERSION = "6.1.0";
 
 // ============================================================================
 // SECTION 1: INTERNAL MATH & E-NODE CANONICALIZATION HELPERS
@@ -588,17 +589,20 @@ fn ng_saturate(eg, opts = nil) {
                         if has_cb and cb == 1 { _ng_q_union(actions, cid, a); }
                         if has_ca and ca == 1 { _ng_q_union(actions, cid, b); }
 
-                        // Strength reduction: x * 2^k <-> shl(x, k); x * 3/5/9 <-> lea3/5/9(x)
+                        // Strength reduction: x * 2^k <-> shl(x, k); x * 3/5/9 <-> lea3/5/9(x) & shift_add_compact(x, c)
                         if has_cb and a != cid {
                             let k2 = _ng_exact_log2(cb);
                             if k2 >= 1 {
                                 _ng_q_add_const_op(actions, cid, "shl", a, k2);
                             } elif cb == 3 {
                                 _ng_q_add_union(actions, cid, "lea3", [a], nil);
+                                _ng_q_add_union(actions, cid, "shift_add_compact", [a, b], nil);
                             } elif cb == 5 {
                                 _ng_q_add_union(actions, cid, "lea5", [a], nil);
+                                _ng_q_add_union(actions, cid, "shift_add_compact", [a, b], nil);
                             } elif cb == 9 {
                                 _ng_q_add_union(actions, cid, "lea9", [a], nil);
+                                _ng_q_add_union(actions, cid, "shift_add_compact", [a, b], nil);
                             }
                         }
                         // Associativity: mul(mul(x, y), z) -> mul(x, mul(y, z))
@@ -720,6 +724,8 @@ fn ng_saturate(eg, opts = nil) {
                         _ng_q_add_union(actions, cid, "if_lt_select", [a, b], nil);
                     } elif op == "cmov_max" {
                         _ng_q_add_union(actions, cid, "if_gt_select", [a, b], nil);
+                    } elif op == "shift_add_compact" {
+                        _ng_q_add_union(actions, cid, "mul", [a, b], nil);
                     }
                 } elif arity == 3 {
                     let a3 = ng_egraph_find(eg, args[0]);
@@ -728,7 +734,9 @@ fn ng_saturate(eg, opts = nil) {
                     if op == "fma" {
                         _ng_q_add_union(actions, cid, "avx2_fma", [a3, b3, c3], nil);
                         _ng_q_add_union(actions, cid, "neon_fma", [a3, b3, c3], nil);
-                    } elif op == "avx2_fma" or op == "neon_fma" {
+                        _ng_q_add_union(actions, cid, "rvv_fma", [a3, b3, c3], nil);
+                        _ng_q_add_union(actions, cid, "wasm_v128_fma", [a3, b3, c3], nil);
+                    } elif op == "avx2_fma" or op == "neon_fma" or op == "rvv_fma" or op == "wasm_v128_fma" {
                         _ng_q_add_union(actions, cid, "fma", [a3, b3, c3], nil);
                     }
                 } elif arity == 1 {
@@ -797,11 +805,27 @@ fn ng_saturate(eg, opts = nil) {
 }
 
 // ============================================================================
-// SECTION 4: HARDWARE-AWARE MONOTONIC COST EXTRACTOR (4 SILICON PROFILES)
+// SECTION 4: HARDWARE-AWARE MONOTONIC COST EXTRACTOR (8 UNIVERSAL SILICON PROFILES)
 // ============================================================================
 
-// Returns the silicon-profile-specific latency/size cost of executing `op`.
-// Supported profiles: "x64_avx2_peak", "x64_eco_6w", "arm64_neon", "mcu_size".
+// Returns the canonical list of all 8 universal silicon profiles (8-bit retro to 64-bit server/web).
+// Complexity: O(1).
+fn ng_supported_profiles() {
+    return [
+        "x64_avx2_peak",
+        "x64_eco_6w",
+        "arm64_neon",
+        "riscv64_rvv",
+        "wasm32_simd",
+        "dos16_8086",
+        "retro8_z80_6502",
+        "mcu_size"
+    ];
+}
+
+// Returns the silicon-profile-specific latency/size/energy cost of executing `op`.
+// Supported profiles: "x64_avx2_peak", "x64_eco_6w", "arm64_neon", "riscv64_rvv",
+// "wasm32_simd", "dos16_8086", "retro8_z80_6502", "mcu_size".
 // Complexity: O(1).
 fn _ng_op_cost(op, profile) {
     let p = str(profile);
@@ -810,13 +834,73 @@ fn _ng_op_cost(op, profile) {
         if op == "add" or op == "sub" or op == "bit_and" or op == "bit_or" or op == "bit_xor" or op == "shl" or op == "shr" { return 2; }
         if op == "mul" { return 2; }
         if op == "rol32" or op == "cmov_min" or op == "cmov_max" { return 2; }
-        if op == "lea3" or op == "lea5" or op == "lea9" or op == "sdiv_pow2" or op == "smod_pow2" { return 4; }
+        if op == "lea3" or op == "lea5" or op == "lea9" or op == "shift_add_compact" or op == "sdiv_pow2" or op == "smod_pow2" { return 4; }
         if op == "fma" { return 4; }
         if op == "div" or op == "mod" or op == "udiv" or op == "umod" { return 4; }
         if op == "magic_div" or op == "magic_mod" { return 8; }
         if op == "if_lt_select" or op == "if_gt_select" { return 8; }
-        if op == "avx2_fma" or op == "neon_fma" { return 999; }
+        if op == "avx2_fma" or op == "neon_fma" or op == "rvv_fma" or op == "wasm_v128_fma" { return 999; }
         return 6;
+    }
+    if p == "retro8_z80_6502" {
+        if op == "const" or op == "var" { return 2; }
+        if op == "add" or op == "sub" or op == "bit_and" or op == "bit_or" or op == "bit_xor" or op == "shl" or op == "shr" { return 2; }
+        if op == "shift_add_compact" { return 5; }
+        if op == "rol32" { return 6; }
+        if op == "sdiv_pow2" or op == "cmov_min" or op == "cmov_max" { return 8; }
+        if op == "smod_pow2" { return 9; }
+        if op == "if_lt_select" or op == "if_gt_select" { return 16; }
+        if op == "magic_div" { return 22; }
+        if op == "magic_mod" { return 24; }
+        if op == "fma" { return 38; }
+        if op == "mul" { return 40; }
+        if op == "div" or op == "udiv" { return 64; }
+        if op == "mod" or op == "umod" { return 66; }
+        if op == "avx2_fma" or op == "neon_fma" or op == "rvv_fma" or op == "wasm_v128_fma" or op == "lea3" or op == "lea5" or op == "lea9" { return 999; }
+        return 12;
+    }
+    if p == "dos16_8086" {
+        if op == "const" or op == "var" { return 2; }
+        if op == "add" or op == "sub" or op == "bit_and" or op == "bit_or" or op == "bit_xor" or op == "shl" or op == "shr" { return 2; }
+        if op == "rol32" or op == "shift_add_compact" { return 4; }
+        if op == "cmov_min" or op == "cmov_max" or op == "sdiv_pow2" { return 6; }
+        if op == "smod_pow2" { return 7; }
+        if op == "if_lt_select" or op == "if_gt_select" { return 14; }
+        if op == "magic_div" { return 14; }
+        if op == "magic_mod" { return 16; }
+        if op == "fma" or op == "mul" { return 24; }
+        if op == "div" or op == "udiv" { return 48; }
+        if op == "mod" or op == "umod" { return 50; }
+        if op == "avx2_fma" or op == "neon_fma" or op == "rvv_fma" or op == "wasm_v128_fma" or op == "lea3" or op == "lea5" or op == "lea9" { return 999; }
+        return 10;
+    }
+    if p == "wasm32_simd" {
+        if op == "const" or op == "var" { return 1; }
+        if op == "add" or op == "sub" or op == "bit_and" or op == "bit_or" or op == "bit_xor" or op == "shl" or op == "shr" { return 1; }
+        if op == "rol32" { return 1; }
+        if op == "wasm_v128_fma" or op == "shift_add_compact" or op == "cmov_min" or op == "cmov_max" { return 2; }
+        if op == "fma" or op == "mul" or op == "sdiv_pow2" { return 3; }
+        if op == "magic_div" or op == "smod_pow2" { return 4; }
+        if op == "magic_mod" { return 5; }
+        if op == "if_lt_select" or op == "if_gt_select" { return 10; }
+        if op == "div" or op == "udiv" { return 22; }
+        if op == "mod" or op == "umod" { return 24; }
+        if op == "avx2_fma" or op == "neon_fma" or op == "rvv_fma" or op == "lea3" or op == "lea5" or op == "lea9" { return 999; }
+        return 5;
+    }
+    if p == "riscv64_rvv" {
+        if op == "const" or op == "var" { return 1; }
+        if op == "add" or op == "sub" or op == "bit_and" or op == "bit_or" or op == "bit_xor" or op == "shl" or op == "shr" { return 1; }
+        if op == "shift_add_compact" { return 1; }
+        if op == "rvv_fma" or op == "rol32" or op == "cmov_min" or op == "cmov_max" { return 2; }
+        if op == "fma" or op == "mul" or op == "sdiv_pow2" { return 3; }
+        if op == "magic_div" or op == "smod_pow2" { return 4; }
+        if op == "magic_mod" { return 5; }
+        if op == "if_lt_select" or op == "if_gt_select" { return 13; }
+        if op == "div" or op == "udiv" { return 24; }
+        if op == "mod" or op == "umod" { return 26; }
+        if op == "avx2_fma" or op == "neon_fma" or op == "wasm_v128_fma" or op == "lea3" or op == "lea5" or op == "lea9" { return 999; }
+        return 5;
     }
     if p == "arm64_neon" {
         if op == "const" or op == "var" { return 1; }
@@ -824,13 +908,13 @@ fn _ng_op_cost(op, profile) {
         if op == "rol32" or op == "cmov_min" or op == "cmov_max" { return 1; }
         if op == "lea3" or op == "lea5" or op == "lea9" { return 2; }
         if op == "neon_fma" { return 2; }
-        if op == "fma" or op == "mul" or op == "sdiv_pow2" { return 3; }
+        if op == "fma" or op == "mul" or op == "sdiv_pow2" or op == "shift_add_compact" { return 3; }
         if op == "magic_div" or op == "smod_pow2" { return 4; }
         if op == "magic_mod" { return 5; }
         if op == "if_lt_select" or op == "if_gt_select" { return 12; }
         if op == "div" or op == "udiv" { return 18; }
         if op == "mod" or op == "umod" { return 20; }
-        if op == "avx2_fma" { return 999; }
+        if op == "avx2_fma" or op == "rvv_fma" or op == "wasm_v128_fma" { return 999; }
         return 5;
     }
     if p == "x64_eco_6w" {
@@ -838,13 +922,13 @@ fn _ng_op_cost(op, profile) {
         if op == "add" or op == "sub" or op == "bit_and" or op == "bit_or" or op == "bit_xor" or op == "shl" or op == "shr" { return 1; }
         if op == "lea3" or op == "lea5" or op == "lea9" or op == "rol32" or op == "cmov_min" or op == "cmov_max" { return 1; }
         if op == "fma" or op == "mul" or op == "sdiv_pow2" { return 3; }
-        if op == "magic_div" or op == "smod_pow2" { return 4; }
+        if op == "magic_div" or op == "smod_pow2" or op == "shift_add_compact" { return 4; }
         if op == "magic_mod" { return 5; }
         if op == "avx2_fma" { return 8; }
         if op == "if_lt_select" or op == "if_gt_select" { return 15; }
         if op == "div" or op == "udiv" { return 30; }
         if op == "mod" or op == "umod" { return 32; }
-        if op == "neon_fma" { return 999; }
+        if op == "neon_fma" or op == "rvv_fma" or op == "wasm_v128_fma" { return 999; }
         return 6;
     }
     // Default: "x64_avx2_peak"
@@ -853,12 +937,12 @@ fn _ng_op_cost(op, profile) {
     if op == "lea3" or op == "lea5" or op == "lea9" or op == "rol32" or op == "cmov_min" or op == "cmov_max" { return 1; }
     if op == "avx2_fma" { return 2; }
     if op == "fma" or op == "mul" or op == "sdiv_pow2" { return 3; }
-    if op == "magic_div" or op == "smod_pow2" { return 4; }
+    if op == "magic_div" or op == "smod_pow2" or op == "shift_add_compact" { return 4; }
     if op == "magic_mod" { return 5; }
     if op == "if_lt_select" or op == "if_gt_select" { return 14; }
     if op == "div" or op == "udiv" { return 26; }
     if op == "mod" or op == "umod" { return 28; }
-    if op == "neon_fma" { return 999; }
+    if op == "neon_fma" or op == "rvv_fma" or op == "wasm_v128_fma" { return 999; }
     return 5;
 }
 
@@ -948,7 +1032,10 @@ fn ng_expr_to_algebra(expr_map, depth = 0) {
         let a0 = ng_expr_to_algebra(args[0], depth + 1);
         return "(" + a0 + " + 8 * " + a0 + ")";
     }
-    if (op == "fma" or op == "avx2_fma" or op == "neon_fma") and len(args) == 3 {
+    if op == "shift_add_compact" and len(args) == 2 {
+        return "(" + ng_expr_to_algebra(args[0], depth + 1) + " * " + ng_expr_to_algebra(args[1], depth + 1) + ")";
+    }
+    if (op == "fma" or op == "avx2_fma" or op == "neon_fma" or op == "rvv_fma" or op == "wasm_v128_fma") and len(args) == 3 {
         return "((" + ng_expr_to_algebra(args[0], depth + 1) + " * " + ng_expr_to_algebra(args[1], depth + 1) + ") + " + ng_expr_to_algebra(args[2], depth + 1) + ")";
     }
     if op == "shl" and len(args) == 2 and is_map(args[1]) and map_get(args[1], "op", "") == "const" {
@@ -1357,6 +1444,7 @@ fn ng_fuse_pipeline(stages_arr) {
 }
 
 export NOOGRAPH_VERSION;
+export ng_supported_profiles;
 export ng_egraph_new;
 export ng_egraph_find;
 export ng_egraph_add;

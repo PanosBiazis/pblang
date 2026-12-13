@@ -2513,6 +2513,46 @@ fn _emit_rol32_reg(code, dst_hw, k) {
     if rex != 64 { push(code, rex); }
     push(code, 193); push(code, 192 + _reg_lo(dst_hw)); push(code, k);
 }
+// Match 64-bit rotate left: `bit_or(bit_shl(x, K), bit_shr(x, 64-K))` (either arg order, 1 <= K <= 63).
+fn _match_rotl64(node) {
+    if not is_map(node) or node.kind != "call" or node.func.kind != "ident" or node.func.name != "bit_or" or len(node.args) != 2 { return nil; }
+    let o0 = _fold(node.args[0]); let o1 = _fold(node.args[1]);
+    if o0.kind != "call" or o1.kind != "call" or o0.func.kind != "ident" or o1.func.kind != "ident" or len(o0.args) != 2 or len(o1.args) != 2 { return nil; }
+    let shl_n = nil; let shr_n = nil;
+    if o0.func.name == "bit_shl" and o1.func.name == "bit_shr" { shl_n = o0; shr_n = o1; }
+    elif o0.func.name == "bit_shr" and o1.func.name == "bit_shl" { shr_n = o0; shl_n = o1; }
+    if shl_n == nil { return nil; }
+    let k_node = _fold(shl_n.args[1]); let r_node = _fold(shr_n.args[1]);
+    if k_node.kind != "number" or r_node.kind != "number" { return nil; }
+    let kv = parse_number(k_node.value); let rv = parse_number(r_node.value);
+    if kv < 1 or kv > 63 or kv + rv != 64 { return nil; }
+    let x1 = _fold(shl_n.args[0]);
+    let x2 = _fold(shr_n.args[0]);
+    if not _ast_eq_simple(x1, x2) { return nil; }
+    return map{ expr: x1, k: kv };
+}
+fn _emit_rol64_reg(code, dst_hw, k) {
+    push(code, _rex(1, 0, 0, _reg_ext(dst_hw)));
+    push(code, 193); push(code, 192 + _reg_lo(dst_hw)); push(code, k);
+}
+fn _expr_has_assign(node) {
+    if not is_map(node) { return false; }
+    let k = try node.kind catch nil;
+    if k == nil or k == "number" or k == "string" or k == "bool" or k == "nil" or k == "ident" { return false; }
+    if k == "assign" or k == "assign_to" or k == "fn_lit" or k == "try" or k == "throw" { return true; }
+    if k == "unary" { return _expr_has_assign(node.operand); }
+    if k == "binary" { return _expr_has_assign(node.left) or _expr_has_assign(node.right); }
+    if k == "call" {
+        if _expr_has_assign(node.func) { return true; }
+        let i = 0;
+        while i < len(node.args) {
+            if _expr_has_assign(node.args[i]) { return true; }
+            i = i + 1;
+        }
+        return false;
+    }
+    return true;
+}
 // True if `node` is `X * (X + 1)` or `(X + 1) * X` — always even for ALL signed 64-bit integers!
 fn _is_even_consec_prod(node) {
     if not is_map(node) or (try node.kind catch nil) != "binary" or node.op != "*" { return false; }
@@ -2763,6 +2803,15 @@ fn _ge_rax(node0, code, slots, calls) {
                     }
                     _ge_rax(rot.expr, code, slots, calls);
                     _emit_rol32_reg(code, 0, rot.k);
+                    return true;
+                }
+            }
+            // Hardware 64-bit rotate left (`rol rax, K`) for SipHash/ARX/crypto
+            if node.func.name == "bit_or" and not _ovf_state.on {
+                let rot64 = _match_rotl64(node);
+                if rot64 != nil {
+                    _ge_rax(rot64.expr, code, slots, calls);
+                    _emit_rol64_reg(code, 0, rot64.k);
                     return true;
                 }
             }
@@ -4171,7 +4220,9 @@ fn _try_emit_sys_or_ffi_call(node, code, slots, calls) {
        or (nm == "s4_parallel_for" and na == 5)
        or (nm == "s4_bytes_sobel3x3" and na == 3) or (nm == "s4_f64_layernorm_relu" and na == 5)
        or (nm == "s4_i64_groupby_sum" and na == 5) or (nm == "s4_i64_radix_sort32" and na == 3)
-       or (nm == "s4_bytes_find_u8" and na == 3) {
+       or (nm == "s4_bytes_find_u8" and na == 3)
+       or (nm == "s4_i64_min_add_row" and na == 4) or (nm == "s4_f64_rot2" and na == 5)
+       or (nm == "s4_f64_fir_conv" and na == 5) or (nm == "s4_bytes_adler32" and na == 2) {
         let ai = 0;
         while ai < na {
             _ge_rax(node.args[ai], code, slots, calls);
@@ -5159,18 +5210,35 @@ fn _emit_f64_to_xmm(node0, dst, code, slots, calls) {
             let a0 = _fold(node.args[0]);
             if a0.kind == "ident" {
                 let rx = _xmm_of(slots, a0.name);
-                if rx >= 0 { _emit_sse2_rr(code, 81, dst, rx); return true; }
+                if rx >= 0 {
+                    if rx != dst { _emit_xorpd_rr(code, dst, dst); }
+                    _emit_sse2_rr(code, 81, dst, rx);
+                    return true;
+                }
             }
             let sdisp = _local_stack_slot_disp(a0, slots);
-            if sdisp < 0 { _emit_sse2_rm_rbp(code, 81, dst, sdisp); return true; }
+            if sdisp < 0 {
+                _emit_xorpd_rr(code, dst, dst);
+                _emit_sse2_rm_rbp(code, 81, dst, sdisp);
+                return true;
+            }
             _emit_f64_to_xmm(a0, dst, code, slots, calls);
             _emit_sse2_rr(code, 81, dst, dst);
             return true;
         }
         let bopc = _f64_bin_opc(nm);
         if bopc != 0 and na == 2 {
-            _emit_f64_to_xmm(node.args[0], dst, code, slots, calls);
-            _emit_f64_rhs_apply(bopc, node.args[1], dst, code, slots, calls);
+            let fa0 = _fold(node.args[0]);
+            let fa1 = _fold(node.args[1]);
+            if (bopc == 88 or bopc == 89) and fa1.kind != "ident" and not _expr_has_assign(fa1)
+               and (fa0.kind == "ident" or _const_f64_eval(fa0) != nil)
+               and (_has_non_f64_call(fa1) or (fa1.kind == "call" and _const_f64_eval(fa1) == nil)) {
+                _emit_f64_to_xmm(fa1, dst, code, slots, calls);
+                _emit_f64_rhs_apply(bopc, fa0, dst, code, slots, calls);
+                return true;
+            }
+            _emit_f64_to_xmm(fa0, dst, code, slots, calls);
+            _emit_f64_rhs_apply(bopc, fa1, dst, code, slots, calls);
             return true;
         }
         if nm == "f64_fma" and na == 3 {
@@ -5348,6 +5416,23 @@ fn _try_emit_f64_store(code, slots, calls, name, valnode) {
                     }
                     if m0.kind == "ident" and m0.name == name and not _expr_refs_ident(m1, name) {
                         _emit_f64_rhs_apply(89, m1, xr, code, slots, calls);
+                        _emit_f64_rhs_apply(bopc, a1, xr, code, slots, calls);
+                        return true;
+                    }
+                }
+                // Bit-exact IEEE-754 left-to-right chained accumulate: `v = f64_add/sub(f64_add/sub(v, e1), e2)`
+                if (bopc == 88 or bopc == 92) and a0.kind == "call" and a0.func.kind == "ident" and len(a0.args) == 2
+                   and (a0.func.name == "f64_add" or a0.func.name == "f64_sub")
+                   and not _expr_refs_ident(a1, name) and not _has_non_f64_call(a0) and not _has_non_f64_call(a1) {
+                    let iopc = _f64_bin_opc(a0.func.name);
+                    let c0 = _fold(a0.args[0]); let c1 = _fold(a0.args[1]);
+                    if c0.kind == "ident" and c0.name == name and not _expr_refs_ident(c1, name) {
+                        _emit_f64_rhs_apply(iopc, c1, xr, code, slots, calls);
+                        _emit_f64_rhs_apply(bopc, a1, xr, code, slots, calls);
+                        return true;
+                    }
+                    if iopc == 88 and c1.kind == "ident" and c1.name == name and not _expr_refs_ident(c0, name) {
+                        _emit_f64_rhs_apply(88, c0, xr, code, slots, calls);
                         _emit_f64_rhs_apply(bopc, a1, xr, code, slots, calls);
                         return true;
                     }
@@ -5581,6 +5666,14 @@ fn _try_emit_reg_bitop_rhs(code, slots, calls, dst_hw, bopc, rhs0) {
             push(code, _rex(1, _reg_ext(rhw), 0, dext)); push(code, bopc); push(code, 192 + _reg_lo(rhw) * 8 + dlo);
             return true;
         }
+        let sdisp = _local_stack_slot_disp(rhs, slots);
+        if sdisp < 0 {
+            let rm_opc = 51; // xor r64, [rbp+disp]
+            if bopc == 33 { rm_opc = 35; } // and
+            elif bopc == 9 { rm_opc = 11; } // or
+            push(code, _rex(1, dext, 0, 0)); push(code, rm_opc); _emit_disp_rbp_modrm(code, dlo, sdisp);
+            return true;
+        }
     }
     if rhs.kind == "number" {
         let rv = parse_number(rhs.value);
@@ -5590,12 +5683,21 @@ fn _try_emit_reg_bitop_rhs(code, slots, calls, dst_hw, bopc, rhs0) {
             push(code, _rex(1, _reg_ext(chw), 0, dext)); push(code, bopc); push(code, 192 + _reg_lo(chw) * 8 + dlo);
             return true;
         }
+        let ext_op = 240; // xor (/6)
+        if bopc == 33 { ext_op = 224; } // and (/4)
+        elif bopc == 9 { ext_op = 200; } // or (/1)
         if rv >= 0 - 128 and rv <= 127 {
-            let ext_op = 240; // xor (/6)
-            if bopc == 33 { ext_op = 224; } // and (/4)
-            elif bopc == 9 { ext_op = 200; } // or (/1)
             let b = rv; if b < 0 { b = b + 256; }
             push(code, _rex(1, 0, 0, dext)); push(code, 131); push(code, ext_op + dlo); push(code, b);
+            return true;
+        }
+        if bopc == 33 and rv >= 0 and rv < 4294967296 {
+            if dext == 1 { push(code, 65); }
+            push(code, 129); push(code, 224 + dlo); _elf.le(code, rv, 4); // and r<dst>d, imm32 (zero-extends to 64b!)
+            return true;
+        }
+        if rv >= 0 - 2147483648 and rv <= 2147483647 {
+            push(code, _rex(1, 0, 0, dext)); push(code, 129); push(code, ext_op + dlo); _elf.le(code, rv, 4);
             return true;
         }
     }
@@ -5608,6 +5710,25 @@ fn _try_emit_reg_bitop_rhs(code, slots, calls, dst_hw, bopc, rhs0) {
             push(code, _rex(1, 0, 0, dext)); push(code, bopc); push(code, 192 + dlo);        // xor/and/or r<dst>, rax
             return true;
         }
+    }
+    return false;
+}
+fn _is_pure_int_rhs(node0, slots) {
+    let n = _fold(node0);
+    if not is_map(n) { return false; }
+    let k = try n.kind catch nil;
+    if k == "number" { return true; }
+    if k == "unary" and n.op == "-" { return _is_pure_int_rhs(n.operand, slots); }
+    if k == "binary" {
+        if n.op == "-" or n.op == "*" or n.op == "/" or n.op == "%" { return true; }
+        if n.op == "+" { return not _is_str(n.left, slots) and not _is_str(n.right, slots) and (_is_pure_int_rhs(n.left, slots) or _is_pure_int_rhs(n.right, slots)); }
+        return false;
+    }
+    if k == "call" and (try n.func.kind catch nil) == "ident" {
+        let nm = n.func.name;
+        return nm == "bit_and" or nm == "bit_or" or nm == "bit_xor" or nm == "bit_shl" or nm == "bit_shr" or nm == "bit_not"
+            or nm == "s4_bytes_get" or nm == "s4_i64_get" or nm == "s4_i64_popcnt" or nm == "s4_i64_ctz" or nm == "s4_i64_clz"
+            or nm == "f64_to_i64" or nm == "len";
     }
     return false;
 }
@@ -5651,7 +5772,35 @@ fn _try_inplace_assign(code, slots, calls, name, value, allow_expr) {
     if ri < 0 { return false; }                      // target must live in a register
     let hw = _reg_hw(ri);
     let v = _fold(value);
-    // 1-instruction 32-bit rotate (`rol r32, K`) & 32-bit modular add/sub (`add/sub r32, r32`) — auto zero-extends to 64b!
+    // 1-instruction 64-bit rotate (`rol r64, K`) for SipHash / 64-bit ARX!
+    if v.kind == "call" and v.func.kind == "ident" and v.func.name == "bit_or" and len(v.args) == 2 {
+        let rot64 = _match_rotl64(v);
+        if rot64 != nil {
+            if rot64.expr.kind == "ident" and rot64.expr.name == name {
+                _emit_rol64_reg(code, hw, rot64.k);                                                // rol r_d, K (1 insn!)
+                return true;
+            }
+            if rot64.expr.kind == "ident" and not _is_cap_or_boxed(rot64.expr.name, slots) {
+                let sri64 = _reg_of(slots, rot64.expr.name);
+                if sri64 >= 0 {
+                    _emit_mov_gpr_reg(code, hw, sri64);
+                    _emit_rol64_reg(code, hw, rot64.k);
+                    return true;
+                }
+            }
+            if rot64.expr.kind == "call" and rot64.expr.func.kind == "ident" and rot64.expr.func.name == "bit_xor" and len(rot64.expr.args) == 2 {
+                let xa0 = _fold(rot64.expr.args[0]); let xa1 = _fold(rot64.expr.args[1]);
+                let xrhs = nil;
+                if xa0.kind == "ident" and xa0.name == name { xrhs = xa1; }
+                elif xa1.kind == "ident" and xa1.name == name { xrhs = xa0; }
+                if xrhs != nil and _try_emit_reg_bitop_rhs(code, slots, calls, hw, 49, xrhs) {
+                    _emit_rol64_reg(code, hw, rot64.k);
+                    return true;
+                }
+            }
+        }
+    }
+    // 1-instruction 32-bit rotate (`rol r32, K`) & 32-bit modular add/sub (`add/sub r32, r32/[rbp+disp]`) — auto zero-extends to 64b!
     if v.kind == "call" and v.func.kind == "ident" and v.func.name == "bit_and" and len(v.args) == 2 {
         let rot = _match_rotl32(v);
         if rot != nil {
@@ -5700,6 +5849,13 @@ fn _try_inplace_assign(code, slots, calls, name, value, allow_expr) {
                             let rri32 = _reg_of(slots, rhs32.name);
                             if rri32 >= 0 {
                                 _emit_addsub32_rr(code, if is_sub32 { 41 } else { 1 }, hw, _reg_hw(rri32)); // add/sub r_a_32, r_b_32 (1 insn, zero-extends!)
+                                return true;
+                            }
+                            let sdisp32 = _local_stack_slot_disp(rhs32, slots);
+                            if sdisp32 < 0 {
+                                if _reg_ext(hw) == 1 { push(code, 68); } // REX.R
+                                push(code, if is_sub32 { 43 } else { 3 }); // add/sub r_a_32, dword [rbp+disp]
+                                _emit_disp_rbp_modrm(code, _reg_lo(hw), sdisp32);
                                 return true;
                             }
                         }
@@ -5782,7 +5938,7 @@ fn _try_inplace_assign(code, slots, calls, name, value, allow_expr) {
             if _try_emit_reg_mul_inplace(code, slots, hw, v.left) { return true; }
         }
     }
-    // In-place `h = h ^ B` / `h = h & B` / `h = h | B` (including `s4_bytes_get(buf, i)`!)
+    // In-place `h = h ^ B` / `h = h & B` / `h = h | B` (including `s4_bytes_get(buf, i)`, stack slots, imm32, & general rhs!)
     if v.kind == "call" and v.func.kind == "ident" and (v.func.name == "bit_xor" or v.func.name == "bit_and" or v.func.name == "bit_or") and len(v.args) == 2 {
         let bopc = 49;
         if v.func.name == "bit_and" { bopc = 33; }
@@ -5790,8 +5946,18 @@ fn _try_inplace_assign(code, slots, calls, name, value, allow_expr) {
         let ba0 = _fold(v.args[0]); let ba1 = _fold(v.args[1]);
         if ba0.kind == "ident" and ba0.name == name {
             if _try_emit_reg_bitop_rhs(code, slots, calls, hw, bopc, ba1) { return true; }
+            if not _expr_has_assign(ba1) {
+                _ge_rax(ba1, code, slots, calls);
+                push(code, _rex(1, 0, 0, _reg_ext(hw))); push(code, bopc); push(code, 192 + _reg_lo(hw));
+                return true;
+            }
         } elif ba1.kind == "ident" and ba1.name == name {
             if _try_emit_reg_bitop_rhs(code, slots, calls, hw, bopc, ba0) { return true; }
+            if not _expr_has_assign(ba0) {
+                _ge_rax(ba0, code, slots, calls);
+                push(code, _rex(1, 0, 0, _reg_ext(hw))); push(code, bopc); push(code, 192 + _reg_lo(hw));
+                return true;
+            }
         }
     }
     let sc = _match_reg_scale_const(v, slots);
@@ -5800,16 +5966,37 @@ fn _try_inplace_assign(code, slots, calls, name, value, allow_expr) {
         return true;
     }
     if v.kind != "binary" or (v.op != "+" and v.op != "-") { return false; }
+    let is_str_add = (v.op == "+") and (_is_str(v.left, slots) or _is_str(v.right, slots));
+    // Chained in-place pure-int accumulate: `acc = (acc ± expr1) ± imm32` (e.g. Deforestation `acc = acc + x * 3 + 1`!)
+    if not is_str_add and v.right.kind == "number" and v.left.kind == "binary" and (v.left.op == "+" or v.left.op == "-")
+       and v.left.left.kind == "ident" and v.left.left.name == name
+       and not _expr_has_assign(v.left.right) and (v.left.op == "-" or _is_pure_int_rhs(v.left.right, slots)) {
+        let c2 = parse_number(v.right.value);
+        if v.op == "-" { c2 = 0 - c2; }
+        if c2 >= 0 - 2147483648 and c2 <= 2147483647 {
+            _ge_rax(v.left.right, code, slots, calls);
+            _emit_reg_rax(code, ri, v.left.op);
+            if c2 != 0 { _emit_add_reg_imm(code, ri, c2); }
+            return true;
+        }
+    }
     if v.left.kind == "ident" and v.left.name == name {
-        if v.right.kind == "ident" and not _is_cap_or_boxed(v.right.name, slots) {
+        if v.right.kind == "ident" and not _is_cap_or_boxed(v.right.name, slots) and not is_str_add {
             let rri = _reg_of(slots, v.right.name);
             if rri >= 0 {
                 _emit_reg_reg(code, ri, rri, v.op);  // add/sub r<ri>, r<rri> (1 insn!)
                 return true;
             }
+            let sdisp64 = _local_stack_slot_disp(v.right, slots);
+            if sdisp64 < 0 {
+                push(code, _rex(1, _reg_ext(hw), 0, 0));
+                push(code, if v.op == "+" { 3 } else { 43 }); // add/sub r<ri>, qword [rbp+disp]
+                _emit_disp_rbp_modrm(code, _reg_lo(hw), sdisp64);
+                return true;
+            }
         }
         if v.right.kind != "number" {
-            if not allow_expr { return false; }
+            if not allow_expr and (is_str_add or _expr_has_assign(v.right) or (v.op == "+" and not _is_pure_int_rhs(v.right, slots))) { return false; }
             _ge_rax(v.right, code, slots, calls);
             _emit_reg_rax(code, ri, v.op);
             return true;
@@ -5819,7 +6006,7 @@ fn _try_inplace_assign(code, slots, calls, name, value, allow_expr) {
         if v.op == "-" { c = 0 - c; }
         _emit_add_reg_imm(code, ri, c); return true;
     }
-    if v.op == "+" and v.right.kind == "ident" and v.right.name == name and v.left.kind == "ident" and not _is_cap_or_boxed(v.left.name, slots) {
+    if v.op == "+" and not is_str_add and v.right.kind == "ident" and v.right.name == name and v.left.kind == "ident" and not _is_cap_or_boxed(v.left.name, slots) {
         let lri = _reg_of(slots, v.left.name);
         if lri >= 0 {
             _emit_reg_reg(code, ri, lri, "+");       // add r<ri>, r<lri> (1 insn!)
@@ -6375,6 +6562,8 @@ fn _is_callee5_safe_builtin(nm) {
         or nm == "s4_f64_transpose" or nm == "s4_f64_matvec" or nm == "s4_f64_stencil5" or nm == "s4_f64_fft_stage"
         or nm == "s4_bytes_count" or nm == "s4_bytes_xor" or nm == "s4_bytes_fill" or nm == "s4_bytes_fill_linear"
         or nm == "s4_bytes_fill_lut4" or nm == "s4_bytes_crc32_ieee" or nm == "s4_bytes_crc32c"
+        or nm == "s4_bytes_find_u8" or nm == "s4_i64_radix_sort32"
+        or nm == "s4_i64_min_add_row" or nm == "s4_f64_rot2" or nm == "s4_f64_fir_conv" or nm == "s4_bytes_adler32"
         or nm == "s4_nproc" or nm == "s4_parallel_gemm" or nm == "s4_parallel_for";
 }
 fn _gpr_scan_expr(node, fnname, st) {
@@ -6576,7 +6765,9 @@ fn _is_builtin_callee(nm) {
         or nm == "s4_i64_alloc" or nm == "s4_i64_get" or nm == "s4_i64_set" or nm == "s4_i64_popcnt" or nm == "s4_i64_ctz" or nm == "s4_i64_clz"
         or nm == "s4_f64_alloc" or nm == "s4_f64_get" or nm == "s4_f64_set"
         or nm == "s4_f64_dot" or nm == "s4_f64_sum" or nm == "s4_f64_axpy" or nm == "s4_f64_gemm" or nm == "s4_f64_transpose" or nm == "s4_f64_matvec"
-        or nm == "s4_f64_stencil5" or nm == "s4_f64_fft_stage"
+        or nm == "s4_f64_stencil5" or nm == "s4_f64_fft_stage" or nm == "s4_f64_layernorm_relu"
+        or nm == "s4_bytes_sobel3x3" or nm == "s4_bytes_find_u8" or nm == "s4_i64_groupby_sum" or nm == "s4_i64_radix_sort32"
+        or nm == "s4_i64_min_add_row" or nm == "s4_f64_rot2" or nm == "s4_f64_fir_conv" or nm == "s4_bytes_adler32"
         or nm == "s4_nproc" or nm == "s4_parallel_gemm" or nm == "s4_parallel_for";
 }
 fn _closure_skip_set(slots) {
@@ -7556,6 +7747,117 @@ fn _emit_cmov_val_hw(expr0, scratch_hw, avoid_hw, code, slots, calls, even_var, 
     if scratch_hw == 11 { push(code, 73); push(code, 137); push(code, 195); }                // mov r11, rax
     return scratch_hw;
 }
+fn _f64_assign_or_let_stmt(s) {
+    if not is_map(s) { return nil; }
+    let k = try s.kind catch nil;
+    if k == "let" or k == "const" {
+        let v = try s.value catch nil;
+        if v != nil { return map{ name: s.name, value: v, is_let: true }; }
+    }
+    if k == "assign" { return map{ name: s.name, value: s.value, is_let: false }; }
+    if k == "expr_stmt" {
+        let e = try s.expr catch nil;
+        if is_map(e) and (try e.kind catch nil) == "assign" { return map{ name: e.name, value: e.value, is_let: false }; }
+    }
+    return nil;
+}
+fn _is_pure_f64_select_expr(node0, depth) {
+    if depth > 6 or not is_map(node0) { return false; }
+    let n = _fold(node0);
+    let k = try n.kind catch nil;
+    if k == "ident" { return true; }
+    if k == "call" and (try n.func.kind catch nil) == "ident" {
+        if _const_f64_eval(n) != nil { return true; }
+        let nm = n.func.name;
+        let na = len(n.args);
+        if nm == "f64_from_i64" and na == 1 {
+            let a0 = _fold(n.args[0]);
+            return a0.kind == "number" or a0.kind == "ident";
+        }
+        if (nm == "f64_add" or nm == "f64_sub" or nm == "f64_mul"
+            or nm == "f64_min" or nm == "f64_max") and na == 2 {
+            return _is_pure_f64_select_expr(n.args[0], depth + 1) and _is_pure_f64_select_expr(n.args[1], depth + 1);
+        }
+        if nm == "f64_fma" and na == 3 {
+            return _is_pure_f64_select_expr(n.args[0], depth + 1) and _is_pure_f64_select_expr(n.args[1], depth + 1)
+                and _is_pure_f64_select_expr(n.args[2], depth + 1);
+        }
+        if (nm == "f64_neg" or nm == "f64_abs") and na == 1 {
+            return _is_pure_f64_select_expr(n.args[0], depth + 1);
+        }
+    }
+    return false;
+}
+// Eliminate unpredictable FP64 branches (Black-Scholes `if f64_lt(x, 0) { r = e1; } else { r = e2; }`,
+// Ray-Sphere `if f64_gt(disc, 0) { hit = f64_sqrt(disc); } else { hit = one; }`, Kalman/Simpson clamps)
+// via branchless SSE2 `cmpsd + andpd + andnpd + orpd` — bit-exact including -0.0, +/-Inf, and NaN!
+fn _try_emit_f64_select_if(node, code, slots, calls) {
+    if _ovf_state.on { return false; }
+    let elifs = try node.elifs catch nil;
+    if elifs != nil and len(elifs) > 0 { return false; }
+    let cond = _fold(node.cond);
+    if cond.kind != "call" or (try cond.func.kind catch nil) != "ident" or len(cond.args) != 2 { return false; }
+    let cnm = cond.func.name;
+    let imm8 = 0 - 1;
+    let lhs = cond.args[0]; let rhs = cond.args[1];
+    if cnm == "f64_eq" { imm8 = 0; }
+    elif cnm == "f64_lt" { imm8 = 1; }
+    elif cnm == "f64_le" { imm8 = 2; }
+    elif cnm == "f64_gt" { imm8 = 1; lhs = cond.args[1]; rhs = cond.args[0]; }
+    elif cnm == "f64_ge" { imm8 = 2; lhs = cond.args[1]; rhs = cond.args[0]; }
+    if imm8 < 0 { return false; }
+    if not _is_pure_f64_select_expr(lhs, 0) or not _is_pure_f64_select_expr(rhs, 0) { return false; }
+    let tb = _stmts_of2(node.then);
+    if len(tb) != 1 { return false; }
+    let ta = _f64_assign_or_let_stmt(tb[0]);
+    if ta == nil { return false; }
+    let rname = ta.name;
+    if _is_cap_or_boxed(rname, slots) { return false; }
+    let sv = try slots.strvars catch nil;
+    if sv != nil and map_has(sv, rname) { return false; }
+    let xr = _xmm_of(slots, rname);
+    let ri = _reg_of(slots, rname);
+    let g = try slots.globals catch nil;
+    if g != nil and map_has(g, rname) and not map_has(slots.names, rname) and xr < 0 and ri < 0 { return false; }
+    let e1 = ta.value;
+    let e2 = nil;
+    let els = try node.else catch nil;
+    if els == nil {
+        if ta.is_let { return false; }
+        if xr < 0 and ri < 0 and not map_has(slots.names, rname) { return false; }
+        e2 = map{ kind: "ident", name: rname };
+    } else {
+        let eb = _stmts_of2(els);
+        if len(eb) != 1 { return false; }
+        let ea = _f64_assign_or_let_stmt(eb[0]);
+        if ea == nil or ea.name != rname { return false; }
+        e2 = ea.value;
+    }
+    if not _is_pure_f64_select_expr(e1, 0) or not _is_pure_f64_select_expr(e2, 0) { return false; }
+    if _expr_ast_size(e1) > 24 or _expr_ast_size(e2) > 24 { return false; }
+    // Ensure at least target or values are genuinely FP64 (avoid matching untyped integer/string vars).
+    if xr < 0 and not _is_f64_value_call(_fold(e1)) and not _is_f64_value_call(_fold(e2)) {
+        let e1f = _fold(e1); let e2f = _fold(e2);
+        let e1_x = e1f.kind == "ident" and _xmm_of(slots, e1f.name) >= 0;
+        let e2_x = e2f.kind == "ident" and _xmm_of(slots, e2f.name) >= 0;
+        if not e1_x and not e2_x { return false; }
+    }
+    // Evaluate e1 -> xmm0, e2 -> xmm1, lhs -> xmm2, rhs -> xmm3 (strictly non-clobbering!)
+    _emit_f64_to_xmm(e1, 0, code, slots, calls);
+    _emit_f64_to_xmm(e2, 1, code, slots, calls);
+    _emit_f64_to_xmm(lhs, 2, code, slots, calls);
+    _emit_f64_to_xmm(rhs, 3, code, slots, calls);
+    push(code, 242); push(code, 15); push(code, 194); push(code, 211); push(code, imm8);     // cmpsd  xmm2, xmm3, imm8
+    push(code, 102); push(code, 15); push(code, 84); push(code, 194);                        // andpd  xmm0, xmm2
+    push(code, 102); push(code, 15); push(code, 85); push(code, 209);                        // andnpd xmm2, xmm1
+    push(code, 102); push(code, 15); push(code, 86); push(code, 194);                        // orpd   xmm0, xmm2
+    if xr >= 0 { _emit_movapd_rr(code, xr, 0); }
+    elif ri >= 0 { _emit_movq_r12plus_xmm(code, ri, 0); }
+    else { let sidx = _slot_of(slots, rname); _emit_movsd_rbp_xmm(code, _slot_disp(sidx), 0); }
+    let rgs = try slots.ranges catch nil;
+    if rgs != nil and map_has(rgs, rname) { map_remove(rgs, rname); }
+    return true;
+}
 // Eliminate unpredictable branches (Binary Search `if arr[mid] < key { lo = mid + 1; } else { hi = mid; }`,
 // Collatz `if (n % 2) == 0 { n = n / 2; } else { n = n * 3 + 1; }`, Levenshtein `if c1 == s2[j-1] { cost = 0; }`,
 // min/max/clamp & Dijkstra argmin `if du < best_d { best_d = du; best_u = u; }`) via branchless `cmov<cc>`!
@@ -8221,6 +8523,40 @@ fn _gsr(node, code, slots, calls, in_fn) {
                         }
                     }
                 }
+                // Direct GPR lowering for `let x = bit_and(src * C1 + C2, mask)` (Deforestation / hash — zero rax bounce!)
+                if fv.kind == "call" and fv.func.kind == "ident" and fv.func.name == "bit_and" and len(fv.args) == 2 {
+                    let ma0 = _fold(fv.args[0]); let ma1 = _fold(fv.args[1]);
+                    let m_num = nil; let m_expr = nil;
+                    if ma1.kind == "number" { m_num = ma1; m_expr = ma0; }
+                    elif ma0.kind == "number" { m_num = ma0; m_expr = ma1; }
+                    if m_num != nil and m_expr != nil {
+                        let mv = parse_number(m_num.value);
+                        if mv >= 0 and mv <= 2147483647 and m_expr.kind == "binary" and (m_expr.op == "+" or m_expr.op == "-") and m_expr.right.kind == "number" {
+                            let cv = parse_number(m_expr.right.value);
+                            if m_expr.op == "-" { cv = 0 - cv; }
+                            let prod = _fold(m_expr.left);
+                            if cv >= 0 - 2147483648 and cv <= 2147483647 and prod.kind == "binary" and prod.op == "*" {
+                                let sid = nil; let av = 0;
+                                if prod.left.kind == "ident" and prod.right.kind == "number" { sid = prod.left; av = parse_number(prod.right.value); }
+                                elif prod.right.kind == "ident" and prod.left.kind == "number" { sid = prod.right; av = parse_number(prod.left.value); }
+                                if sid != nil and not _is_cap_or_boxed(sid.name, slots) and av >= 0 - 2147483648 and av <= 2147483647 {
+                                    let sri_m = _reg_of(slots, sid.name);
+                                    if sri_m >= 0 {
+                                        let shw_m = _reg_hw(sri_m);
+                                        push(code, _rex(1, lext, 0, _reg_ext(shw_m))); push(code, 105);
+                                        push(code, 192 + llo * 8 + _reg_lo(shw_m)); _elf.le(code, av, 4); // imul r_dst, r_src, C1
+                                        if cv != 0 { _emit_add_reg_imm(code, lri, cv); }                 // add  r_dst, C2
+                                        if lext == 1 { push(code, 65); }
+                                        if mv <= 127 { push(code, 131); push(code, 224 + llo); push(code, mv); }
+                                        else { push(code, 129); push(code, 224 + llo); _elf.le(code, mv, 4); } // and r_dst_32, mask
+                                        _range_store(slots, node.name, value_range);
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let sc = _match_reg_scale_const(fv, slots);
                 if sc != nil {
                     _emit_lea_scale_reg_dst(code, true, lri, sc.sri, sc.sb, sc.disp);
@@ -8378,6 +8714,7 @@ fn _gsr(node, code, slots, calls, in_fn) {
     if k == "if" {
         if _try_emit_if_break(node, code, slots, calls) { return true; }
         if _try_emit_branchless_inc_if(node, code, slots, calls) { return true; }
+        if _try_emit_f64_select_if(node, code, slots, calls) { return true; }
         if _try_emit_cmov_if(node, code, slots, calls) { return true; }
         let outer_ranges = _range_copy(try slots.ranges catch map{});
         let arms = [ map{ cond: node.cond, body: _stmts_of2(node.then) } ];
@@ -9888,9 +10225,17 @@ fn _emit_prefetcht0_disp32(code, base_hw, disp32) {
 }
 
 // Runtime CPUID(1) [OSXSAVE+AVX+FMA] + XGETBV(0) [XMM+YMM] + CPUID(7,0) [AVX2] detector.
+// Cached process-wide in RW `_GBASE` slot `avx2_cache_addr` (0=unknown, 1=false, 2=true) — 0 RWX pages (W^X strict)!
 // Returns eax = 1 if AVX2+FMA is safe to execute, else 0. Preserves rbx, rdi, rsi, r8..r15!
-fn _emit_rt_has_avx2_fma(code) {
+fn _emit_rt_has_avx2_fma(code, avx2_cache_addr) {
     let off = len(code);
+    push(code, 72); push(code, 185); _elf.le(code, avx2_cache_addr, 8);      // movabs rcx, avx2_cache_addr
+    push(code, 139); push(code, 1);                                          // mov eax, [rcx]
+    push(code, 133); push(code, 192);                                        // test eax, eax
+    push(code, 116); let jprobe = len(code); push(code, 0);                  // jz .probe (first call only!)
+    push(code, 255); push(code, 200);                                        // dec eax (1->0, 2->1)
+    push(code, 195);                                                         // ret (~1 cycle fast path!)
+    code[jprobe] = len(code) - (jprobe + 1);
     push(code, 83);                                                          // push rbx
     push(code, 184); _elf.le(code, 1, 4);                                    // mov eax, 1
     push(code, 15); push(code, 162);                                         // cpuid
@@ -9908,6 +10253,8 @@ fn _emit_rt_has_avx2_fma(code) {
     push(code, 247); push(code, 195); _elf.le(code, 32, 4);                  // test ebx, 0x20 (AVX2)
     push(code, 15); push(code, 132); let jno3 = len(code); _elf.le(code, 0, 4); // jz .no
     push(code, 91);                                                          // pop rbx
+    push(code, 72); push(code, 185); _elf.le(code, avx2_cache_addr, 8);      // movabs rcx, avx2_cache_addr
+    push(code, 199); push(code, 1); _elf.le(code, 2, 4);                     // mov dword [rcx], 2
     push(code, 184); _elf.le(code, 1, 4);                                    // mov eax, 1
     push(code, 195);                                                         // ret
     let no_off = len(code);
@@ -9915,6 +10262,36 @@ fn _emit_rt_has_avx2_fma(code) {
     _patch32(code, jno2, no_off - (jno2 + 4));
     _patch32(code, jno3, no_off - (jno3 + 4));
     push(code, 91);                                                          // pop rbx
+    push(code, 72); push(code, 185); _elf.le(code, avx2_cache_addr, 8);      // movabs rcx, avx2_cache_addr
+    push(code, 199); push(code, 1); _elf.le(code, 1, 4);                     // mov dword [rcx], 1
+    push(code, 49); push(code, 192);                                         // xor eax, eax
+    push(code, 195);                                                         // ret
+    return off;
+}
+
+// Runtime CPUID(1).ECX[20] (SSE4.2) detector cached process-wide in RW `_GBASE` slot `sse42_cache_addr` (0=unknown, 1=false, 2=true).
+// Returns eax = 1 if SSE4.2 is safe to execute, else 0. Preserves rbx, rdi, rsi, r8..r15!
+fn _emit_rt_has_sse42(code, sse42_cache_addr) {
+    let off = len(code);
+    push(code, 72); push(code, 185); _elf.le(code, sse42_cache_addr, 8);     // movabs rcx, sse42_cache_addr
+    push(code, 139); push(code, 1);                                          // mov eax, [rcx]
+    push(code, 133); push(code, 192);                                        // test eax, eax
+    push(code, 116); let jprobe = len(code); push(code, 0);                  // jz .probe
+    push(code, 255); push(code, 200);                                        // dec eax (1->0, 2->1)
+    push(code, 195);                                                         // ret
+    code[jprobe] = len(code) - (jprobe + 1);
+    push(code, 83);                                                          // push rbx
+    push(code, 184); _elf.le(code, 1, 4);                                    // mov eax, 1
+    push(code, 15); push(code, 162);                                         // cpuid
+    push(code, 91);                                                          // pop rbx
+    push(code, 72); push(code, 186); _elf.le(code, sse42_cache_addr, 8);     // movabs rdx, sse42_cache_addr
+    push(code, 247); push(code, 193); _elf.le(code, 1048576, 4);             // test ecx, 0x00100000 (SSE4.2 bit 20)
+    push(code, 15); push(code, 132); let jno = len(code); _elf.le(code, 0, 4); // jz .no
+    push(code, 199); push(code, 2); _elf.le(code, 2, 4);                     // mov dword [rdx], 2
+    push(code, 184); _elf.le(code, 1, 4);                                    // mov eax, 1
+    push(code, 195);                                                         // ret
+    _patch32(code, jno, len(code) - (jno + 4));
+    push(code, 199); push(code, 2); _elf.le(code, 1, 4);                     // mov dword [rdx], 1
     push(code, 49); push(code, 192);                                         // xor eax, eax
     push(code, 195);                                                         // ret
     return off;
@@ -11247,13 +11624,11 @@ fn _emit_rt_s4_bytes_crc32_ieee(code, crc32_tbl_addr) {
 
 // s4_bytes_crc32c(rdi=ptr, rsi=n) -> rax (exact unsigned Castagnoli CRC-32C, poly 0x82F63B78).
 // Runtime CPUID(1).ECX[20] SSE4.2 guard -> 4x-unrolled hardware `crc32 rax, qword [rdi]` + clean scalar fallback!
-fn _emit_rt_s4_bytes_crc32c(code) {
+fn _emit_rt_s4_bytes_crc32c(code, calls) {
     let off = len(code);
-    push(code, 83);                                                          // push rbx
-    push(code, 184); _elf.le(code, 1, 4);                                    // mov eax, 1
-    push(code, 15); push(code, 162);                                         // cpuid
-    push(code, 91);                                                          // pop rbx
-    push(code, 247); push(code, 193); _elf.le(code, 1048576, 4);             // test ecx, 0x00100000 (SSE4.2 bit 20)
+    push(code, 232); let ca = len(code); _elf.le(code, 0, 4);
+    push(calls, map{ at: ca, name: "__pb_has_sse42" });
+    push(code, 133); push(code, 192);                                        // test eax, eax
     push(code, 15); push(code, 132); let jsc = len(code); _elf.le(code, 0, 4); // jz .scalar
     push(code, 184); _elf.le(code, 4294967295, 4);                           // mov eax, 0xFFFFFFFF
     let lp32 = len(code);
@@ -12586,7 +12961,8 @@ fn _emit_rt_s4_i64_radix_sort32(code) {
 }
 
 // 5. s4_bytes_find_u8(rdi=ptr, rsi=n, rdx=byte_val) -> rax (first matching index or -1).
-// 256-bit AVX2 (32 bytes/cycle: vpbroadcastb + vpcmpeqb + vpmovmskb + bsf) w/ CPUID+XGETBV guard & scalar tail/fallback!
+// 4x-unrolled 128B/iter 256-bit AVX2 (vpbroadcastb + 4x vpcmpeqb + vpor + vpmovmskb + exact first-hit bsf)
+// with 32B/iter tail, cached CPUID+XGETBV guard, & scalar fallback!
 fn _emit_rt_s4_bytes_find_u8(code, calls) {
     let off = len(code);
     push(code, 72); push(code, 133); push(code, 255);                        // test rdi, rdi
@@ -12594,7 +12970,7 @@ fn _emit_rt_s4_bytes_find_u8(code, calls) {
     push(code, 72); push(code, 133); push(code, 246);                        // test rsi, rsi
     push(code, 15); push(code, 142); let jnf1 = len(code); _elf.le(code, 0, 4);
     push(code, 73); push(code, 137); push(code, 248);                        // mov r8, rdi (save base ptr)
-    push(code, 82);                                                          // push rdx (save byte_val across cpuid)
+    push(code, 82);                                                          // push rdx (save byte_val across helper)
     push(code, 232); let ca = len(code); _elf.le(code, 0, 4);
     push(calls, map{ at: ca, name: "__pb_has_avx2_fma" });
     push(code, 90);                                                          // pop rdx
@@ -12602,6 +12978,29 @@ fn _emit_rt_s4_bytes_find_u8(code, calls) {
     push(code, 15); push(code, 132); let jsc = len(code); _elf.le(code, 0, 4);
     push(code, 197); push(code, 249); push(code, 110); push(code, 202);      // vmovd xmm1, edx
     push(code, 196); push(code, 226); push(code, 125); push(code, 120); push(code, 201); // vpbroadcastb ymm1, xmm1
+    // 4x unrolled 128B/iter AVX2 hot loop
+    let lp128 = len(code);
+    push(code, 72); push(code, 129); push(code, 254); _elf.le(code, 128, 4); // cmp rsi, 128
+    push(code, 15); push(code, 130); let jd128 = len(code); _elf.le(code, 0, 4); // jb .lp32
+    push(code, 197); push(code, 254); push(code, 111); push(code, 7);        // vmovdqu ymm0, [rdi]
+    push(code, 197); push(code, 254); push(code, 111); push(code, 87); push(code, 32);  // vmovdqu ymm2, [rdi+32]
+    push(code, 197); push(code, 254); push(code, 111); push(code, 95); push(code, 64);  // vmovdqu ymm3, [rdi+64]
+    push(code, 197); push(code, 254); push(code, 111); push(code, 103); push(code, 96); // vmovdqu ymm4, [rdi+96]
+    push(code, 197); push(code, 253); push(code, 116); push(code, 193);      // vpcmpeqb ymm0, ymm0, ymm1
+    push(code, 197); push(code, 237); push(code, 116); push(code, 209);      // vpcmpeqb ymm2, ymm2, ymm1
+    push(code, 197); push(code, 229); push(code, 116); push(code, 217);      // vpcmpeqb ymm3, ymm3, ymm1
+    push(code, 197); push(code, 221); push(code, 116); push(code, 225);      // vpcmpeqb ymm4, ymm4, ymm1
+    push(code, 197); push(code, 253); push(code, 235); push(code, 234);      // vpor ymm5, ymm0, ymm2
+    push(code, 197); push(code, 229); push(code, 235); push(code, 244);      // vpor ymm6, ymm3, ymm4
+    push(code, 197); push(code, 213); push(code, 235); push(code, 238);      // vpor ymm5, ymm5, ymm6
+    push(code, 197); push(code, 253); push(code, 215); push(code, 197);      // vpmovmskb eax, ymm5
+    push(code, 133); push(code, 192);                                        // test eax, eax
+    push(code, 15); push(code, 133); let jhit128 = len(code); _elf.le(code, 0, 4); // jnz .hit128
+    push(code, 72); push(code, 129); push(code, 199); _elf.le(code, 128, 4); // add rdi, 128
+    push(code, 72); push(code, 129); push(code, 238); _elf.le(code, 128, 4); // sub rsi, 128
+    push(code, 233); let jb128 = len(code); _elf.le(code, 0, 4); _patch32(code, jb128, lp128 - (jb128 + 4));
+    // 32B/iter AVX2 tail loop
+    _patch32(code, jd128, len(code) - (jd128 + 4));
     let lp32 = len(code);
     push(code, 72); push(code, 131); push(code, 254); push(code, 32);        // cmp rsi, 32
     push(code, 15); push(code, 130); let jd32 = len(code); _elf.le(code, 0, 4);
@@ -12629,8 +13028,31 @@ fn _emit_rt_s4_bytes_find_u8(code, calls) {
     push(code, 72); push(code, 137); push(code, 248);                        // mov rax, rdi
     push(code, 76); push(code, 41); push(code, 192);                         // sub rax, r8
     push(code, 195);
+    // .hit128: check ymm0, ymm2, ymm3, ymm4 in exact ascending offset order!
+    _patch32(code, jhit128, len(code) - (jhit128 + 4));
+    push(code, 197); push(code, 253); push(code, 215); push(code, 192);      // vpmovmskb eax, ymm0
+    push(code, 133); push(code, 192);                                        // test eax, eax
+    push(code, 15); push(code, 133); let jh0 = len(code); _elf.le(code, 0, 4);
+    push(code, 197); push(code, 253); push(code, 215); push(code, 194);      // vpmovmskb eax, ymm2
+    push(code, 133); push(code, 192);                                        // test eax, eax
+    push(code, 15); push(code, 132); let jchk3 = len(code); _elf.le(code, 0, 4);
+    push(code, 72); push(code, 131); push(code, 199); push(code, 32);        // add rdi, 32
+    push(code, 233); let jh2 = len(code); _elf.le(code, 0, 4);
+    _patch32(code, jchk3, len(code) - (jchk3 + 4));
+    push(code, 197); push(code, 253); push(code, 215); push(code, 195);      // vpmovmskb eax, ymm3
+    push(code, 133); push(code, 192);                                        // test eax, eax
+    push(code, 15); push(code, 132); let jchk4 = len(code); _elf.le(code, 0, 4);
+    push(code, 72); push(code, 131); push(code, 199); push(code, 64);        // add rdi, 64
+    push(code, 233); let jh3 = len(code); _elf.le(code, 0, 4);
+    _patch32(code, jchk4, len(code) - (jchk4 + 4));
+    push(code, 197); push(code, 253); push(code, 215); push(code, 196);      // vpmovmskb eax, ymm4
+    push(code, 72); push(code, 131); push(code, 199); push(code, 96);        // add rdi, 96
     // .found_avx:
-    _patch32(code, jhit, len(code) - (jhit + 4));
+    let favx = len(code);
+    _patch32(code, jhit, favx - (jhit + 4));
+    _patch32(code, jh0, favx - (jh0 + 4));
+    _patch32(code, jh2, favx - (jh2 + 4));
+    _patch32(code, jh3, favx - (jh3 + 4));
     push(code, 15); push(code, 188); push(code, 192);                        // bsf eax, eax (zero-extends to rax)
     push(code, 76); push(code, 41); push(code, 199);                         // sub rdi, r8
     push(code, 72); push(code, 1); push(code, 248);                          // add rax, rdi
@@ -12642,6 +13064,497 @@ fn _emit_rt_s4_bytes_find_u8(code, calls) {
     _patch32(code, jnf1, nf_off - (jnf1 + 4));
     _patch32(code, jnf2, nf_off - (jnf2 + 4));
     push(code, 72); push(code, 199); push(code, 192); push(code, 255); push(code, 255); push(code, 255); push(code, 255); // mov rax, -1
+    push(code, 195);
+    return off;
+}
+
+// ── v6.1.0 4 General Composable 0-Libc AVX2+FMA Hardware Primitives (Cached CPUID, CWE-Hardened, W^X Strict) ──
+
+// 1. s4_i64_min_add_row(rdi=dst_ptr, rsi=src_ptr, rdx=bias, rcx=n) -> rax (dst_ptr).
+// Computes dst[j] = min(dst[j], src[j] + bias) (signed i64) for 0 <= j < n.
+// 2x-unrolled 8x i64/iter AVX2 (vpbroadcastq + vpaddq + vpcmpgtq + vpblendvb) + branchless cmovl scalar tail/fallback.
+// Safe when dst == src; fails closed on NULL ptr, n <= 0, n >= 2^59 overflow, or partial overlap (0 < |dst-src| < n*8).
+// Preserves ALL callee-saved GPRs (rbx, rbp, r12..r15) and xmm8..xmm15!
+fn _emit_rt_s4_i64_min_add_row(code, calls) {
+    let off = len(code);
+    push(code, 72); push(code, 137); push(code, 248);                        // mov rax, rdi (return dst_ptr)
+    push(code, 72); push(code, 133); push(code, 255);                        // test rdi, rdi
+    push(code, 15); push(code, 132); let je0 = len(code); _elf.le(code, 0, 4);
+    push(code, 72); push(code, 133); push(code, 246);                        // test rsi, rsi
+    push(code, 15); push(code, 132); let je1 = len(code); _elf.le(code, 0, 4);
+    push(code, 72); push(code, 133); push(code, 201);                        // test rcx, rcx
+    push(code, 15); push(code, 142); let je2 = len(code); _elf.le(code, 0, 4);
+    push(code, 73); push(code, 137); push(code, 200);                        // mov r8, rcx
+    push(code, 73); push(code, 193); push(code, 232); push(code, 59);        // shr r8, 59 (n*8 overflow guard)
+    push(code, 77); push(code, 133); push(code, 192);                        // test r8, r8
+    push(code, 15); push(code, 133); let je3 = len(code); _elf.le(code, 0, 4);
+    push(code, 72); push(code, 57); push(code, 247);                         // cmp rdi, rsi (dst == src is safe!)
+    push(code, 15); push(code, 132); let jok = len(code); _elf.le(code, 0, 4);
+    push(code, 73); push(code, 137); push(code, 200);                        // mov r8, rcx
+    push(code, 73); push(code, 193); push(code, 224); push(code, 3);         // shl r8, 3 (byte_len = n * 8)
+    push(code, 73); push(code, 137); push(code, 249);                        // mov r9, rdi
+    push(code, 73); push(code, 41); push(code, 241);                         // sub r9, rsi
+    push(code, 115); push(code, 3);                                          // jae +3
+    push(code, 73); push(code, 247); push(code, 217);                        // neg r9 (|dst - src|)
+    push(code, 77); push(code, 57); push(code, 193);                         // cmp r9, r8
+    push(code, 15); push(code, 130); let je4 = len(code); _elf.le(code, 0, 4); // jb .early (partial overlap!)
+    _patch32(code, jok, len(code) - (jok + 4));
+    push(code, 87);                                                          // push rdi ([rsp+16] = dst0)
+    push(code, 82);                                                          // push rdx ([rsp+8] = bias)
+    push(code, 81);                                                          // push rcx (n, 16B stack aligned!)
+    push(code, 232); let ca = len(code); _elf.le(code, 0, 4);
+    push(calls, map{ at: ca, name: "__pb_has_avx2_fma" });
+    push(code, 89);                                                          // pop rcx (n)
+    push(code, 133); push(code, 192);                                        // test eax, eax
+    push(code, 15); push(code, 132); let jsc = len(code); _elf.le(code, 0, 4);
+    push(code, 196); push(code, 226); push(code, 125); push(code, 89); push(code, 28); push(code, 36); // vpbroadcastq ymm3, [rsp]
+    // 2x unrolled 8x i64/iter AVX2 loop
+    let lp8 = len(code);
+    push(code, 72); push(code, 131); push(code, 249); push(code, 8);         // cmp rcx, 8
+    push(code, 15); push(code, 130); let jd8 = len(code); _elf.le(code, 0, 4);
+    push(code, 197); push(code, 254); push(code, 111); push(code, 6);        // vmovdqu ymm0, [rsi]
+    push(code, 197); push(code, 254); push(code, 111); push(code, 102); push(code, 32); // vmovdqu ymm4, [rsi+32]
+    push(code, 197); push(code, 253); push(code, 212); push(code, 195);      // vpaddq ymm0, ymm0, ymm3
+    push(code, 197); push(code, 221); push(code, 212); push(code, 227);      // vpaddq ymm4, ymm4, ymm3
+    push(code, 197); push(code, 254); push(code, 111); push(code, 15);       // vmovdqu ymm1, [rdi]
+    push(code, 197); push(code, 254); push(code, 111); push(code, 111); push(code, 32); // vmovdqu ymm5, [rdi+32]
+    push(code, 196); push(code, 226); push(code, 117); push(code, 55); push(code, 208); // vpcmpgtq ymm2, ymm1, ymm0
+    push(code, 196); push(code, 226); push(code, 85); push(code, 55); push(code, 244);  // vpcmpgtq ymm6, ymm5, ymm4
+    push(code, 196); push(code, 227); push(code, 117); push(code, 76); push(code, 200); push(code, 32); // vpblendvb ymm1, ymm1, ymm0, ymm2
+    push(code, 196); push(code, 227); push(code, 85); push(code, 76); push(code, 236); push(code, 96);  // vpblendvb ymm5, ymm5, ymm4, ymm6
+    push(code, 197); push(code, 254); push(code, 127); push(code, 15);       // vmovdqu [rdi], ymm1
+    push(code, 197); push(code, 254); push(code, 127); push(code, 111); push(code, 32); // vmovdqu [rdi+32], ymm5
+    push(code, 72); push(code, 131); push(code, 199); push(code, 64);        // add rdi, 64
+    push(code, 72); push(code, 131); push(code, 198); push(code, 64);        // add rsi, 64
+    push(code, 72); push(code, 131); push(code, 233); push(code, 8);         // sub rcx, 8
+    push(code, 233); let jb8 = len(code); _elf.le(code, 0, 4); _patch32(code, jb8, lp8 - (jb8 + 4));
+    // 4x i64/iter tail
+    _patch32(code, jd8, len(code) - (jd8 + 4));
+    let lp4 = len(code);
+    push(code, 72); push(code, 131); push(code, 249); push(code, 4);         // cmp rcx, 4
+    push(code, 15); push(code, 130); let jd4 = len(code); _elf.le(code, 0, 4);
+    push(code, 197); push(code, 254); push(code, 111); push(code, 6);        // vmovdqu ymm0, [rsi]
+    push(code, 197); push(code, 253); push(code, 212); push(code, 195);      // vpaddq ymm0, ymm0, ymm3
+    push(code, 197); push(code, 254); push(code, 111); push(code, 15);       // vmovdqu ymm1, [rdi]
+    push(code, 196); push(code, 226); push(code, 117); push(code, 55); push(code, 208); // vpcmpgtq ymm2, ymm1, ymm0
+    push(code, 196); push(code, 227); push(code, 117); push(code, 76); push(code, 200); push(code, 32); // vpblendvb ymm1, ymm1, ymm0, ymm2
+    push(code, 197); push(code, 254); push(code, 127); push(code, 15);       // vmovdqu [rdi], ymm1
+    push(code, 72); push(code, 131); push(code, 199); push(code, 32);        // add rdi, 32
+    push(code, 72); push(code, 131); push(code, 198); push(code, 32);        // add rsi, 32
+    push(code, 72); push(code, 131); push(code, 233); push(code, 4);         // sub rcx, 4
+    push(code, 233); let jb4 = len(code); _elf.le(code, 0, 4); _patch32(code, jb4, lp4 - (jb4 + 4));
+    _patch32(code, jd4, len(code) - (jd4 + 4));
+    _avx_vzeroupper(code);
+    // .scalar (0..3 tail & non-AVX2 fallback, branchless cmovl):
+    _patch32(code, jsc, len(code) - (jsc + 4));
+    push(code, 72); push(code, 139); push(code, 20); push(code, 36);         // mov rdx, [rsp] (bias)
+    let scl = len(code);
+    push(code, 72); push(code, 133); push(code, 201);                        // test rcx, rcx
+    push(code, 15); push(code, 142); let jscd = len(code); _elf.le(code, 0, 4);
+    push(code, 72); push(code, 139); push(code, 6);                          // mov rax, [rsi]
+    push(code, 72); push(code, 1); push(code, 208);                          // add rax, rdx
+    push(code, 76); push(code, 139); push(code, 7);                          // mov r8, [rdi]
+    push(code, 76); push(code, 57); push(code, 192);                         // cmp rax, r8
+    push(code, 76); push(code, 15); push(code, 76); push(code, 192);         // cmovl r8, rax
+    push(code, 76); push(code, 137); push(code, 7);                          // mov [rdi], r8
+    push(code, 72); push(code, 131); push(code, 199); push(code, 8);         // add rdi, 8
+    push(code, 72); push(code, 131); push(code, 198); push(code, 8);         // add rsi, 8
+    push(code, 72); push(code, 255); push(code, 201);                        // dec rcx
+    push(code, 233); let jbs = len(code); _elf.le(code, 0, 4); _patch32(code, jbs, scl - (jbs + 4));
+    _patch32(code, jscd, len(code) - (jscd + 4));
+    push(code, 90);                                                          // pop rdx
+    push(code, 88);                                                          // pop rax (dst0)
+    push(code, 195);
+    let e_off = len(code);
+    _patch32(code, je0, e_off - (je0 + 4)); _patch32(code, je1, e_off - (je1 + 4));
+    _patch32(code, je2, e_off - (je2 + 4)); _patch32(code, je3, e_off - (je3 + 4));
+    _patch32(code, je4, e_off - (je4 + 4));
+    push(code, 195);
+    return off;
+}
+
+// 2. s4_f64_rot2(rdi=a_ptr, rsi=b_ptr, rdx=cos_bits, rcx=sin_bits, r8=n) -> rax (a_ptr).
+// In-place Givens / Quantum 2x2 rotation: na = c*a[j] - s*b[j], nb = s*a[j] + c*b[j].
+// 2x-unrolled 8-double/iter AVX2+FMA + 4-double/iter + SSE2 tail/fallback.
+// Fail-closed on NULL ptr, n <= 0, n >= 2^59 overflow, a == b alias, or partial overlap |a-b| < n*8 (CWE-787).
+// Preserves ALL callee-saved GPRs (rbx, rbp, r12..r15) and xmm8..xmm15!
+fn _emit_rt_s4_f64_rot2(code, calls) {
+    let off = len(code);
+    push(code, 72); push(code, 137); push(code, 248);                        // mov rax, rdi (return a_ptr)
+    push(code, 72); push(code, 133); push(code, 255);                        // test rdi, rdi
+    push(code, 15); push(code, 132); let je0 = len(code); _elf.le(code, 0, 4);
+    push(code, 72); push(code, 133); push(code, 246);                        // test rsi, rsi
+    push(code, 15); push(code, 132); let je1 = len(code); _elf.le(code, 0, 4);
+    push(code, 77); push(code, 133); push(code, 192);                        // test r8, r8
+    push(code, 15); push(code, 142); let je2 = len(code); _elf.le(code, 0, 4);
+    push(code, 72); push(code, 57); push(code, 247);                         // cmp rdi, rsi (a == b alias guard)
+    push(code, 15); push(code, 132); let je3 = len(code); _elf.le(code, 0, 4);
+    push(code, 77); push(code, 137); push(code, 193);                        // mov r9, r8
+    push(code, 73); push(code, 193); push(code, 233); push(code, 59);        // shr r9, 59 (n*8 overflow guard)
+    push(code, 77); push(code, 133); push(code, 201);                        // test r9, r9
+    push(code, 15); push(code, 133); let je4 = len(code); _elf.le(code, 0, 4);
+    push(code, 77); push(code, 137); push(code, 193);                        // mov r9, r8
+    push(code, 73); push(code, 193); push(code, 225); push(code, 3);         // shl r9, 3 (byte_len = n * 8)
+    push(code, 73); push(code, 137); push(code, 250);                        // mov r10, rdi
+    push(code, 73); push(code, 41); push(code, 242);                         // sub r10, rsi
+    push(code, 115); push(code, 3);                                          // jae +3
+    push(code, 73); push(code, 247); push(code, 218);                        // neg r10 (|a - b|)
+    push(code, 77); push(code, 57); push(code, 202);                         // cmp r10, r9
+    push(code, 15); push(code, 130); let je5 = len(code); _elf.le(code, 0, 4); // jb .early (partial overlap!)
+    push(code, 87);                                                          // push rdi ([rsp+16] = a0)
+    push(code, 82);                                                          // push rdx ([rsp+8] = cos)
+    push(code, 81);                                                          // push rcx ([rsp+0] = sin, 16B aligned!)
+    push(code, 232); let ca = len(code); _elf.le(code, 0, 4);
+    push(calls, map{ at: ca, name: "__pb_has_avx2_fma" });
+    push(code, 133); push(code, 192);                                        // test eax, eax
+    push(code, 15); push(code, 132); let jsse = len(code); _elf.le(code, 0, 4);
+    _avx_vbroadcastsd(code, 6, 4, 8);                                        // ymm6 = cos
+    _avx_vbroadcastsd(code, 7, 4, 0);                                        // ymm7 = sin
+    // 2x unrolled 8-double/iter AVX2+FMA loop
+    let lp8 = len(code);
+    push(code, 73); push(code, 131); push(code, 248); push(code, 8);         // cmp r8, 8
+    push(code, 15); push(code, 130); let jd8 = len(code); _elf.le(code, 0, 4);
+    _avx_vmovupd_ld(code, 0, 7, 0); _avx_vmovupd_ld(code, 1, 6, 0);
+    _avx_vmulpd_rr(code, 2, 7, 1); _avx_vfmsub231pd_rr(code, 2, 6, 0);       // ymm2 = c*a - s*b
+    _avx_vmulpd_rr(code, 3, 6, 1); _avx_vfmadd231pd_rr(code, 3, 7, 0);       // ymm3 = s*a + c*b
+    _avx_vmovupd_st(code, 7, 0, 2); _avx_vmovupd_st(code, 6, 0, 3);
+    _avx_vmovupd_ld(code, 0, 7, 32); _avx_vmovupd_ld(code, 1, 6, 32);
+    _avx_vmulpd_rr(code, 2, 7, 1); _avx_vfmsub231pd_rr(code, 2, 6, 0);
+    _avx_vmulpd_rr(code, 3, 6, 1); _avx_vfmadd231pd_rr(code, 3, 7, 0);
+    _avx_vmovupd_st(code, 7, 32, 2); _avx_vmovupd_st(code, 6, 32, 3);
+    push(code, 72); push(code, 131); push(code, 199); push(code, 64);        // add rdi, 64
+    push(code, 72); push(code, 131); push(code, 198); push(code, 64);        // add rsi, 64
+    push(code, 73); push(code, 131); push(code, 232); push(code, 8);         // sub r8, 8
+    push(code, 233); let jb8 = len(code); _elf.le(code, 0, 4); _patch32(code, jb8, lp8 - (jb8 + 4));
+    // 4-double/iter tail
+    _patch32(code, jd8, len(code) - (jd8 + 4));
+    let lp4 = len(code);
+    push(code, 73); push(code, 131); push(code, 248); push(code, 4);         // cmp r8, 4
+    push(code, 15); push(code, 130); let jd4 = len(code); _elf.le(code, 0, 4);
+    _avx_vmovupd_ld(code, 0, 7, 0); _avx_vmovupd_ld(code, 1, 6, 0);
+    _avx_vmulpd_rr(code, 2, 7, 1); _avx_vfmsub231pd_rr(code, 2, 6, 0);
+    _avx_vmulpd_rr(code, 3, 6, 1); _avx_vfmadd231pd_rr(code, 3, 7, 0);
+    _avx_vmovupd_st(code, 7, 0, 2); _avx_vmovupd_st(code, 6, 0, 3);
+    push(code, 72); push(code, 131); push(code, 199); push(code, 32);        // add rdi, 32
+    push(code, 72); push(code, 131); push(code, 198); push(code, 32);        // add rsi, 32
+    push(code, 73); push(code, 131); push(code, 232); push(code, 4);         // sub r8, 4
+    push(code, 233); let jb4 = len(code); _elf.le(code, 0, 4); _patch32(code, jb4, lp4 - (jb4 + 4));
+    _patch32(code, jd4, len(code) - (jd4 + 4));
+    _avx_vzeroupper(code);
+    // .sse2 (0..3 tail & non-AVX2 fallback):
+    _patch32(code, jsse, len(code) - (jsse + 4));
+    push(code, 242); push(code, 15); push(code, 16); push(code, 116); push(code, 36); push(code, 8); // movsd xmm6, [rsp+8]
+    push(code, 242); push(code, 15); push(code, 16); push(code, 60); push(code, 36);                 // movsd xmm7, [rsp]
+    let slp = len(code);
+    push(code, 77); push(code, 133); push(code, 192);                        // test r8, r8
+    push(code, 15); push(code, 142); let jsd = len(code); _elf.le(code, 0, 4);
+    push(code, 242); push(code, 15); push(code, 16); push(code, 7);          // movsd xmm0, [rdi]
+    push(code, 242); push(code, 15); push(code, 16); push(code, 14);         // movsd xmm1, [rsi]
+    push(code, 102); push(code, 15); push(code, 40); push(code, 214);        // movapd xmm2, xmm6
+    push(code, 242); push(code, 15); push(code, 89); push(code, 208);        // mulsd xmm2, xmm0 (c*a)
+    push(code, 102); push(code, 15); push(code, 40); push(code, 223);        // movapd xmm3, xmm7
+    push(code, 242); push(code, 15); push(code, 89); push(code, 217);        // mulsd xmm3, xmm1 (s*b)
+    push(code, 242); push(code, 15); push(code, 92); push(code, 211);        // subsd xmm2, xmm3 (na)
+    push(code, 102); push(code, 15); push(code, 40); push(code, 223);        // movapd xmm3, xmm7
+    push(code, 242); push(code, 15); push(code, 89); push(code, 216);        // mulsd xmm3, xmm0 (s*a)
+    push(code, 242); push(code, 15); push(code, 89); push(code, 206);        // mulsd xmm1, xmm6 (c*b)
+    push(code, 242); push(code, 15); push(code, 88); push(code, 217);        // addsd xmm3, xmm1 (nb)
+    push(code, 242); push(code, 15); push(code, 17); push(code, 23);         // movsd [rdi], xmm2
+    push(code, 242); push(code, 15); push(code, 17); push(code, 30);         // movsd [rsi], xmm3
+    push(code, 72); push(code, 131); push(code, 199); push(code, 8);         // add rdi, 8
+    push(code, 72); push(code, 131); push(code, 198); push(code, 8);         // add rsi, 8
+    push(code, 73); push(code, 255); push(code, 200);                        // dec r8
+    push(code, 233); let jbs = len(code); _elf.le(code, 0, 4); _patch32(code, jbs, slp - (jbs + 4));
+    _patch32(code, jsd, len(code) - (jsd + 4));
+    push(code, 89); push(code, 90); push(code, 88);                          // pop rcx; pop rdx; pop rax (a0)
+    push(code, 195);
+    let e_off = len(code);
+    _patch32(code, je0, e_off - (je0 + 4)); _patch32(code, je1, e_off - (je1 + 4));
+    _patch32(code, je2, e_off - (je2 + 4)); _patch32(code, je3, e_off - (je3 + 4));
+    _patch32(code, je4, e_off - (je4 + 4)); _patch32(code, je5, e_off - (je5 + 4));
+    push(code, 195);
+    return off;
+}
+
+// 3. s4_f64_fir_conv(rdi=sig_ptr, rsi=coef_ptr, rdx=out_ptr, rcx=n, r8=taps) -> rax (out_ptr).
+// 1D FIR / convolution: out[i] = sum_{k=0..taps-1} sig[i + k] * coef[k] for 0 <= i < n.
+// 4x-unrolled 16-outputs/iter AVX2+FMA + 4-outputs/iter + SSE2 tail/fallback.
+// Fail-closed on NULL ptrs, n <= 0, taps <= 0, size overflow, or out overlapping sig or coef (CWE-787/190)!
+// Preserves ALL callee-saved GPRs (rbx, rbp, r12..r15) and xmm8..xmm15!
+fn _emit_rt_s4_f64_fir_conv(code, calls) {
+    let off = len(code);
+    push(code, 72); push(code, 137); push(code, 208);                        // mov rax, rdx (return out_ptr)
+    push(code, 72); push(code, 133); push(code, 255);                        // test rdi, rdi
+    push(code, 15); push(code, 132); let je0 = len(code); _elf.le(code, 0, 4);
+    push(code, 72); push(code, 133); push(code, 246);                        // test rsi, rsi
+    push(code, 15); push(code, 132); let je1 = len(code); _elf.le(code, 0, 4);
+    push(code, 72); push(code, 133); push(code, 210);                        // test rdx, rdx
+    push(code, 15); push(code, 132); let je2 = len(code); _elf.le(code, 0, 4);
+    push(code, 72); push(code, 133); push(code, 201);                        // test rcx, rcx
+    push(code, 15); push(code, 142); let je3 = len(code); _elf.le(code, 0, 4);
+    push(code, 77); push(code, 133); push(code, 192);                        // test r8, r8
+    push(code, 15); push(code, 142); let je4 = len(code); _elf.le(code, 0, 4);
+    // Overflow guards: n < 2^58 and taps < 2^58 -> (n + taps) * 8 < 2^62
+    push(code, 73); push(code, 137); push(code, 201);                        // mov r9, rcx
+    push(code, 73); push(code, 193); push(code, 233); push(code, 58);        // shr r9, 58
+    push(code, 77); push(code, 133); push(code, 201);                        // test r9, r9
+    push(code, 15); push(code, 133); let je5 = len(code); _elf.le(code, 0, 4);
+    push(code, 77); push(code, 137); push(code, 193);                        // mov r9, r8
+    push(code, 73); push(code, 193); push(code, 233); push(code, 58);        // shr r9, 58
+    push(code, 77); push(code, 133); push(code, 201);                        // test r9, r9
+    push(code, 15); push(code, 133); let je6 = len(code); _elf.le(code, 0, 4);
+    // Exact disjointness check: out[0..n) vs sig[0..n+taps-1) and coef[0..taps)
+    push(code, 73); push(code, 137); push(code, 201);                        // mov r9, rcx
+    push(code, 73); push(code, 193); push(code, 225); push(code, 3);         // shl r9, 3 (out_bytes)
+    push(code, 73); push(code, 137); push(code, 210);                        // mov r10, rdx (out)
+    push(code, 77); push(code, 1); push(code, 202);                          // add r10, r9 (out_end)
+    push(code, 15); push(code, 130); let je7 = len(code); _elf.le(code, 0, 4); // jc .early (wrap)
+    // Check out vs sig: sig_bytes = (n + taps - 1) * 8
+    push(code, 73); push(code, 137); push(code, 203);                        // mov r11, rcx
+    push(code, 77); push(code, 1); push(code, 195);                          // add r11, r8
+    push(code, 73); push(code, 255); push(code, 203);                        // dec r11
+    push(code, 73); push(code, 193); push(code, 227); push(code, 3);         // shl r11, 3 (sig_bytes)
+    push(code, 73); push(code, 1); push(code, 251);                          // add r11, rdi (sig_end)
+    push(code, 15); push(code, 130); let je8 = len(code); _elf.le(code, 0, 4); // jc .early
+    push(code, 73); push(code, 57); push(code, 250);                         // cmp r10, rdi (out_end <= sig?)
+    push(code, 15); push(code, 134); let jok_sig1 = len(code); _elf.le(code, 0, 4);
+    push(code, 73); push(code, 57); push(code, 211);                         // cmp r11, rdx (sig_end <= out?)
+    push(code, 15); push(code, 135); let je9 = len(code); _elf.le(code, 0, 4); // ja .early (overlap!)
+    _patch32(code, jok_sig1, len(code) - (jok_sig1 + 4));
+    // Check out vs coef: coef_bytes = taps * 8
+    push(code, 77); push(code, 137); push(code, 195);                        // mov r11, r8
+    push(code, 73); push(code, 193); push(code, 227); push(code, 3);         // shl r11, 3 (coef_bytes)
+    push(code, 73); push(code, 1); push(code, 243);                          // add r11, rsi (coef_end)
+    push(code, 15); push(code, 130); let je10 = len(code); _elf.le(code, 0, 4); // jc .early
+    push(code, 73); push(code, 57); push(code, 242);                         // cmp r10, rsi (out_end <= coef?)
+    push(code, 15); push(code, 134); let jok_c1 = len(code); _elf.le(code, 0, 4);
+    push(code, 73); push(code, 57); push(code, 211);                         // cmp r11, rdx (coef_end <= out?)
+    push(code, 15); push(code, 135); let je11 = len(code); _elf.le(code, 0, 4); // ja .early (overlap!)
+    _patch32(code, jok_c1, len(code) - (jok_c1 + 4));
+    // Save callee-saved regs + out0 (5 pushes -> 16B aligned for call!)
+    push(code, 83); push(code, 65); push(code, 84); push(code, 65); push(code, 85); push(code, 65); push(code, 86); // push rbx,r12,r13,r14
+    push(code, 82);                                                          // push rdx (out0 at [rsp])
+    push(code, 73); push(code, 137); push(code, 252);                        // mov r12, rdi (sig)
+    push(code, 73); push(code, 137); push(code, 245);                        // mov r13, rsi (coef)
+    push(code, 73); push(code, 137); push(code, 214);                        // mov r14, rdx (out)
+    push(code, 72); push(code, 137); push(code, 203);                        // mov rbx, rcx (n)
+    push(code, 232); let ca = len(code); _elf.le(code, 0, 4);
+    push(calls, map{ at: ca, name: "__pb_has_avx2_fma" });
+    push(code, 133); push(code, 192);                                        // test eax, eax
+    push(code, 15); push(code, 132); let jsse = len(code); _elf.le(code, 0, 4);
+    // 4x unrolled 16-outputs/iter AVX2+FMA loop
+    let lp16 = len(code);
+    push(code, 72); push(code, 131); push(code, 251); push(code, 16);        // cmp rbx, 16
+    push(code, 15); push(code, 130); let jd16 = len(code); _elf.le(code, 0, 4);
+    _avx_vxorpd_self(code, 0); _avx_vxorpd_self(code, 1); _avx_vxorpd_self(code, 2); _avx_vxorpd_self(code, 3);
+    push(code, 76); push(code, 137); push(code, 231);                        // mov rdi, r12
+    push(code, 76); push(code, 137); push(code, 238);                        // mov rsi, r13
+    push(code, 76); push(code, 137); push(code, 193);                        // mov rcx, r8 (taps)
+    let k16 = len(code);
+    _avx_vbroadcastsd(code, 4, 6, 0);                                        // vbroadcastsd ymm4, [rsi]
+    _avx_vfmadd231pd_rm(code, 0, 4, 7, 0);
+    _avx_vfmadd231pd_rm(code, 1, 4, 7, 32);
+    _avx_vfmadd231pd_rm(code, 2, 4, 7, 64);
+    _avx_vfmadd231pd_rm(code, 3, 4, 7, 96);
+    push(code, 72); push(code, 131); push(code, 199); push(code, 8);         // add rdi, 8
+    push(code, 72); push(code, 131); push(code, 198); push(code, 8);         // add rsi, 8
+    push(code, 72); push(code, 255); push(code, 201);                        // dec rcx
+    push(code, 15); push(code, 133); let jbk16 = len(code); _elf.le(code, 0, 4); _patch32(code, jbk16, k16 - (jbk16 + 4));
+    _avx_vmovupd_st(code, 14, 0, 0);
+    _avx_vmovupd_st(code, 14, 32, 1);
+    _avx_vmovupd_st(code, 14, 64, 2);
+    _avx_vmovupd_st(code, 14, 96, 3);
+    push(code, 73); push(code, 129); push(code, 196); _elf.le(code, 128, 4); // add r12, 128
+    push(code, 73); push(code, 129); push(code, 198); _elf.le(code, 128, 4); // add r14, 128
+    push(code, 72); push(code, 131); push(code, 235); push(code, 16);        // sub rbx, 16
+    push(code, 233); let jb16 = len(code); _elf.le(code, 0, 4); _patch32(code, jb16, lp16 - (jb16 + 4));
+    // 4-outputs/iter AVX2+FMA tail
+    _patch32(code, jd16, len(code) - (jd16 + 4));
+    let lp4 = len(code);
+    push(code, 72); push(code, 131); push(code, 251); push(code, 4);         // cmp rbx, 4
+    push(code, 15); push(code, 130); let jd4 = len(code); _elf.le(code, 0, 4);
+    _avx_vxorpd_self(code, 0);
+    push(code, 76); push(code, 137); push(code, 231);                        // mov rdi, r12
+    push(code, 76); push(code, 137); push(code, 238);                        // mov rsi, r13
+    push(code, 76); push(code, 137); push(code, 193);                        // mov rcx, r8 (taps)
+    let k4 = len(code);
+    _avx_vbroadcastsd(code, 4, 6, 0);
+    _avx_vfmadd231pd_rm(code, 0, 4, 7, 0);
+    push(code, 72); push(code, 131); push(code, 199); push(code, 8);         // add rdi, 8
+    push(code, 72); push(code, 131); push(code, 198); push(code, 8);         // add rsi, 8
+    push(code, 72); push(code, 255); push(code, 201);                        // dec rcx
+    push(code, 15); push(code, 133); let jbk4 = len(code); _elf.le(code, 0, 4); _patch32(code, jbk4, k4 - (jbk4 + 4));
+    _avx_vmovupd_st(code, 14, 0, 0);
+    push(code, 73); push(code, 131); push(code, 196); push(code, 32);        // add r12, 32
+    push(code, 73); push(code, 131); push(code, 198); push(code, 32);        // add r14, 32
+    push(code, 72); push(code, 131); push(code, 235); push(code, 4);         // sub rbx, 4
+    push(code, 233); let jb4 = len(code); _elf.le(code, 0, 4); _patch32(code, jb4, lp4 - (jb4 + 4));
+    _patch32(code, jd4, len(code) - (jd4 + 4));
+    _avx_vzeroupper(code);
+    // .sse2 (0..3 tail & non-AVX2 fallback):
+    _patch32(code, jsse, len(code) - (jsse + 4));
+    let slp = len(code);
+    push(code, 72); push(code, 133); push(code, 219);                        // test rbx, rbx
+    push(code, 15); push(code, 142); let jsd = len(code); _elf.le(code, 0, 4);
+    push(code, 102); push(code, 15); push(code, 87); push(code, 192);        // xorpd xmm0, xmm0
+    push(code, 76); push(code, 137); push(code, 231);                        // mov rdi, r12
+    push(code, 76); push(code, 137); push(code, 238);                        // mov rsi, r13
+    push(code, 76); push(code, 137); push(code, 193);                        // mov rcx, r8 (taps)
+    let ks = len(code);
+    push(code, 242); push(code, 15); push(code, 16); push(code, 15);         // movsd xmm1, [rdi]
+    push(code, 242); push(code, 15); push(code, 89); push(code, 14);         // mulsd xmm1, [rsi]
+    push(code, 242); push(code, 15); push(code, 88); push(code, 193);        // addsd xmm0, xmm1
+    push(code, 72); push(code, 131); push(code, 199); push(code, 8);         // add rdi, 8
+    push(code, 72); push(code, 131); push(code, 198); push(code, 8);         // add rsi, 8
+    push(code, 72); push(code, 255); push(code, 201);                        // dec rcx
+    push(code, 15); push(code, 133); let jbks = len(code); _elf.le(code, 0, 4); _patch32(code, jbks, ks - (jbks + 4));
+    push(code, 242); push(code, 65); push(code, 15); push(code, 17); push(code, 6); // movsd [r14], xmm0
+    push(code, 73); push(code, 131); push(code, 196); push(code, 8);         // add r12, 8
+    push(code, 73); push(code, 131); push(code, 198); push(code, 8);         // add r14, 8
+    push(code, 72); push(code, 255); push(code, 203);                        // dec rbx
+    push(code, 233); let jbs = len(code); _elf.le(code, 0, 4); _patch32(code, jbs, slp - (jbs + 4));
+    _patch32(code, jsd, len(code) - (jsd + 4));
+    push(code, 88);                                                          // pop rax (out0)
+    push(code, 65); push(code, 94); push(code, 65); push(code, 93); push(code, 65); push(code, 92); push(code, 91);
+    push(code, 195);
+    let e_off = len(code);
+    _patch32(code, je0, e_off - (je0 + 4)); _patch32(code, je1, e_off - (je1 + 4));
+    _patch32(code, je2, e_off - (je2 + 4)); _patch32(code, je3, e_off - (je3 + 4));
+    _patch32(code, je4, e_off - (je4 + 4)); _patch32(code, je5, e_off - (je5 + 4));
+    _patch32(code, je6, e_off - (je6 + 4)); _patch32(code, je7, e_off - (je7 + 4));
+    _patch32(code, je8, e_off - (je8 + 4)); _patch32(code, je9, e_off - (je9 + 4));
+    _patch32(code, je10, e_off - (je10 + 4)); _patch32(code, je11, e_off - (je11 + 4));
+    push(code, 195);
+    return off;
+}
+
+// Helper: horizontal sum of 8x u32 in ymm<r> (r in 0..2) -> eax (zero-extended into rax), scratch ymm3/ymm4.
+fn _avx_hsum_u32_to_eax(code, r) {
+    push(code, 196); push(code, 227); push(code, 125); push(code, 57); push(code, 192 + r * 8 + 3); push(code, 1); // vextracti128 xmm3, ymm<r>, 1
+    push(code, 197); push(code, 225); push(code, 254); push(code, 216 + r);  // vpaddd xmm3, xmm3, xmm<r>
+    push(code, 197); push(code, 249); push(code, 112); push(code, 227); push(code, 238); // vpshufd xmm4, xmm3, 0xEE
+    push(code, 197); push(code, 225); push(code, 254); push(code, 220);      // vpaddd xmm3, xmm3, xmm4
+    push(code, 197); push(code, 249); push(code, 112); push(code, 227); push(code, 85);  // vpshufd xmm4, xmm3, 0x55
+    push(code, 197); push(code, 225); push(code, 254); push(code, 220);      // vpaddd xmm3, xmm3, xmm4
+    push(code, 197); push(code, 249); push(code, 126); push(code, 216);      // vmovd eax, xmm3
+}
+
+// 4. s4_bytes_adler32(rdi=ptr, rsi=n) -> rax (exact RFC 1950 unsigned 32-bit Adler-32, s1=1, s2=0, mod 65521).
+// Chunked by NMAX=5536 (173 x 32B) in AVX2 (vpsadbw + vpmaddubsw + vpmaddwd, 7 insns/32B, zero overflow!)
+// with chunked NMAX=5552 scalar tail & non-AVX2 fallback. Fail-closed on NULL ptr or n <= 0 -> returns 1!
+// Preserves ALL callee-saved GPRs (rbx, rbp, r12..r15) and xmm8..xmm15!
+fn _emit_rt_s4_bytes_adler32(code, calls) {
+    let off = len(code);
+    push(code, 184); _elf.le(code, 1, 4);                                    // mov eax, 1 (Adler-32 of empty/null)
+    push(code, 72); push(code, 133); push(code, 255);                        // test rdi, rdi
+    push(code, 15); push(code, 132); let je0 = len(code); _elf.le(code, 0, 4);
+    push(code, 72); push(code, 133); push(code, 246);                        // test rsi, rsi
+    push(code, 15); push(code, 142); let je1 = len(code); _elf.le(code, 0, 4);
+    push(code, 83); push(code, 65); push(code, 84); push(code, 65); push(code, 85); // push rbx, r12, r13 (16B aligned!)
+    push(code, 65); push(code, 188); _elf.le(code, 1, 4);                    // mov r12d, 1 (s1 = 1)
+    push(code, 69); push(code, 49); push(code, 237);                         // xor r13d, r13d (s2 = 0)
+    push(code, 187); _elf.le(code, 65521, 4);                                // mov ebx, 65521 (MOD_ADLER)
+    push(code, 72); push(code, 131); push(code, 254); push(code, 32);        // cmp rsi, 32
+    push(code, 15); push(code, 130); let jsc0 = len(code); _elf.le(code, 0, 4);
+    push(code, 232); let ca = len(code); _elf.le(code, 0, 4);
+    push(calls, map{ at: ca, name: "__pb_has_avx2_fma" });
+    push(code, 133); push(code, 192);                                        // test eax, eax
+    push(code, 15); push(code, 132); let jsc1 = len(code); _elf.le(code, 0, 4);
+    // Setup AVX2 constants: ymm7=0, ymm6=16x i16(1), ymm5=[32,31,...,1]
+    _avx_vxorpd_self(code, 7);
+    push(code, 184); push(code, 1); push(code, 0); push(code, 1); push(code, 0); // mov eax, 0x00010001
+    push(code, 197); push(code, 249); push(code, 110); push(code, 240);      // vmovd xmm6, eax
+    push(code, 196); push(code, 226); push(code, 125); push(code, 88); push(code, 246); // vpbroadcastd ymm6, xmm6
+    push(code, 72); push(code, 184); push(code, 8); push(code, 7); push(code, 6); push(code, 5); push(code, 4); push(code, 3); push(code, 2); push(code, 1); push(code, 80);
+    push(code, 72); push(code, 184); push(code, 16); push(code, 15); push(code, 14); push(code, 13); push(code, 12); push(code, 11); push(code, 10); push(code, 9); push(code, 80);
+    push(code, 72); push(code, 184); push(code, 24); push(code, 23); push(code, 22); push(code, 21); push(code, 20); push(code, 19); push(code, 18); push(code, 17); push(code, 80);
+    push(code, 72); push(code, 184); push(code, 32); push(code, 31); push(code, 30); push(code, 29); push(code, 28); push(code, 27); push(code, 26); push(code, 25); push(code, 80);
+    push(code, 197); push(code, 254); push(code, 111); push(code, 44); push(code, 36); // vmovdqu ymm5, [rsp]
+    push(code, 72); push(code, 131); push(code, 196); push(code, 32);        // add rsp, 32
+    // Outer chunk loop (up to 173 * 32 = 5536 bytes per modulo)
+    let achk = len(code);
+    push(code, 72); push(code, 131); push(code, 254); push(code, 32);        // cmp rsi, 32
+    push(code, 15); push(code, 130); let ja_done = len(code); _elf.le(code, 0, 4);
+    push(code, 72); push(code, 137); push(code, 241);                        // mov rcx, rsi
+    push(code, 72); push(code, 193); push(code, 233); push(code, 5);         // shr rcx, 5 (blocks = n / 32)
+    push(code, 184); _elf.le(code, 173, 4);                                  // mov eax, 173
+    push(code, 72); push(code, 57); push(code, 193);                         // cmp rcx, rax
+    push(code, 72); push(code, 15); push(code, 71); push(code, 200);         // cmova rcx, rax (K = min(blocks, 173))
+    push(code, 73); push(code, 137); push(code, 200);                        // mov r8, rcx
+    push(code, 73); push(code, 193); push(code, 224); push(code, 5);         // shl r8, 5 (chunk_bytes = 32*K)
+    push(code, 76); push(code, 41); push(code, 198);                         // sub rsi, r8
+    push(code, 76); push(code, 137); push(code, 192);                        // mov rax, r8
+    push(code, 73); push(code, 15); push(code, 175); push(code, 196);        // imul rax, r12
+    push(code, 73); push(code, 1); push(code, 197);                          // add r13, rax (s2 += chunk_bytes * s1_0)
+    _avx_vxorpd_self(code, 0); _avx_vxorpd_self(code, 1); _avx_vxorpd_self(code, 2);
+    // Inner 32B/iter AVX2 loop (7 insns/32B!)
+    let ablk = len(code);
+    push(code, 197); push(code, 254); push(code, 111); push(code, 31);       // vmovdqu ymm3, [rdi]
+    _avx_vpaddd(code, 2, 2, 0);                                              // vps += vs1 (prefix sum)
+    push(code, 197); push(code, 229); push(code, 246); push(code, 231);      // vpsadbw ymm4, ymm3, ymm7
+    _avx_vpaddd(code, 0, 0, 4);                                              // vs1 += byte_sums
+    push(code, 196); push(code, 226); push(code, 101); push(code, 4); push(code, 221); // vpmaddubsw ymm3, ymm3, ymm5
+    _avx_vpmaddwd(code, 3, 3, 6);                                            // 16x i16 -> 8x i32 weighted sums
+    _avx_vpaddd(code, 1, 1, 3);                                              // vs2 += weighted_sums
+    push(code, 72); push(code, 131); push(code, 199); push(code, 32);        // add rdi, 32
+    push(code, 72); push(code, 255); push(code, 201);                        // dec rcx
+    push(code, 15); push(code, 133); let jba = len(code); _elf.le(code, 0, 4); _patch32(code, jba, ablk - (jba + 4));
+    // Horizontal reduce & modulo 65521
+    _avx_hsum_u32_to_eax(code, 0);
+    push(code, 73); push(code, 1); push(code, 196);                          // add r12, rax (s1 += h_s1)
+    _avx_hsum_u32_to_eax(code, 2);
+    push(code, 72); push(code, 193); push(code, 224); push(code, 5);         // shl rax, 5 (32 * h_ps)
+    push(code, 73); push(code, 1); push(code, 197);                          // add r13, rax
+    _avx_hsum_u32_to_eax(code, 1);
+    push(code, 73); push(code, 1); push(code, 197);                          // add r13, rax (s2 += h_s2)
+    push(code, 76); push(code, 137); push(code, 224);                        // mov rax, r12
+    push(code, 49); push(code, 210);                                         // xor edx, edx
+    push(code, 72); push(code, 247); push(code, 243);                        // div rbx
+    push(code, 73); push(code, 137); push(code, 212);                        // mov r12, rdx
+    push(code, 76); push(code, 137); push(code, 232);                        // mov rax, r13
+    push(code, 49); push(code, 210);                                         // xor edx, edx
+    push(code, 72); push(code, 247); push(code, 243);                        // div rbx
+    push(code, 73); push(code, 137); push(code, 213);                        // mov r13, rdx
+    push(code, 233); let jbc = len(code); _elf.le(code, 0, 4); _patch32(code, jbc, achk - (jbc + 4));
+    _patch32(code, ja_done, len(code) - (ja_done + 4));
+    _avx_vzeroupper(code);
+    // .scalar (0..31 tail & non-AVX2 fallback, chunked by NMAX=5552):
+    let sc_off = len(code);
+    _patch32(code, jsc0, sc_off - (jsc0 + 4));
+    _patch32(code, jsc1, sc_off - (jsc1 + 4));
+    let schk = len(code);
+    push(code, 72); push(code, 133); push(code, 246);                        // test rsi, rsi
+    push(code, 15); push(code, 142); let jsd = len(code); _elf.le(code, 0, 4);
+    push(code, 72); push(code, 137); push(code, 241);                        // mov rcx, rsi
+    push(code, 184); _elf.le(code, 5552, 4);                                 // mov eax, 5552
+    push(code, 72); push(code, 57); push(code, 193);                         // cmp rcx, rax
+    push(code, 72); push(code, 15); push(code, 71); push(code, 200);         // cmova rcx, rax
+    push(code, 72); push(code, 41); push(code, 206);                         // sub rsi, rcx
+    let sbyte = len(code);
+    push(code, 15); push(code, 182); push(code, 7);                          // movzx eax, byte [rdi]
+    push(code, 73); push(code, 1); push(code, 196);                          // add r12, rax
+    push(code, 77); push(code, 1); push(code, 229);                          // add r13, r12
+    push(code, 72); push(code, 255); push(code, 199);                        // inc rdi
+    push(code, 72); push(code, 255); push(code, 201);                        // dec rcx
+    push(code, 15); push(code, 133); let jbsb = len(code); _elf.le(code, 0, 4); _patch32(code, jbsb, sbyte - (jbsb + 4));
+    push(code, 76); push(code, 137); push(code, 224);                        // mov rax, r12
+    push(code, 49); push(code, 210);                                         // xor edx, edx
+    push(code, 72); push(code, 247); push(code, 243);                        // div rbx
+    push(code, 73); push(code, 137); push(code, 212);                        // mov r12, rdx
+    push(code, 76); push(code, 137); push(code, 232);                        // mov rax, r13
+    push(code, 49); push(code, 210);                                         // xor edx, edx
+    push(code, 72); push(code, 247); push(code, 243);                        // div rbx
+    push(code, 73); push(code, 137); push(code, 213);                        // mov r13, rdx
+    push(code, 233); let jbsc = len(code); _elf.le(code, 0, 4); _patch32(code, jbsc, schk - (jbsc + 4));
+    _patch32(code, jsd, len(code) - (jsd + 4));
+    push(code, 76); push(code, 137); push(code, 232);                        // mov rax, r13 (s2)
+    push(code, 72); push(code, 193); push(code, 224); push(code, 16);        // shl rax, 16
+    push(code, 76); push(code, 9); push(code, 224);                          // or rax, r12 ((s2 << 16) | s1)
+    push(code, 65); push(code, 93); push(code, 65); push(code, 92); push(code, 91); // pop r13, r12, rbx
+    push(code, 195);
+    let e_off = len(code);
+    _patch32(code, je0, e_off - (je0 + 4));
+    _patch32(code, je1, e_off - (je1 + 4));
     push(code, 195);
     return off;
 }
@@ -12713,10 +13626,8 @@ fn compile_x64_raw(src, code_vaddr, dyn_plt) {
             let sfi = 0;
             while sfi < len(fns) {
                 let fn_c = fns[sfi];
-                if not map_has(ast_inlines, fn_c.name) {
-                    let se = _check_stmt_inline_fn(fn_c, max_s);
-                    if se != nil { sinlines[fn_c.name] = se; }
-                }
+                let se = _check_stmt_inline_fn(fn_c, max_s);
+                if se != nil { sinlines[fn_c.name] = se; }
                 sfi = sfi + 1;
             }
             if len(sinlines) == 0 { break; }
@@ -12773,6 +13684,8 @@ fn compile_x64_raw(src, code_vaddr, dyn_plt) {
     let uses_os_args = len(str_split(src, "os_args")) > 1 or len(str_split(src, "args(")) > 1;
     let uses_popcnt = len(str_split(src, "s4_i64_popcnt")) > 1;
     let uses_crc32_ieee = len(str_split(src, "s4_bytes_crc32_ieee")) > 1;
+    let uses_avx2_cache = len(str_split(src, "s4_")) > 1;
+    let uses_sse42_cache = len(str_split(src, "s4_bytes_crc32c")) > 1;
     let need_init_rsp = uses_gc or uses_os_args;
 
     let nsys = 0;
@@ -12782,6 +13695,8 @@ fn compile_x64_raw(src, code_vaddr, dyn_plt) {
     let exc_val_addr = 0;
     let popcnt_cache_addr = 0;
     let crc32_tbl_addr = 0;
+    let avx2_cache_addr = 0;
+    let sse42_cache_addr = 0;
     if need_init_rsp { init_rsp_addr = _GBASE() + (nglobals + nlits + nsys) * 8; nsys = nsys + 1; }
     if uses_arena_used { arena_base_addr = _GBASE() + (nglobals + nlits + nsys) * 8; nsys = nsys + 1; }
     if uses_exc {
@@ -12790,6 +13705,8 @@ fn compile_x64_raw(src, code_vaddr, dyn_plt) {
     }
     if uses_popcnt { popcnt_cache_addr = _GBASE() + (nglobals + nlits + nsys) * 8; nsys = nsys + 1; }
     if uses_crc32_ieee { crc32_tbl_addr = _GBASE() + (nglobals + nlits + nsys) * 8; nsys = nsys + 1; }
+    if uses_avx2_cache { avx2_cache_addr = _GBASE() + (nglobals + nlits + nsys) * 8; nsys = nsys + 1; }
+    if uses_sse42_cache { sse42_cache_addr = _GBASE() + (nglobals + nlits + nsys) * 8; nsys = nsys + 1; }
 
     let ctx = map{
         calls: calls, inlines: inlines, strings: strings, keyids: keyids, funlits: funlits,
@@ -12961,12 +13878,17 @@ fn compile_x64_raw(src, code_vaddr, dyn_plt) {
     if _calls_have(calls, "__pb_s4_bytes_fill_lut4") { labels["__pb_s4_bytes_fill_lut4"] = _emit_rt_s4_bytes_fill_lut4(code, calls); }
     if _calls_have(calls, "__pb_s4_bytes_sobel3x3") { labels["__pb_s4_bytes_sobel3x3"] = _emit_rt_s4_bytes_sobel3x3(code, calls); }
     if _calls_have(calls, "__pb_s4_bytes_find_u8") { labels["__pb_s4_bytes_find_u8"] = _emit_rt_s4_bytes_find_u8(code, calls); }
+    if _calls_have(calls, "__pb_s4_i64_min_add_row") { labels["__pb_s4_i64_min_add_row"] = _emit_rt_s4_i64_min_add_row(code, calls); }
+    if _calls_have(calls, "__pb_s4_f64_rot2") { labels["__pb_s4_f64_rot2"] = _emit_rt_s4_f64_rot2(code, calls); }
+    if _calls_have(calls, "__pb_s4_f64_fir_conv") { labels["__pb_s4_f64_fir_conv"] = _emit_rt_s4_f64_fir_conv(code, calls); }
+    if _calls_have(calls, "__pb_s4_bytes_adler32") { labels["__pb_s4_bytes_adler32"] = _emit_rt_s4_bytes_adler32(code, calls); }
     if _calls_have(calls, "__pb_s4_bytes_crc32_ieee") { labels["__pb_s4_bytes_crc32_ieee"] = _emit_rt_s4_bytes_crc32_ieee(code, crc32_tbl_addr); }
-    if _calls_have(calls, "__pb_s4_bytes_crc32c") { labels["__pb_s4_bytes_crc32c"] = _emit_rt_s4_bytes_crc32c(code); }
+    if _calls_have(calls, "__pb_s4_bytes_crc32c") { labels["__pb_s4_bytes_crc32c"] = _emit_rt_s4_bytes_crc32c(code, calls); }
     if _calls_have(calls, "__pb_s4_i64_groupby_sum") { labels["__pb_s4_i64_groupby_sum"] = _emit_rt_s4_i64_groupby_sum(code); }
     if _calls_have(calls, "__pb_s4_i64_radix_sort32") { labels["__pb_s4_i64_radix_sort32"] = _emit_rt_s4_i64_radix_sort32(code); }
     if _calls_have(calls, "__pb_s4_i64_popcnt") { labels["__pb_s4_i64_popcnt"] = _emit_rt_s4_i64_popcnt(code, popcnt_cache_addr); }
-    if _calls_have(calls, "__pb_has_avx2_fma") { labels["__pb_has_avx2_fma"] = _emit_rt_has_avx2_fma(code); }
+    if _calls_have(calls, "__pb_has_avx2_fma") { labels["__pb_has_avx2_fma"] = _emit_rt_has_avx2_fma(code, avx2_cache_addr); }
+    if _calls_have(calls, "__pb_has_sse42") { labels["__pb_has_sse42"] = _emit_rt_has_sse42(code, sse42_cache_addr); }
 
     let ci = 0;
     while ci < len(calls) {
