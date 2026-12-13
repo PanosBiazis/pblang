@@ -379,6 +379,9 @@ fn _w_is_num_expr(node, may_str, fnret) {
     }
     return false;
 }
+fn _w_is_bit_builtin(nm) {
+    return nm == "bit_and" or nm == "bit_or" or nm == "bit_xor" or nm == "bit_shl" or nm == "bit_shr" or nm == "bit_shr_u";
+}
 fn _w_is_pure(node, known_vars) {
     if node == nil or not is_map(node) { return false; }
     let k = node.kind;
@@ -399,7 +402,87 @@ fn _w_is_pure(node, known_vars) {
         }
         return _w_is_pure(node.left, known_vars) and _w_is_pure(node.right, known_vars);
     }
+    if k == "call" {
+        let fnn = try node.func.name catch nil;
+        if fnn != nil and _w_is_bit_builtin(fnn) and len(node.args) == 2 {
+            return _w_is_pure(node.args[0], known_vars) and _w_is_pure(node.args[1], known_vars);
+        }
+    }
     return false;
+}
+fn _w_ast_eq(a, b) {
+    if a == nil or b == nil or not is_map(a) or not is_map(b) { return false; }
+    if a.kind != b.kind { return false; }
+    let k = a.kind;
+    if k == "ident" { return a.name == b.name; }
+    if k == "number" { return _w_int_val(a) == _w_int_val(b); }
+    if k == "group" or k == "paren" { return _w_ast_eq(a.expr, b.expr); }
+    if k == "unary" {
+        let oa = try a.operand catch nil; if oa == nil { oa = try a.expr catch nil; }
+        let ob = try b.operand catch nil; if ob == nil { ob = try b.expr catch nil; }
+        return a.op == b.op and _w_ast_eq(oa, ob);
+    }
+    if k == "binary" { return a.op == b.op and _w_ast_eq(a.left, b.left) and _w_ast_eq(a.right, b.right); }
+    return false;
+}
+fn _w_expr_reads_any(node, varset) {
+    if node == nil or not is_map(node) { return false; }
+    let k = node.kind;
+    if k == "ident" { return map_has(varset, node.name); }
+    if k == "group" or k == "paren" { return _w_expr_reads_any(node.expr, varset); }
+    if k == "unary" {
+        let opd = try node.operand catch nil; if opd == nil { opd = try node.expr catch nil; }
+        return _w_expr_reads_any(opd, varset);
+    }
+    if k == "binary" { return _w_expr_reads_any(node.left, varset) or _w_expr_reads_any(node.right, varset); }
+    if k == "call" {
+        let a = node.args; let i = 0;
+        while i < len(a) { if _w_expr_reads_any(a[i], varset) { return true; } i = i + 1; }
+    }
+    return false;
+}
+fn _w_eval_const_val(node, env) {
+    if node == nil or not is_map(node) { return nil; }
+    let k = node.kind;
+    if k == "number" { let v = num_floor(parse_number(node.value)); return if _w_safe(v) { v } else { nil }; }
+    if k == "ident" { if map_has(env, node.name) { return env[node.name]; } return nil; }
+    if k == "group" or k == "paren" { return _w_eval_const_val(node.expr, env); }
+    if k == "unary" {
+        let opd = try node.operand catch nil; if opd == nil { opd = try node.expr catch nil; }
+        let v: any = _w_eval_const_val(opd, env);
+        if v == nil { return nil; }
+        if node.op == "-" { return if _w_safe(0 - v) { 0 - v } else { nil }; }
+        if node.op == "not" or node.op == "!" { return if v == 0 { 1 } else { 0 }; }
+        return nil;
+    }
+    if k == "binary" {
+        let lv: any = _w_eval_const_val(node.left, env);
+        let rv: any = _w_eval_const_val(node.right, env);
+        if lv == nil or rv == nil { return nil; }
+        let op = node.op;
+        if op == "<"  { return if lv < rv { 1 } else { 0 }; }
+        if op == "<=" { return if lv <= rv { 1 } else { 0 }; }
+        if op == ">"  { return if lv > rv { 1 } else { 0 }; }
+        if op == ">=" { return if lv >= rv { 1 } else { 0 }; }
+        if op == "==" { return if lv == rv { 1 } else { 0 }; }
+        if op == "!=" { return if lv != rv { 1 } else { 0 }; }
+    }
+    return nil;
+}
+fn _w_expr_nodes(node) {
+    if node == nil or not is_map(node) { return 0; }
+    let k = node.kind;
+    if k == "number" or k == "ident" { return 1; }
+    if k == "group" or k == "paren" { return _w_expr_nodes(node.expr); }
+    if k == "unary" {
+        let opd = try node.operand catch nil; if opd == nil { opd = try node.expr catch nil; }
+        return 1 + _w_expr_nodes(opd);
+    }
+    if k == "binary" { return 1 + _w_expr_nodes(node.left) + _w_expr_nodes(node.right); }
+    return 99;
+}
+fn _w_is_small_pure_cond(node, slots) {
+    return _w_expr_nodes(node) <= 5 and _w_is_pure(node, slots) and (not _is_str(node, slots));
 }
 fn _w_copy_map(m) {
     let out = map{}; let ks = map_keys(m); let i = 0;
@@ -617,22 +700,33 @@ fn _opt_wasm_expr(node, may_str, fnret, known_vars, cenv) {
     return node;
 }
 fn _opt_wasm_stmts(stmts, may_str, fnret, known_vars, writes, cenv) {
-    let out = []; let i = 0;
+    let out = []; let cur_vals = map{}; let i = 0;
     while i < len(stmts) {
         let s = stmts[i]; let k = s.kind;
         if k == "expr_stmt" {
             let e2 = _opt_wasm_expr(s.expr, may_str, fnret, known_vars, cenv);
+            if is_map(e2) and e2.kind == "assign" {
+                let av: any = _w_int_val(e2.value);
+                if av != nil and _w_safe(av) { cur_vals[e2.name] = av; }
+                elif map_has(cur_vals, e2.name) { map_remove(cur_vals, e2.name); }
+            }
             if not _w_is_pure(e2, known_vars) { push(out, map{ kind: "expr_stmt", expr: e2 }); }
         } elif k == "let" or k == "const" {
             let v2 = nil; if s.value != nil { v2 = _opt_wasm_expr(s.value, may_str, fnret, known_vars, cenv); }
             push(out, map{ kind: k, name: s.name, value: v2 });
-            if map_has(writes, s.name) and writes[s.name] == 1 {
-                let cv: any = _w_int_val(v2);
-                if cv != nil and _w_safe(cv) { cenv[s.name] = cv; }
+            let cv: any = _w_int_val(v2);
+            if cv != nil and _w_safe(cv) {
+                cur_vals[s.name] = cv;
+                if map_has(writes, s.name) and writes[s.name] == 1 { cenv[s.name] = cv; }
+            } elif map_has(cur_vals, s.name) {
+                map_remove(cur_vals, s.name);
             }
         } elif k == "assign" {
             let v3 = _opt_wasm_expr(s.value, may_str, fnret, known_vars, cenv);
             push(out, map{ kind: "assign", name: s.name, value: v3 });
+            let cv3: any = _w_int_val(v3);
+            if cv3 != nil and _w_safe(cv3) { cur_vals[s.name] = cv3; }
+            elif map_has(cur_vals, s.name) { map_remove(cur_vals, s.name); }
         } elif k == "return" {
             let rv = nil; if s.value != nil { rv = _opt_wasm_expr(s.value, may_str, fnret, known_vars, cenv); }
             push(out, map{ kind: "return", value: rv });
@@ -642,13 +736,38 @@ fn _opt_wasm_stmts(stmts, may_str, fnret, known_vars, writes, cenv) {
         } elif k == "block" {
             let bs = _opt_wasm_stmts(_wstmts(s), may_str, fnret, known_vars, writes, _w_copy_map(cenv));
             if len(bs) > 0 { push(out, map{ kind: "block", stmts: bs }); }
+            cur_vals = map{};
         } elif k == "while" {
             let wc = _opt_wasm_expr(s.cond, may_str, fnret, known_vars, cenv);
             let wcv: any = _w_int_val(wc);
-            if wcv == nil or wcv != 0 {
+            let ev: any = _w_eval_const_val(wc, cur_vals);
+            if (wcv == nil or wcv != 0) and (ev == nil or ev != 0) {
+                let entry_true = (wcv != nil and wcv != 0) or (ev != nil and ev != 0);
                 let wb = _opt_wasm_stmts(_wstmts(s.body), may_str, fnret, known_vars, writes, _w_copy_map(cenv));
-                push(out, map{ kind: "while", cond: wc, body: map{ kind: "block", stmts: wb } });
+                // Loop-invariant hoisting: lift pure invariant single-write let/const out of while body
+                let bw = map{};
+                _w_count_writes_stmts(wb, bw);
+                let wb2 = [];
+                let hi = 0;
+                while hi < len(wb) {
+                    let bs_i = wb[hi];
+                    let bk = bs_i.kind;
+                    let can_hoist = false;
+                    if (bk == "let" or bk == "const") and bs_i.value != nil and is_map(bs_i.value)
+                        and map_has(writes, bs_i.name) and writes[bs_i.name] == 1
+                        and (bs_i.value.kind == "binary" or bs_i.value.kind == "unary" or bs_i.value.kind == "call")
+                        and _w_is_pure(bs_i.value, known_vars)
+                        and (not _w_expr_reads_any(bs_i.value, bw)) {
+                        let tmp_set = map{}; tmp_set[bs_i.name] = true;
+                        if not _w_expr_reads_any(wc, tmp_set) { can_hoist = true; }
+                    }
+                    if can_hoist { push(out, bs_i); }
+                    else { push(wb2, bs_i); }
+                    hi = hi + 1;
+                }
+                push(out, map{ kind: "while", cond: wc, body: map{ kind: "block", stmts: wb2 }, entry_true: entry_true });
             }
+            cur_vals = map{};
         } elif k == "if" {
             let ic = _opt_wasm_expr(s.cond, may_str, fnret, known_vars, cenv);
             let icv: any = _w_int_val(ic);
@@ -678,8 +797,10 @@ fn _opt_wasm_stmts(stmts, may_str, fnret, known_vars, writes, cenv) {
                 if el != nil { el2 = map{ kind: "block", stmts: _opt_wasm_stmts(_wstmts(el), may_str, fnret, known_vars, writes, _w_copy_map(cenv)) }; }
                 push(out, map{ kind: "if", cond: ic, then: map{ kind: "block", stmts: tb2 }, elifs: elifs2, else: el2 });
             }
+            cur_vals = map{};
         } else {
             push(out, s);
+            cur_vals = map{};
         }
         i = i + 1;
     }
@@ -692,7 +813,8 @@ fn _w_drop_dead_lets(stmts, writes, reads) {
         if (k == "let" or k == "const") and map_has(writes, s.name) and writes[s.name] == 1 and not map_has(reads, s.name) and (s.value == nil or (is_map(s.value) and s.value.kind == "number")) {
             i = i + 1;
         } elif k == "while" {
-            push(out, map{ kind: "while", cond: s.cond, body: map{ kind: "block", stmts: _w_drop_dead_lets(_wstmts(s.body), writes, reads) } });
+            let et = try s.entry_true catch false;
+            push(out, map{ kind: "while", cond: s.cond, body: map{ kind: "block", stmts: _w_drop_dead_lets(_wstmts(s.body), writes, reads) }, entry_true: et });
             i = i + 1;
         } elif k == "if" {
             let elifs = try s.elifs catch nil; let elifs2 = [];
@@ -731,6 +853,55 @@ fn _opt_wasm_fn(fname, params, stmts, fnret, fnptype) {
     return _w_drop_dead_lets(opt1, writes, reads);
 }
 
+fn _w_reset_peep(slots) {
+    let pp = try slots["@peep"] catch nil;
+    if pp != nil { pp.set_pos = 0 - 1; }
+}
+fn _w_emit_local_set(c, slots, idx) {
+    let op_pos = len(c);
+    push(c, 33); _uleb(c, idx);
+    let pp = try slots["@peep"] catch nil;
+    if pp != nil { pp.op_pos = op_pos; pp.set_pos = len(c); pp.set_idx = idx; }
+}
+fn _w_try_rotl(args, c, slots, fnidx) {
+    if len(args) != 2 or not is_map(args[0]) or not is_map(args[1]) { return false; }
+    if args[0].kind != "call" or args[1].kind != "call" { return false; }
+    let f0 = try args[0].func.name catch nil;
+    let f1 = try args[1].func.name catch nil;
+    if len(args[0].args) != 2 or len(args[1].args) != 2 { return false; }
+    let shl_a: any = nil; let shr_a: any = nil;
+    if f0 == "bit_shl" and f1 == "bit_shr_u" { shl_a = args[0].args; shr_a = args[1].args; }
+    elif f0 == "bit_shr_u" and f1 == "bit_shl" { shl_a = args[1].args; shr_a = args[0].args; }
+    else { return false; }
+    if not _w_ast_eq(shl_a[0], shr_a[0]) or not _w_is_pure(shl_a[0], slots) { return false; }
+    let k1: any = _w_int_val(shl_a[1]);
+    let k2: any = _w_int_val(shr_a[1]);
+    if k1 != nil and k2 != nil and k1 >= 1 and k1 <= 63 and (k1 + k2) == 64 {
+        _we(shl_a[0], c, slots, fnidx);
+        push(c, 66); _sleb(c, k1);
+        push(c, 137);                                       // i64.rotl (0x89)
+        return true;
+    }
+    if is_map(shr_a[1]) and shr_a[1].kind == "binary" and shr_a[1].op == "-"
+        and _w_int_val(shr_a[1].left) == 64 and _w_ast_eq(shr_a[1].right, shl_a[1])
+        and _w_is_pure(shl_a[1], slots) {
+        _we(shl_a[0], c, slots, fnidx);
+        _we(shl_a[1], c, slots, fnidx);
+        push(c, 137);                                       // i64.rotl (0x89)
+        return true;
+    }
+    return false;
+}
+fn _w_extract_single_assign(stmts) {
+    if len(stmts) != 1 { return nil; }
+    let s = stmts[0];
+    if s.kind == "assign" { return map{ name: s.name, value: s.value }; }
+    if s.kind == "expr_stmt" and is_map(s.expr) and s.expr.kind == "assign" {
+        return map{ name: s.expr.name, value: s.expr.value };
+    }
+    return nil;
+}
+
 // ── direct i32 branch condition emitter (avoids i32→i64→i32 round-trip in if/while/and/or) ──
 fn _we_cond_i32(node, c, slots, fnidx, invert) {
     let k = node.kind;
@@ -747,8 +918,19 @@ fn _we_cond_i32(node, c, slots, fnidx, invert) {
             let rv: any = _w_int_val(node.right);
             if (op == "==" or op == "!=") and (rv == 0 or lv == 0) {
                 let target = node.left; if lv == 0 { target = node.right; }
-                _we(target, c, slots, fnidx);
                 let want_zero = (op == "==" and not invert) or (op == "!=" and invert);
+                // (x % 2^k) == 0 / != 0 is ALWAYS (x & (2^k - 1)) == 0 for all signed i64 (0 idiv!)
+                if is_map(target) and target.kind == "binary" and target.op == "%" {
+                    let mod_r: any = _w_int_val(target.right);
+                    if mod_r != nil and _w_pow2_shift(mod_r) >= 1 {
+                        _we(target.left, c, slots, fnidx);
+                        push(c, 66); _sleb(c, mod_r - 1); push(c, 131); // i64.and
+                        push(c, 80);                                    // i64.eqz
+                        if not want_zero { push(c, 69); }               // i32.eqz
+                        return nil;
+                    }
+                }
+                _we(target, c, slots, fnidx);
                 push(c, 80);                                // i64.eqz
                 if not want_zero { push(c, 69); }           // i32.eqz
                 return nil;
@@ -774,7 +956,14 @@ fn _we(node, c, slots, fnidx) {
     if k == "number" { push(c, 66); _sleb(c, num_floor(parse_number(node.value))); return nil; }   // i64.const
     if k == "ident" {
         if not map_has(slots, node.name) { _werr("unknown var " + node.name); }
-        push(c, 32); _uleb(c, slots[node.name]); return nil;                                       // local.get
+        let idx = slots[node.name];
+        let pp = try slots["@peep"] catch nil;
+        if pp != nil and pp.set_pos == len(c) and pp.set_idx == idx {
+            c[pp.op_pos] = 34;                              // fuse local.set + local.get → local.tee!
+            pp.set_pos = 0 - 1;
+            return nil;
+        }
+        push(c, 32); _uleb(c, idx); return nil;             // local.get
     }
     if k == "unary" and node.op == "-" {
         let opd = try node.operand catch nil; if opd == nil { opd = node.expr; }
@@ -788,16 +977,20 @@ fn _we(node, c, slots, fnidx) {
         let op = node.op;
         if op == "and" {                                    // short-circuit: a ≠ 0 ? (b ≠ 0) : 0
             _we_cond_i32(node.left, c, slots, fnidx, false);
+            _w_reset_peep(slots);
             push(c, 4); push(c, 126);                       // if (result i64)
             _we_cond_i32(node.right, c, slots, fnidx, false); push(c, 173);   // (b ≠ 0) as i64
+            _w_reset_peep(slots);
             push(c, 5); push(c, 66); push(c, 0);            // else i64.const 0
-            push(c, 11); return nil;                        // end
+            push(c, 11); _w_reset_peep(slots); return nil;  // end
         }
         if op == "or" {                                     // short-circuit: a ≠ 0 ? 1 : (b ≠ 0)
             _we_cond_i32(node.left, c, slots, fnidx, false);
+            _w_reset_peep(slots);
             push(c, 4); push(c, 126); push(c, 66); push(c, 1);
+            _w_reset_peep(slots);
             push(c, 5); _we_cond_i32(node.right, c, slots, fnidx, false); push(c, 173);
-            push(c, 11); return nil;
+            push(c, 11); _w_reset_peep(slots); return nil;
         }
         if op == "+" and (_is_str(node.left, slots) or _is_str(node.right, slots)) {   // string concat
             _we(node.left, c, slots, fnidx); _we(node.right, c, slots, fnidx);
@@ -822,6 +1015,24 @@ fn _we(node, c, slots, fnidx) {
                 if sh_l >= 1 { _we(node.right, c, slots, fnidx); push(c, 66); _sleb(c, sh_l); push(c, 134); return nil; }
             }
         }
+        // Strength reduction: signed division by 2 → exact branchless (x + (x >>> 63)) >> 1 (0 idiv!)
+        if op == "/" {
+            let rv_d: any = _w_int_val(node.right);
+            if rv_d == 2 {
+                if _w_is_nonneg(node.left) {
+                    _we(node.left, c, slots, fnidx); push(c, 66); push(c, 1); push(c, 136); return nil; // i64.shr_u 1
+                }
+                if is_map(node.left) and node.left.kind == "ident" and map_has(slots, node.left.name) {
+                    let didx = slots[node.left.name];
+                    _we(node.left, c, slots, fnidx);
+                    push(c, 32); _uleb(c, didx);
+                    push(c, 66); _sleb(c, 63); push(c, 136); // i64.shr_u 63 (sign bit 0 or 1)
+                    push(c, 124);                            // i64.add
+                    push(c, 66); push(c, 1); push(c, 135);   // i64.shr_s 1
+                    return nil;
+                }
+            }
+        }
         // Strength reduction: non-negative modulo by power of 2 → i64.and mask
         if op == "%" {
             let rv_r: any = _w_int_val(node.right);
@@ -829,12 +1040,20 @@ fn _we(node, c, slots, fnidx) {
                 _we(node.left, c, slots, fnidx); push(c, 66); _sleb(c, rv_r - 1); push(c, 131); return nil;
             }
         }
-        // Compact zero equality check → i64.eqz ; i64.extend_i32_u
+        // Compact zero equality check → i64.eqz ; i64.extend_i32_u (including (x % 2^k) == 0!)
         if op == "==" {
             let rv_z: any = _w_int_val(node.right);
             let lv_z: any = _w_int_val(node.left);
-            if rv_z == 0 { _we(node.left, c, slots, fnidx); push(c, 80); push(c, 173); return nil; }
-            if lv_z == 0 { _we(node.right, c, slots, fnidx); push(c, 80); push(c, 173); return nil; }
+            if rv_z == 0 or lv_z == 0 {
+                let zt = if lv_z == 0 { node.right } else { node.left };
+                if is_map(zt) and zt.kind == "binary" and zt.op == "%" {
+                    let zmr: any = _w_int_val(zt.right);
+                    if zmr != nil and _w_pow2_shift(zmr) >= 1 {
+                        _we(zt.left, c, slots, fnidx); push(c, 66); _sleb(c, zmr - 1); push(c, 131); push(c, 80); push(c, 173); return nil;
+                    }
+                }
+                _we(zt, c, slots, fnidx); push(c, 80); push(c, 173); return nil;
+            }
         }
         _we(node.left, c, slots, fnidx); _we(node.right, c, slots, fnidx);
         if op == "+" { push(c, 124); return nil; }          // i64.add
@@ -862,6 +1081,18 @@ fn _we(node, c, slots, fnidx) {
             _we(node.args[0], c, slots, fnidx);
             push(c, 167); push(c, 41); push(c, 0); push(c, 0); return nil;             // wrap ; i64.load
         }
+        // Native WASM 64-bit bitwise intrinsics + hardware i64.rotl (0x89) pattern recognition!
+        if len(node.args) == 2 and _w_is_bit_builtin(fname) {
+            if fname == "bit_or" and _w_try_rotl(node.args, c, slots, fnidx) { return nil; }
+            _we(node.args[0], c, slots, fnidx);
+            _we(node.args[1], c, slots, fnidx);
+            if fname == "bit_and"   { push(c, 131); return nil; } // i64.and (0x83)
+            if fname == "bit_or"    { push(c, 132); return nil; } // i64.or  (0x84)
+            if fname == "bit_xor"   { push(c, 133); return nil; } // i64.xor (0x85)
+            if fname == "bit_shl"   { push(c, 134); return nil; } // i64.shl (0x86)
+            if fname == "bit_shr"   { push(c, 135); return nil; } // i64.shr_s (0x87)
+            if fname == "bit_shr_u" { push(c, 136); return nil; } // i64.shr_u (0x88)
+        }
         if not map_has(fnidx, fname) { _werr("unknown fn " + fname); }
         let a = node.args; let i = 0;
         while i < len(a) { _we(a[i], c, slots, fnidx); i = i + 1; }
@@ -884,7 +1115,7 @@ fn _ws(node, c, slots, fnidx) {
         if is_map(ex) and ex.kind == "assign" {             // direct local.set (saves local.tee + drop)
             if not map_has(slots, ex.name) { _werr("unknown var " + ex.name); }
             _we(ex.value, c, slots, fnidx);
-            push(c, 33); _uleb(c, slots[ex.name]);
+            _w_emit_local_set(c, slots, slots[ex.name]);
             slots["@strvars"][ex.name] = _is_str(ex.value, slots);
             return nil;
         }
@@ -892,40 +1123,91 @@ fn _ws(node, c, slots, fnidx) {
     }
     if k == "let" or k == "const" or k == "assign" {
         if node.value != nil { _we(node.value, c, slots, fnidx); } else { push(c, 66); push(c, 0); }
-        push(c, 33); _uleb(c, slots[node.name]);                            // local.set
+        _w_emit_local_set(c, slots, slots[node.name]);
         slots["@strvars"][node.name] = _is_str(node.value, slots);          // track string-typed locals
         return nil;
     }
     if k == "return" {
         if node.value != nil { _we(node.value, c, slots, fnidx); } else { push(c, 66); push(c, 0); }
-        push(c, 15); return nil;                                            // return
+        push(c, 15); _w_reset_peep(slots); return nil;                      // return
     }
     if k == "if" {
-        _we_cond_i32(node.cond, c, slots, fnidx, false);
-        push(c, 4); push(c, 64);                                            // if (no result)
-        _wblock(_wstmts(node.then), c, slots, fnidx);
         let elifs = try node.elifs catch nil; let el = try node.else catch nil;
         let arms = []; if elifs != nil { arms = elifs; }
+        // Branchless WASM select (0x1B) lowering for pure `if cond { v = e1; } [else { v = e2; }]`
+        if len(arms) == 0 {
+            let ta: any = _w_extract_single_assign(_wstmts(node.then));
+            if ta != nil and map_has(slots, ta.name) and (not _is_str(ta.value, slots)) and _w_is_pure(ta.value, slots) {
+                let fval: any = nil;
+                if el != nil {
+                    let ea: any = _w_extract_single_assign(_wstmts(el));
+                    if ea != nil and ea.name == ta.name and (not _is_str(ea.value, slots)) and _w_is_pure(ea.value, slots) {
+                        fval = ea.value;
+                    }
+                } else {
+                    if not (map_has(slots["@strvars"], ta.name) and slots["@strvars"][ta.name]) {
+                        fval = map{ kind: "ident", name: ta.name };
+                    }
+                }
+                if fval != nil {
+                    _we(ta.value, c, slots, fnidx);                         // val1 (if true)
+                    _we(fval, c, slots, fnidx);                             // val2 (if false)
+                    _we_cond_i32(node.cond, c, slots, fnidx, false);        // cond i32
+                    push(c, 27);                                            // select (0x1B)!
+                    _w_emit_local_set(c, slots, slots[ta.name]);
+                    slots["@strvars"][ta.name] = false;
+                    return nil;
+                }
+            }
+        }
+        _we_cond_i32(node.cond, c, slots, fnidx, false);
+        _w_reset_peep(slots);
+        push(c, 4); push(c, 64);                                            // if (no result)
+        _wblock(_wstmts(node.then), c, slots, fnidx);
         let opened = 0; let ei = 0;
         while ei < len(arms) {                                              // each elif nests in the else
+            _w_reset_peep(slots);
             push(c, 5);                                                     // else
             _we_cond_i32(arms[ei].cond, c, slots, fnidx, false);
+            _w_reset_peep(slots);
             push(c, 4); push(c, 64); opened = opened + 1;
             _wblock(_wstmts(arms[ei].body), c, slots, fnidx);
             ei = ei + 1;
         }
-        if el != nil { push(c, 5); _wblock(_wstmts(el), c, slots, fnidx); }
+        if el != nil { _w_reset_peep(slots); push(c, 5); _wblock(_wstmts(el), c, slots, fnidx); }
         while opened > 0 { push(c, 11); opened = opened - 1; }              // close nested ifs
-        push(c, 11); return nil;                                            // end
+        push(c, 11); _w_reset_peep(slots); return nil;                      // end
     }
     if k == "while" {
+        let entry_true = try node.entry_true catch false;
+        if entry_true {
+            // Proved >= 1 iteration: bottom-tested `loop ... <cond> br_if 0 end` (no outer block, 1 branch/iter!)
+            _w_reset_peep(slots);
+            push(c, 3); push(c, 64);                                        // loop
+            _wblock(_wstmts(node.body), c, slots, fnidx);
+            _we_cond_i32(node.cond, c, slots, fnidx, false);
+            push(c, 13); push(c, 0);                                        // br_if 0 → loop start
+            push(c, 11); _w_reset_peep(slots); return nil;                  // end loop
+        }
+        if _w_is_small_pure_cond(node.cond, slots) {
+            // Guarded bottom-tested loop: entry `if`, then 1 single `br_if 0` per iteration!
+            _we_cond_i32(node.cond, c, slots, fnidx, false);
+            _w_reset_peep(slots);
+            push(c, 4); push(c, 64);                                        // if
+            push(c, 3); push(c, 64);                                        //   loop
+            _wblock(_wstmts(node.body), c, slots, fnidx);
+            _we_cond_i32(node.cond, c, slots, fnidx, false);
+            push(c, 13); push(c, 0);                                        //     br_if 0
+            push(c, 11); push(c, 11); _w_reset_peep(slots); return nil;     //   end loop ; end if
+        }
+        _w_reset_peep(slots);
         push(c, 2); push(c, 64);                                            // block
         push(c, 3); push(c, 64);                                            // loop
         _we_cond_i32(node.cond, c, slots, fnidx, true);                     // direct inverted i32 cmp
         push(c, 13); push(c, 1);                                            // br_if 1 → exit the block
         _wblock(_wstmts(node.body), c, slots, fnidx);
         push(c, 12); push(c, 0);                                            // br 0 → loop start
-        push(c, 11); push(c, 11); return nil;                               // end loop ; end block
+        push(c, 11); push(c, 11); _w_reset_peep(slots); return nil;         // end loop ; end block
     }
     if k == "print" {
         let v = node.value;
@@ -950,6 +1232,7 @@ fn _wfn(fname, params, raw_stmts, fnidx, sdata, smap, fnret, fnptype) {
     slots["@smap"] = smap;                               // deduplication table for string literals
     slots["@strvars"] = map{};                           // string-typed locals (static print/concat dispatch)
     slots["@fnret"] = fnret;                             // user fn return types
+    slots["@peep"] = map{ op_pos: 0, set_pos: 0 - 1, set_idx: 0 - 1 }; // local.set+local.get → local.tee peephole
     let sp = 0;                                          // seed params by their inferred type
     while sp < len(params) {
         if map_has(fnptype, fname) and sp < len(fnptype[fname]) and fnptype[fname][sp] == "str" { slots["@strvars"][_pname(params[sp])] = true; }
