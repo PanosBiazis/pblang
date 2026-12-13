@@ -1,6 +1,6 @@
-# PBLang Documentation Hub (`6.2.0`)
+# PBLang Documentation Hub (`6.3.0`)
 
-Welcome to the official documentation hub for **PBLang `6.2.0`**. Every guide below is organized by topic so you can quickly find language semantics, decoupled reuse & zero-import leaf micro-kernels, `PB-NooGraph` 8-silicon optimization, SIMD/THP auto-planner & 10-backend router, the hardened Sovereign Zero-Rust multi-core VM/JIT & Stage-4 Zero-C self-hosting compilers (`64/32/16/8-bit` + BSD/Mobile/WASI), security & supply-chain guarantees, real-time OS shield AV, DataFrames & SQL-Lite, formal theorem proving (`PBMathlib 357/357`), AI/BitNet/PBW, quantum computing, and full transparent performance benchmarks.
+Welcome to the official documentation hub for **PBLang `6.3.0`**. Every guide below is organized by topic so you can quickly find language semantics, decoupled reuse & zero-import leaf micro-kernels, `PB-NooGraph` 8-silicon optimization, zero-bloat binary-size budgets, full multi-resource telemetry & 10-backend routing, the hardened Sovereign Zero-Rust multi-core VM/JIT & compact Stage-4 Zero-C self-hosting compilers (`64/32/16/8-bit` + BSD/Mobile/WASI), security & supply-chain guarantees, real-time OS shield AV, DataFrames & SQL-Lite, formal theorem proving (`PBMathlib 405/405`), AI/BitNet/PBW, quantum computing, and full transparent performance & resource benchmarks.
 
 ---
 
@@ -8,7 +8,7 @@ Welcome to the official documentation hub for **PBLang `6.2.0`**. Every guide be
 
 | Guide | Description |
 | :--- | :--- |
-| [Open Benchmarks (All 96 Workloads × 17 Languages × 10 Backends)](BENCHMARKS.md) | Full zero-cherry-picking, zero-omission benchmark dossier across all 96 workloads (`[1]..[96]`) comparing all 10 `PBLang` backends against 17 programming languages (`NASM`, `Fortran`, `C`, `C++`, `Rust`, `Zig`, `Go`, `Java`, `JS/Node`, `Lua`, `Python`, `Perl`, `Ruby`, `AWK`, `Bash`), including every `#1` win, every remaining gap, Peak RSS, binary size, 8-silicon & 8-OS resource efficiency, `PBMathlib 357/357`, and reproducibility. |
+| [Open Benchmarks (All 108 Workloads × 17 Languages × Full Resource Telemetry)](BENCHMARKS.md) | Full zero-cherry-picking, zero-omission benchmark dossier across all 108 workloads (`[1]..[108]`) comparing all 10 `PBLang` backends against 17 programming languages with full `min/med/avg/max` CPU, RAM, Page Faults, Context Switches, Binary Size (`-26.64%` Stage-4 shrinkage), Energy/Thermal, Storage, GPU/TPU, UI/Browser, 8-silicon/8-OS efficiency, `PBMathlib 405/405`, and every remaining gap. |
 | [Language Semantics](Language_Semantics.md) | Core syntax, lexical scoping, closures, error handling (`try`/`catch`), `defer`, modules, contracts, and type rules. |
 | [Decoupled Reuse & Dependency Guide](DECOUPLED_REUSE_AND_DEPENDENCY_GUIDE.md) | 3-Tier Reuse Hierarchy (VM Builtins $\rightarrow$ 0-Import Leaf Micro-Kernels `binary_codec`/`text_primitives`/`cli_common`/`civil_date` $\rightarrow$ Domain Engines), deduplication map, honest Stage-3 vs Stage-4 dependency truth table, and `tools/pbreuse_audit.sapp`. |
 | [Execution Pipeline](Execution_pipeline.md) | End-to-end pipeline: Tokenizer $\rightarrow$ Parser $\rightarrow$ AST $\rightarrow$ Optimizing Bytecode / IR $\rightarrow$ Hardened Sovereign Zero-Rust Host VM/JIT (`runtime_stage3/`, multi-core `PBLANG_WORKERS`, `f64buf` `hpc_gemm`) or Pure-PBLang Native Compilers (`stdlib/native/`, Stage-4 Zero-C `stdlib/devtools/sovereign_pure_runtime.sapp`). |
