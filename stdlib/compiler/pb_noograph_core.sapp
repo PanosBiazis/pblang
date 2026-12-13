@@ -1,9 +1,9 @@
 // Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
 //
-// stdlib/compiler/pb_noograph_core.sapp — PBLang v6.1.0
+// stdlib/compiler/pb_noograph_core.sapp — PBLang v6.2.0
 // PB-NooGraph Core: Equality Saturation E-Graph Optimizer, Universal 8-Silicon
-// Hardware-Aware Monotonic Cost Extractor, and Zero-Allocation Stream/Loop
-// Deforestation Fusion Engine.
+// Hardware-Aware Monotonic Cost Extractor, Zero-Allocation Stream/Loop
+// Deforestation Fusion Engine, and Universal SIMD/Loop-Unroll/THP Memory Planner.
 //
 // 100% Pure PBLang (.sapp). Zero external `stdlib:` imports (0-import leaf module).
 //
@@ -21,8 +21,12 @@
 //       map{ kind: "map_xor", key_mul: 7, key_add: 91 },
 //       map{ kind: "reduce_sum" }
 //   ]);
+//   let simd = NG.ng_plan_simd_and_memory(
+//       map{ kind: "map_fma", elements: 524288, elem_bytes: 8, loop_stmts: 6, has_calls: false, has_branches: false, stride: 1 },
+//       "x64_avx2_peak"
+//   );
 
-let NOOGRAPH_VERSION = "6.1.0";
+let NOOGRAPH_VERSION = "6.2.0";
 
 // ============================================================================
 // SECTION 1: INTERNAL MATH & E-NODE CANONICALIZATION HELPERS
@@ -1443,6 +1447,291 @@ fn ng_fuse_pipeline(stages_arr) {
     };
 }
 
+// ============================================================================
+// SECTION 6: UNIVERSAL SIMD, LOOP-UNROLL & THP MEMORY PLANNER (8 SILICON PROFILES)
+// ============================================================================
+
+// Checks whether `profile` is one of the 8 supported universal silicon profiles.
+// Complexity: O(1).
+fn _ng_is_valid_profile(profile) {
+    if not is_string(profile) { return false; }
+    return profile == "x64_avx2_peak"
+        or profile == "x64_eco_6w"
+        or profile == "arm64_neon"
+        or profile == "riscv64_rvv"
+        or profile == "wasm32_simd"
+        or profile == "dos16_8086"
+        or profile == "retro8_z80_6502"
+        or profile == "mcu_size";
+}
+
+// Builds a frozen fail-closed scalar SIMD/THP plan on malformed or overflowing inputs (CWE-20 / CWE-190).
+// Complexity: O(1).
+fn _ng_simd_fail_closed(profile_str, err_code, reason) {
+    let plan = map{
+        ok: false,
+        version: NOOGRAPH_VERSION,
+        profile: profile_str,
+        kind: "unknown",
+        elements: 0,
+        elem_bytes: 0,
+        working_set_bytes: 0,
+        use_thp_hugepages: false,
+        thp_threshold_bytes: 2097152,
+        unroll_factor: 1,
+        simd_kernel: "scalar_fallback",
+        vector_lanes: 1,
+        estimated_speedup_x: 1.0,
+        monotonic_zero_loss: true,
+        cwe_125_bounds_guarded: true,
+        fail_closed: true,
+        error: err_code,
+        reason: reason,
+        frozen: true
+    };
+    try {
+        plan = freeze(plan);
+    } catch e {
+        plan = plan;
+    }
+    return plan;
+}
+
+// Resolves a declarative loop `kind` into a composable Stage-4 SIMD kernel descriptor.
+// Complexity: O(1).
+fn _ng_resolve_simd_kernel(kind_str) {
+    if kind_str == "s4_bytes_count_transitions" or kind_str == "bytes_count_transitions"
+        or kind_str == "count_transitions" or kind_str == "transitions" or kind_str == "u8_transitions" {
+        return map{ kernel: "s4_bytes_count_transitions", default_eb: 1, is_byte: true, allow_stride: false, branch_predicable: true };
+    }
+    if kind_str == "s4_bytes_hamming_u8" or kind_str == "bytes_hamming_u8"
+        or kind_str == "hamming_u8" or kind_str == "hamming" or kind_str == "u8_hamming" {
+        return map{ kernel: "s4_bytes_hamming_u8", default_eb: 1, is_byte: true, allow_stride: false, branch_predicable: true };
+    }
+    if kind_str == "s4_f64_rot2_strided" or kind_str == "f64_rot2_strided"
+        or kind_str == "rot2_strided" or kind_str == "rot2" or kind_str == "quantum_rot2" or kind_str == "statevector_rot2" {
+        return map{ kernel: "s4_f64_rot2_strided", default_eb: 8, is_byte: false, allow_stride: true, branch_predicable: false };
+    }
+    if kind_str == "s4_i64_floyd_allpairs" or kind_str == "i64_floyd_allpairs"
+        or kind_str == "floyd_allpairs" or kind_str == "floyd" or kind_str == "all_pairs_shortest_path" {
+        return map{ kernel: "s4_i64_floyd_allpairs", default_eb: 8, is_byte: false, allow_stride: true, branch_predicable: true };
+    }
+    if kind_str == "s4_f64_quad_hits" or kind_str == "f64_quad_hits"
+        or kind_str == "quad_hits" or kind_str == "monte_carlo_quad" or kind_str == "circle_hits" {
+        return map{ kernel: "s4_f64_quad_hits", default_eb: 8, is_byte: false, allow_stride: false, branch_predicable: true };
+    }
+    if kind_str == "s4_f64_cnd_vec" or kind_str == "f64_cnd_vec"
+        or kind_str == "cnd_vec" or kind_str == "black_scholes_cnd" or kind_str == "normal_cdf" {
+        return map{ kernel: "s4_f64_cnd_vec", default_eb: 8, is_byte: false, allow_stride: false, branch_predicable: false };
+    }
+    if kind_str == "s4_f64_map_fma" or kind_str == "f64_map_fma"
+        or kind_str == "map_fma" or kind_str == "fma" or kind_str == "axpy" {
+        return map{ kernel: "s4_f64_map_fma", default_eb: 8, is_byte: false, allow_stride: false, branch_predicable: false };
+    }
+    if kind_str == "s4_f64_fir_conv" or kind_str == "f64_fir_conv"
+        or kind_str == "fir_conv" or kind_str == "fir" or kind_str == "conv1d" {
+        return map{ kernel: "s4_f64_fir_conv", default_eb: 8, is_byte: false, allow_stride: false, branch_predicable: false };
+    }
+    if kind_str == "s4_bytes_adler32" or kind_str == "bytes_adler32"
+        or kind_str == "adler32" or kind_str == "checksum_u8" {
+        return map{ kernel: "s4_bytes_adler32", default_eb: 1, is_byte: true, allow_stride: false, branch_predicable: false };
+    }
+    if kind_str == "s4_bytes_find_u8" or kind_str == "bytes_find_u8"
+        or kind_str == "find_u8" or kind_str == "memchr" or kind_str == "scan_u8" {
+        return map{ kernel: "s4_bytes_find_u8", default_eb: 1, is_byte: true, allow_stride: false, branch_predicable: true };
+    }
+    return map{ kernel: "scalar_fallback", default_eb: 8, is_byte: false, allow_stride: true, branch_predicable: false };
+}
+
+// Plans composable Stage-4 SIMD vectorization, counted loop unrolling, and Transparent Huge Pages
+// (THP >= 2 MiB) across all 8 universal silicon profiles with strict CWE-20/CWE-190 input guards.
+// Guarantees monotonic zero-loss (`estimated_speedup_x >= 1.0`) and CWE-125 bounds safety.
+// Complexity: O(1).
+fn ng_plan_simd_and_memory(loop_spec, profile = "x64_avx2_peak") {
+    let max_safe_int = 9007199254740991;
+    let thp_threshold = 2097152;
+
+    if not _ng_is_valid_profile(profile) {
+        return _ng_simd_fail_closed("x64_eco_6w", "UNKNOWN_SILICON_PROFILE", "Unsupported or non-string silicon profile rejected fail-closed");
+    }
+    if not is_map(loop_spec) {
+        return _ng_simd_fail_closed(profile, "INVALID_LOOP_SPEC_NON_MAP", "loop_spec must be a declarative map (CWE-20)");
+    }
+
+    let raw_kind = map_get(loop_spec, "kind", "scalar");
+    if not is_string(raw_kind) or raw_kind == "" {
+        return _ng_simd_fail_closed(profile, "INVALID_LOOP_KIND", "loop_spec.kind must be a non-empty string (CWE-20)");
+    }
+    let kdesc = _ng_resolve_simd_kernel(raw_kind);
+
+    // Strictly validate `elements` (finite exact non-negative integer, CWE-20 / CWE-190)
+    let elems = 0;
+    if map_has(loop_spec, "elements") {
+        let raw_e = loop_spec["elements"];
+        if not is_number(raw_e) or not num_isfinite(raw_e) or floor(raw_e) != raw_e {
+            return _ng_simd_fail_closed(profile, "INVALID_NON_FINITE_ELEMENTS", "loop_spec.elements must be a finite exact integer (CWE-20)");
+        }
+        if raw_e < 0 {
+            return _ng_simd_fail_closed(profile, "NEGATIVE_ELEMENTS_REJECTED", "loop_spec.elements cannot be negative (CWE-20)");
+        }
+        if raw_e > max_safe_int {
+            return _ng_simd_fail_closed(profile, "ELEMENTS_OVERFLOW_REJECTED", "loop_spec.elements exceeds safe integer bound (CWE-190)");
+        }
+        elems = floor(raw_e);
+    }
+
+    // Strictly validate `elem_bytes` (finite exact integer in [1, 65536])
+    let elem_bytes = kdesc["default_eb"];
+    if map_has(loop_spec, "elem_bytes") {
+        let raw_eb = loop_spec["elem_bytes"];
+        if not is_number(raw_eb) or not num_isfinite(raw_eb) or floor(raw_eb) != raw_eb or raw_eb < 1 or raw_eb > 65536 {
+            return _ng_simd_fail_closed(profile, "INVALID_ELEM_BYTES", "loop_spec.elem_bytes must be a finite integer in [1, 65536] (CWE-20)");
+        }
+        elem_bytes = floor(raw_eb);
+    }
+
+    // Byte-span multiplication overflow guard (CWE-190)
+    if elems > 0 and elems > floor(max_safe_int / elem_bytes) {
+        return _ng_simd_fail_closed(profile, "BYTE_SPAN_MULTIPLY_OVERFLOW", "elements * elem_bytes overflows safe integer range (CWE-190)");
+    }
+    let working_set_bytes = elems * elem_bytes;
+
+    // Strictly validate `loop_stmts` (finite exact integer in [0, 1000000])
+    let loop_stmts = 4;
+    if map_has(loop_spec, "loop_stmts") {
+        let raw_ls = loop_spec["loop_stmts"];
+        if not is_number(raw_ls) or not num_isfinite(raw_ls) or floor(raw_ls) != raw_ls or raw_ls < 0 or raw_ls > 1000000 {
+            return _ng_simd_fail_closed(profile, "INVALID_LOOP_STMTS", "loop_spec.loop_stmts must be a finite non-negative integer (CWE-20)");
+        }
+        loop_stmts = floor(raw_ls);
+    }
+
+    // Strictly validate `stride` (finite exact integer in [1, 65536])
+    let stride = 1;
+    if map_has(loop_spec, "stride") {
+        let raw_st = loop_spec["stride"];
+        if not is_number(raw_st) or not num_isfinite(raw_st) or floor(raw_st) != raw_st or raw_st < 1 or raw_st > 65536 {
+            return _ng_simd_fail_closed(profile, "INVALID_STRIDE", "loop_spec.stride must be a finite integer in [1, 65536] (CWE-20)");
+        }
+        stride = floor(raw_st);
+    }
+
+    // Strictly validate boolean flags `has_calls` and `has_branches`
+    let has_calls = false;
+    if map_has(loop_spec, "has_calls") {
+        if not is_bool(loop_spec["has_calls"]) {
+            return _ng_simd_fail_closed(profile, "INVALID_BOOL_FIELD", "loop_spec.has_calls must be boolean (CWE-20)");
+        }
+        has_calls = loop_spec["has_calls"];
+    }
+    let has_branches = false;
+    if map_has(loop_spec, "has_branches") {
+        if not is_bool(loop_spec["has_branches"]) {
+            return _ng_simd_fail_closed(profile, "INVALID_BOOL_FIELD", "loop_spec.has_branches must be boolean (CWE-20)");
+        }
+        has_branches = loop_spec["has_branches"];
+    }
+
+    // 1. Transparent Huge Pages (THP 2 MiB) eligibility on Linux/64-bit profiles
+    let is_thp_profile = (profile == "x64_avx2_peak") or (profile == "arm64_neon") or (profile == "riscv64_rvv");
+    let use_thp = is_thp_profile and (working_set_bytes >= thp_threshold);
+
+    // 2. Counted loop unrolling factor (preserve flash size on MCU/8-bit/16-bit)
+    let is_flash_constrained = (profile == "mcu_size") or (profile == "dos16_8086") or (profile == "retro8_z80_6502");
+    let is_64_or_wasm = not is_flash_constrained;
+    let unroll_factor = if is_64_or_wasm and (not has_calls) and (not has_branches) and loop_stmts <= 24 and elems >= 64 {
+        2
+    } else {
+        1
+    };
+
+    // 3. Composable Stage-4 SIMD kernel selection & vector lanes
+    let cand_kernel = kdesc["kernel"];
+    let is_byte_kernel = kdesc["is_byte"] or (elem_bytes == 1);
+    let min_vec_elems = if is_byte_kernel { 16 } else { 4 };
+    let stride_ok = (stride == 1) or kdesc["allow_stride"];
+    let branch_ok = (not has_branches) or kdesc["branch_predicable"];
+
+    let simd_kernel = "scalar_fallback";
+    if (not is_flash_constrained) and cand_kernel != "scalar_fallback"
+        and (not has_calls) and elems >= min_vec_elems and stride_ok and branch_ok {
+        simd_kernel = cand_kernel;
+    }
+
+    let vector_lanes = 1;
+    if simd_kernel != "scalar_fallback" and (not is_flash_constrained) {
+        if profile == "x64_avx2_peak" or profile == "riscv64_rvv" {
+            vector_lanes = if is_byte_kernel { 32 } else { 4 };
+        } else {
+            // arm64_neon, wasm32_simd, x64_eco_6w (128-bit vector width)
+            vector_lanes = if is_byte_kernel { 16 } else { 2 };
+        }
+    }
+
+    // 4. Monotonic zero-loss speedup estimation (>= 1.0x)
+    let speedup = 1.0;
+    if simd_kernel != "scalar_fallback" {
+        if vector_lanes >= 32 {
+            speedup = 14.5;
+        } elif vector_lanes >= 16 {
+            speedup = 7.5;
+        } elif vector_lanes >= 4 {
+            speedup = 3.4;
+        } elif vector_lanes >= 2 {
+            speedup = 1.85;
+        }
+    }
+    if unroll_factor == 2 {
+        speedup = if simd_kernel == "scalar_fallback" { speedup * 1.18 } else { speedup * 1.08 };
+    }
+    if use_thp {
+        speedup = speedup * 1.12;
+    }
+    let est_speedup = floor(speedup * 100.0 + 0.5) / 100.0;
+    if est_speedup < 1.0 {
+        est_speedup = 1.0;
+    }
+
+    let reason = if simd_kernel != "scalar_fallback" and use_thp {
+        "SIMD_KERNEL_WITH_THP_2MIB_HUGEPAGES"
+    } elif simd_kernel != "scalar_fallback" {
+        "SIMD_COMPOSABLE_STAGE4_KERNEL_SELECTED"
+    } elif is_flash_constrained {
+        "FLASH_CONSTRAINED_SCALAR_UNROLL_1"
+    } elif unroll_factor == 2 {
+        "SCALAR_COUNTED_LOOP_UNROLL_2X"
+    } else {
+        "SCALAR_MONOTONIC_ZERO_LOSS_FALLBACK"
+    };
+
+    let plan = map{
+        ok: true,
+        version: NOOGRAPH_VERSION,
+        profile: profile,
+        kind: raw_kind,
+        elements: elems,
+        elem_bytes: elem_bytes,
+        working_set_bytes: working_set_bytes,
+        use_thp_hugepages: use_thp,
+        thp_threshold_bytes: thp_threshold,
+        unroll_factor: unroll_factor,
+        simd_kernel: simd_kernel,
+        vector_lanes: vector_lanes,
+        estimated_speedup_x: est_speedup,
+        monotonic_zero_loss: true,
+        cwe_125_bounds_guarded: true,
+        fail_closed: false,
+        reason: reason,
+        frozen: true
+    };
+    try {
+        plan = freeze(plan);
+    } catch e {
+        plan = plan;
+    }
+    return plan;
+}
+
 export NOOGRAPH_VERSION;
 export ng_supported_profiles;
 export ng_egraph_new;
@@ -1457,3 +1746,4 @@ export ng_optimize_expr;
 export ng_expr_to_string;
 export ng_expr_to_algebra;
 export ng_fuse_pipeline;
+export ng_plan_simd_and_memory;

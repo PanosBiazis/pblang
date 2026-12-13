@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
 //
-// stdlib/math/sovereign_lean_auto_tactics.sapp — PBLang v6.1.0
+// stdlib/math/sovereign_lean_auto_tactics.sapp — PBLang v6.2.0
 // Lean-4.36-Class Automated Theorem Prover & Proof-Producing Tactic Engine.
 //
 // 100% Pure PBLang (.sapp). Zero external `stdlib:` imports (0-import leaf module).
@@ -38,14 +38,17 @@
 //      `tac_congr` /           negation normalizer `push_neg`, explicit algebraic ideal witness
 //      `tac_positivity` /      `linear_combination`, PB-NooGraph `proof_carry_ir`, automated
 //      `tac_gcongr` /          polynomial ideal search `polyrith`, bounded bigint range decider
-//      `tac_aesop_lite` /      `decide_range` (CWE-400 capped), and `verify_cost_monotonic`.
-//      `tac_push_neg` /
-//      `tac_linear_combination` /
-//      `tac_proof_carry_ir` /
+//      `tac_aesop_lite` /      `decide_range` (CWE-400 capped), `verify_cost_monotonic`,
+//      `tac_push_neg` /        loop-unroll equivalence `verify_unroll_equiv`, CWE-125-free
+//      `tac_linear_combination` / SIMD lane bounds `verify_simd_lane_bounds`, and token-safe
+//      `tac_proof_carry_ir` /  algebraic abbreviation ring prover `abbrev_ring`.
 //      `tac_polyrith` /
 //      `tac_decide_range` /
-//      `tac_verify_cost_monotonic`
-//  14. `pbmathlib_auto_suite` — 272 verified mathematical theorems across all automated tactics.
+//      `tac_verify_cost_monotonic` /
+//      `tac_verify_unroll_equiv` /
+//      `tac_verify_simd_lane_bounds` /
+//      `tac_abbrev_ring`
+//  14. `pbmathlib_auto_suite` — 320 verified mathematical theorems across all automated tactics.
 //
 // Usage:
 //   let AUTO = import("stdlib:math/sovereign_lean_auto_tactics.sapp");
@@ -62,9 +65,12 @@
 //   let pr = AUTO.tac_polyrith("x^2 - y^2 = 0", ["x - y = 0"]);
 //   let dr = AUTO.tac_decide_range("n", 0, 50, "n^2 + n + 41 >= 41", "forall");
 //   let vm = AUTO.tac_verify_cost_monotonic(85, 23);
+//   let vu = AUTO.tac_verify_unroll_equiv("n", 4, ["n >= 0"]);
+//   let vs = AUTO.tac_verify_simd_lane_bounds("i", 32, "n", "cap", ["0 <= i", "i + 32 <= n", "n <= cap"]);
+//   let ar = AUTO.tac_abbrev_ring("s^2 - 2*p", "a^2 + b^2", map{ s: "a + b", p: "a * b" });
 //   let s = AUTO.pbmathlib_auto_suite();
 
-let LEAN_AUTO_VERSION = "6.1.0";
+let LEAN_AUTO_VERSION = "6.2.0";
 
 let _BI0 = bigint(0);
 let _BI1 = bigint(1);
@@ -9211,6 +9217,452 @@ fn tac_verify_cost_monotonic(orig_cost, opt_cost, hyps_arr = nil) {
 }
 
 // ============================================================================
+// SECTION 13E: `verify_unroll_equiv`, `verify_simd_lane_bounds` & `abbrev_ring`
+// ============================================================================
+
+// Parses a strict integer value in `[lo_bound, hi_bound]` (CWE-20 validated).
+// Rejects non-integers, malformed strings, and out-of-range values.
+// Complexity: O(digits(val)).
+fn _la_parse_bounded_int(val, lo_bound, hi_bound, label) {
+    let tv = type(val);
+    let bi = _BI0;
+    if tv == "number" {
+        if val != floor(val) {
+            throw label + " must be an exact integer";
+        }
+        bi = bigint(floor(val));
+    } elif tv == "bigint" {
+        bi = val;
+    } else {
+        let s = str_trim(str(val));
+        if len(s) == 0 {
+            throw label + " must be a non-empty integer";
+        }
+        let idx = 0;
+        if str_slice(s, 0, 1) == "-" {
+            if len(s) == 1 { throw label + " is not a valid integer"; }
+            idx = 1;
+        }
+        while idx < len(s) {
+            if not _la_char_digit(strcharcodeat(s, idx)) {
+                throw label + " must be an integer, got '" + s + "'";
+            }
+            idx = idx + 1;
+        }
+        bi = bigint(s);
+    }
+    if bi < bigint(lo_bound) or bi > bigint(hi_bound) {
+        throw label + " " + str(bi) + " out of CWE-20 bounds [" + str(lo_bound) + ", " + str(hi_bound) + "]";
+    }
+    return floor(parse_number(str(bi)));
+}
+
+// Checks whether a string is a valid ASCII identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+// Complexity: O(len(name)).
+fn _la_is_valid_ident(name) {
+    let s = str_trim(str(name));
+    if len(s) == 0 { return false; }
+    if not _la_char_ident_start(strcharcodeat(s, 0)) { return false; }
+    let i = 1;
+    while i < len(s) {
+        if not _la_char_ident_part(strcharcodeat(s, i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Picks a fresh identifier derived from `base` not appearing in `expr_s` or `hyps`.
+// Complexity: O(len(hyps) * len(expr_s)).
+fn _la_fresh_ident(base, expr_s, hyps) {
+    let cand = base;
+    let suffix = 0;
+    while true {
+        let used = str_index_of(expr_s, cand) >= 0;
+        let i = 0;
+        while (not used) and i < len(hyps) {
+            if str_index_of(hyps[i], cand) >= 0 { used = true; }
+            i = i + 1;
+        }
+        if not used { return cand; }
+        suffix = suffix + 1;
+        cand = base + "_" + str(suffix);
+    }
+    return cand;
+}
+
+// Formal Loop-Unrolling Equivalence Certificate (`verify_unroll_equiv`).
+// Certifies via `tac_omega` that unrolling a loop of trip count `n_expr` by
+// `factor_int` (`2 <= factor_int <= 16`, CWE-20 validated) preserves exact
+// iteration count: `n >= 0`, `q >= 0`, `0 <= r <= factor - 1`, `factor * q <= n`,
+// and satisfiable Euclidean decomposition `factor * q + r = n`.
+// Fails closed on `factor < 2`, `factor > 16`, negative `n`, or inconsistent hypotheses.
+// Complexity: O(tac_omega).
+fn tac_verify_unroll_equiv(n_expr, factor_int, hyps_arr = nil) {
+    let n_raw = str_trim(str(n_expr));
+    let factor_val = 0;
+    try {
+        factor_val = _la_parse_bounded_int(factor_int, 2, 16, "verify_unroll_equiv factor");
+    } catch e {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "verify_unroll_equiv",
+            n_expr: n_raw,
+            factor: factor_int,
+            safe_to_unroll: false,
+            certificate_verified: false,
+            engine_used: "none",
+            error: str(e)
+        };
+    }
+
+    try {
+        let n_s = _la_cm_format_cost(n_expr);
+        let clean_hyps = [];
+        if is_array(hyps_arr) {
+            let i = 0;
+            while i < len(hyps_arr) {
+                let hs = str_trim(str(hyps_arr[i]));
+                if len(hs) > 0 { push(clean_hyps, hs); }
+                i = i + 1;
+            }
+        }
+
+        let qv = _la_fresh_ident("_unroll_q", n_s, clean_hyps);
+        let rv = _la_fresh_ident("_unroll_r", n_s + " " + qv, clean_hyps);
+        let f_s = str(factor_val);
+        let fm1_s = str(factor_val - 1);
+
+        let euclid_hyps = [];
+        let hi = 0;
+        while hi < len(clean_hyps) {
+            push(euclid_hyps, clean_hyps[hi]);
+            hi = hi + 1;
+        }
+        push(euclid_hyps, f_s + " * " + qv + " + " + rv + " = (" + n_s + ")");
+        push(euclid_hyps, rv + " >= 0");
+        push(euclid_hyps, rv + " < " + f_s);
+
+        let ob_nonneg = "(" + n_s + ") >= 0";
+        let ob_q_nonneg = qv + " >= 0";
+        let ob_r_bound = rv + " <= " + fm1_s;
+        let ob_main_le = f_s + " * " + qv + " <= (" + n_s + ")";
+
+        let r_nn = tac_omega(clean_hyps, ob_nonneg);
+        let r_qn = tac_omega(euclid_hyps, ob_q_nonneg);
+        let r_rb = tac_omega(euclid_hyps, ob_r_bound);
+        let r_ml = tac_omega(euclid_hyps, ob_main_le);
+        let r_unsat = tac_omega(euclid_hyps, "false");
+
+        let nn_ok = r_nn["ok"] and r_nn["proved"] and r_nn["certificate_verified"];
+        let qn_ok = r_qn["ok"] and r_qn["proved"] and r_qn["certificate_verified"];
+        let rb_ok = r_rb["ok"] and r_rb["proved"] and r_rb["certificate_verified"];
+        let ml_ok = r_ml["ok"] and r_ml["proved"] and r_ml["certificate_verified"];
+        let sat_ok = r_unsat["ok"] and (not r_unsat["proved"]);
+        let proved = nn_ok and qn_ok and rb_ok and ml_ok and sat_ok;
+
+        return map{
+            ok: true,
+            proved: proved,
+            tactic: "verify_unroll_equiv",
+            n_expr: n_s,
+            factor: factor_val,
+            hyps: clean_hyps,
+            obligations: [ob_nonneg, ob_q_nonneg, ob_r_bound, ob_main_le],
+            nonneg_proved: nn_ok,
+            quotient_nonneg_proved: qn_ok,
+            remainder_bound_proved: rb_ok,
+            main_loop_bound_proved: ml_ok,
+            consistent: sat_ok,
+            safe_to_unroll: proved,
+            certificate_verified: proved,
+            engine_used: if proved { "omega" } else { "none" },
+            certificate: if proved {
+                map{
+                    kind: "loop_unroll_equivalence",
+                    factor: factor_val,
+                    decomposition: f_s + "*" + qv + " + " + rv + " = " + n_s,
+                    nonneg_cert: r_nn,
+                    quotient_cert: r_qn,
+                    remainder_cert: r_rb,
+                    main_bound_cert: r_ml
+                }
+            } else { nil }
+        };
+    } catch e {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "verify_unroll_equiv",
+            n_expr: n_raw,
+            factor: factor_val,
+            safe_to_unroll: false,
+            certificate_verified: false,
+            engine_used: "none",
+            error: str(e)
+        };
+    }
+}
+
+// Formal SIMD Vector Load Lane Bounds Certificate (`verify_simd_lane_bounds`).
+// Certifies via `tac_omega` that a `lane_width`-element SIMD vector load at `idx_var`
+// (`1 <= lane_width <= 64`, CWE-20 validated) is 100% free of buffer over-read (`CWE-125`)
+// by proving BOTH `idx_var >= 0` AND `idx_var + lane_width <= cap_expr` under consistent `hyps_arr`.
+// Fails closed whenever the tail bound, lower bound, or lane cap is violated.
+// Complexity: O(tac_omega).
+fn tac_verify_simd_lane_bounds(idx_var, lane_width, n_expr, cap_expr, hyps_arr = nil) {
+    let idx_raw = str_trim(str(idx_var));
+    let w_val = 0;
+    try {
+        w_val = _la_parse_bounded_int(lane_width, 1, 64, "verify_simd_lane_bounds lane_width");
+    } catch e {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "verify_simd_lane_bounds",
+            idx_var: idx_raw,
+            lane_width: lane_width,
+            safe_simd_load: false,
+            cwe_125_free: false,
+            certificate_verified: false,
+            engine_used: "none",
+            error: str(e)
+        };
+    }
+
+    try {
+        let idx_s = _la_cm_format_cost(idx_var);
+        let cap_s = _la_cm_format_cost(cap_expr);
+        let n_s = if n_expr == nil or len(str_trim(str(n_expr))) == 0 { "" } else { _la_cm_format_cost(n_expr) };
+        if len(n_s) > 0 {
+            let _chk_n = _la_lin_parse_expr(n_s);
+        }
+
+        let clean_hyps = [];
+        if is_array(hyps_arr) {
+            let i = 0;
+            while i < len(hyps_arr) {
+                let hs = str_trim(str(hyps_arr[i]));
+                if len(hs) > 0 { push(clean_hyps, hs); }
+                i = i + 1;
+            }
+        }
+
+        let ob_lo = "(" + idx_s + ") >= 0";
+        let ob_hi = "(" + idx_s + ") + " + str(w_val) + " <= (" + cap_s + ")";
+
+        let r_lo = tac_omega(clean_hyps, ob_lo);
+        let r_hi = tac_omega(clean_hyps, ob_hi);
+        let r_unsat = tac_omega(clean_hyps, "false");
+
+        let lo_ok = r_lo["ok"] and r_lo["proved"] and r_lo["certificate_verified"];
+        let hi_ok = r_hi["ok"] and r_hi["proved"] and r_hi["certificate_verified"];
+        let sat_ok = r_unsat["ok"] and (not r_unsat["proved"]);
+        let proved = lo_ok and hi_ok and sat_ok;
+
+        return map{
+            ok: true,
+            proved: proved,
+            tactic: "verify_simd_lane_bounds",
+            idx_var: idx_s,
+            lane_width: w_val,
+            n_expr: n_s,
+            cap_expr: cap_s,
+            hyps: clean_hyps,
+            obligations: [ob_lo, ob_hi],
+            lower_proved: lo_ok,
+            upper_proved: hi_ok,
+            consistent: sat_ok,
+            safe_simd_load: proved,
+            cwe_125_free: proved,
+            certificate_verified: proved,
+            engine_used: if proved { "omega" } else { "none" },
+            certificate: if proved {
+                map{
+                    kind: "simd_lane_bounds_cwe125",
+                    lane_width: w_val,
+                    lower_cert: r_lo,
+                    upper_cert: r_hi
+                }
+            } else { nil }
+        };
+    } catch e {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "verify_simd_lane_bounds",
+            idx_var: idx_raw,
+            lane_width: w_val,
+            safe_simd_load: false,
+            cwe_125_free: false,
+            certificate_verified: false,
+            engine_used: "none",
+            error: str(e)
+        };
+    }
+}
+
+// Performs one token-safe identifier-boundary substitution pass of `defs_map` over `expr_s`.
+// Identifiers are matched strictly at full ASCII token boundaries so prefixes never collide.
+// Complexity: O(len(expr_s)).
+fn _la_abbrev_subst_once(expr_s, defs_map) {
+    let n = len(expr_s);
+    let parts = [];
+    let changed = false;
+    let i = 0;
+    while i < n {
+        let cc = strcharcodeat(expr_s, i);
+        if _la_char_ident_start(cc) {
+            let st = i;
+            while i < n and _la_char_ident_part(strcharcodeat(expr_s, i)) {
+                i = i + 1;
+            }
+            let ident = str_slice(expr_s, st, i);
+            if map_has(defs_map, ident) {
+                push(parts, "(" + defs_map[ident] + ")");
+                changed = true;
+            } else {
+                push(parts, ident);
+            }
+        } else {
+            push(parts, str_slice(expr_s, i, i + 1));
+            i = i + 1;
+        }
+    }
+    return map{ text: str_join(parts, ""), changed: changed };
+}
+
+// Expands named algebraic abbreviations in `expr_s` with fixed-point cycle & size guards (CWE-400).
+// Complexity: O(passes * len(expanded)).
+fn _la_abbrev_expand(expr_s, defs_map, max_passes) {
+    let cur = expr_s;
+    let pass = 0;
+    while pass <= max_passes {
+        let step = _la_abbrev_subst_once(cur, defs_map);
+        if not step["changed"] {
+            return cur;
+        }
+        cur = step["text"];
+        if len(cur) > 8192 {
+            throw "abbrev_ring expansion exceeded CWE-400 size cap (8192 chars)";
+        }
+        pass = pass + 1;
+    }
+    throw "abbrev_ring cyclic abbreviation expansion detected (CWE-400)";
+}
+
+// Named Algebraic Abbreviation Ring Prover (`abbrev_ring`).
+// Expands up to 16 named algebraic abbreviations in `defs_map` (CWE-400 capped,
+// cycle-guarded) via token-safe identifier substitution and verifies the expanded
+// polynomial identity over Z[x_1, ..., x_n] via `tac_ring`.
+// Complexity: O(expansion + tac_ring).
+fn tac_abbrev_ring(lhs_str, rhs_str, defs_map = nil) {
+    let lhs_s = str_trim(str(lhs_str));
+    let rhs_s = str_trim(str(rhs_str));
+    if len(lhs_s) == 0 or len(rhs_s) == 0 {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "abbrev_ring",
+            expanded_lhs: lhs_s,
+            expanded_rhs: rhs_s,
+            certificate_verified: false,
+            engine_used: "none",
+            error: "abbrev_ring requires non-empty lhs_str and rhs_str"
+        };
+    }
+
+    let raw_defs = if defs_map == nil { map{} } else { defs_map };
+    if not is_map(raw_defs) {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "abbrev_ring",
+            expanded_lhs: lhs_s,
+            expanded_rhs: rhs_s,
+            certificate_verified: false,
+            engine_used: "none",
+            error: "abbrev_ring requires defs_map to be a map"
+        };
+    }
+
+    let raw_keys = map_keys(raw_defs);
+    if len(raw_keys) > 16 {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "abbrev_ring",
+            expanded_lhs: lhs_s,
+            expanded_rhs: rhs_s,
+            certificate_verified: false,
+            engine_used: "none",
+            error: "abbrev_ring definitions count " + str(len(raw_keys)) + " exceeds CWE-400 cap of 16"
+        };
+    }
+
+    try {
+        let clean_defs = map{};
+        let ki = 0;
+        while ki < len(raw_keys) {
+            let k = str_trim(str(raw_keys[ki]));
+            if not _la_is_valid_ident(k) {
+                throw "abbrev_ring invalid abbreviation identifier '" + k + "'";
+            }
+            let v = str_trim(str(raw_defs[raw_keys[ki]]));
+            if len(v) == 0 {
+                throw "abbrev_ring empty definition for '" + k + "'";
+            }
+            let _lex_v = _la_ring_lex(v);
+            clean_defs[k] = v;
+            ki = ki + 1;
+        }
+        let _lex_l = _la_ring_lex(lhs_s);
+        let _lex_r = _la_ring_lex(rhs_s);
+
+        let max_passes = len(raw_keys) + 1;
+        let exp_lhs = _la_abbrev_expand(lhs_s, clean_defs, max_passes);
+        let exp_rhs = _la_abbrev_expand(rhs_s, clean_defs, max_passes);
+
+        let r_rg = tac_ring(exp_lhs, exp_rhs);
+        let proved = r_rg["ok"] and r_rg["proved"];
+        return map{
+            ok: true,
+            proved: proved,
+            tactic: "abbrev_ring",
+            lhs: lhs_s,
+            rhs: rhs_s,
+            defs_count: len(raw_keys),
+            expanded_lhs: exp_lhs,
+            expanded_rhs: exp_rhs,
+            diff_nf: map_get(r_rg, "diff_nf", ""),
+            counterexample: map_get(r_rg, "counterexample", nil),
+            certificate_verified: proved,
+            engine_used: if proved { "abbrev+ring" } else { "none" },
+            certificate: if proved {
+                map{
+                    method: "abbrev_expansion_ring_nf",
+                    expanded_identity: exp_lhs + " = " + exp_rhs,
+                    defs_used: len(raw_keys),
+                    verified_by: "tac_ring"
+                }
+            } else { nil },
+            result: r_rg
+        };
+    } catch e {
+        return map{
+            ok: false,
+            proved: false,
+            tactic: "abbrev_ring",
+            expanded_lhs: lhs_s,
+            expanded_rhs: rhs_s,
+            certificate_verified: false,
+            engine_used: "none",
+            error: str(e)
+        };
+    }
+}
+
+// ============================================================================
 // SECTION 14: AUTOMATED MATHLIB VERIFICATION SUITE (`pbmathlib_auto_suite`)
 // ============================================================================
 
@@ -9255,12 +9707,12 @@ fn _la_z3xz3_add(a, b) {
     return [(a[0] + b[0]) % 3, (a[1] + b[1]) % 3];
 }
 
-// Runs and verifies 272 named mathematical theorems across `ring`, `linarith`, `omega`,
+// Runs and verifies 320 named mathematical theorems across `ring`, `linarith`, `omega`,
 // `grind`, `#grind_lint`, `simp`/`simp?`, `norm_num`, `tauto`, `decide`, `termination_by`,
 // finite algebraic structures, `field_simp`, `nlinarith`, `auto_super`, `calc`, `by_cases`,
 // `induction_poly`, `contrapose`, `exfalso`, `congr`, `positivity`, `gcongr`, `aesop_lite`,
-// `push_neg`, `linear_combination`, `proof_carry_ir`, `polyrith`, `decide_range`, and
-// `verify_cost_monotonic`.
+// `push_neg`, `linear_combination`, `proof_carry_ir`, `polyrith`, `decide_range`,
+// `verify_cost_monotonic`, `verify_unroll_equiv`, `verify_simd_lane_bounds`, and `abbrev_ring`.
 // Complexity: O(suite).
 fn pbmathlib_auto_suite() {
     let t0 = clock() * 1000.0;
@@ -10243,6 +10695,221 @@ fn pbmathlib_auto_suite() {
     let gc9 = tac_gcongr("2*a + 3*c + 5*e", "2*b + 3*d + 5*f", "<=", ["a <= b", "c <= d", "e <= f"]);
     _la_record_thm(thms, "gcongr_linear_4var_monotone", "gcongr", gc9["proved"] and gc9["subgoals_proved"] >= 3 and gc9["certificate_verified"], gc9["engine_used"] + ":" + str(gc9["subgoals_proved"]));
 
+    // --- Category 34: `verify_unroll_equiv` Loop Unrolling Equivalence Certificates (8 theorems) ---
+    let vu1 = tac_verify_unroll_equiv(64, 2);
+    _la_record_thm(thms, "unroll_equiv_concrete_2x_n64", "verify_unroll_equiv", vu1["ok"] and vu1["proved"] and vu1["safe_to_unroll"] and vu1["certificate_verified"] and vu1["engine_used"] == "omega", "n=64,f=2");
+
+    let vu2 = tac_verify_unroll_equiv(100, 4);
+    _la_record_thm(thms, "unroll_equiv_concrete_4x_n100", "verify_unroll_equiv", vu2["ok"] and vu2["proved"] and vu2["safe_to_unroll"] and vu2["certificate_verified"] and vu2["engine_used"] == "omega", "n=100,f=4");
+
+    let vu3 = tac_verify_unroll_equiv(103, 8);
+    _la_record_thm(thms, "unroll_equiv_concrete_8x_n103_rem", "verify_unroll_equiv", vu3["ok"] and vu3["proved"] and vu3["safe_to_unroll"] and vu3["certificate_verified"] and vu3["engine_used"] == "omega", "n=103,f=8,rem=7");
+
+    let vu4 = tac_verify_unroll_equiv(255, 16);
+    _la_record_thm(thms, "unroll_equiv_concrete_16x_n255", "verify_unroll_equiv", vu4["ok"] and vu4["proved"] and vu4["safe_to_unroll"] and vu4["certificate_verified"] and vu4["engine_used"] == "omega", "n=255,f=16");
+
+    let vu5 = tac_verify_unroll_equiv("n", 2, ["n >= 0"]);
+    _la_record_thm(thms, "unroll_equiv_symbolic_2x_nonneg", "verify_unroll_equiv", vu5["ok"] and vu5["proved"] and vu5["safe_to_unroll"] and vu5["certificate_verified"] and vu5["engine_used"] == "omega", "symbolic_n,f=2");
+
+    let vu6 = tac_verify_unroll_equiv("n - 2", 4, ["n >= 2"]);
+    _la_record_thm(thms, "unroll_equiv_symbolic_4x_shifted", "verify_unroll_equiv", vu6["ok"] and vu6["proved"] and vu6["safe_to_unroll"] and vu6["certificate_verified"] and vu6["engine_used"] == "omega", "n-2,f=4");
+
+    let vu7 = tac_verify_unroll_equiv("8*k + 3", 8, ["k >= 0"]);
+    _la_record_thm(thms, "unroll_equiv_symbolic_8x_affine", "verify_unroll_equiv", vu7["ok"] and vu7["proved"] and vu7["safe_to_unroll"] and vu7["certificate_verified"] and vu7["engine_used"] == "omega", "8k+3,f=8");
+
+    let vu8_neg = tac_verify_unroll_equiv(-4, 4);
+    let vu8_sneg = tac_verify_unroll_equiv("n", 4, ["n < 0"]);
+    let vu8_f0 = tac_verify_unroll_equiv("n", 0, ["n >= 0"]);
+    let vu8_f1 = tac_verify_unroll_equiv("n", 1, ["n >= 0"]);
+    let vu8_f17 = tac_verify_unroll_equiv("n", 17, ["n >= 0"]);
+    _la_record_thm(thms, "unroll_equiv_refute_neg_and_bad_factor", "verify_unroll_equiv",
+        vu8_neg["ok"] and (not vu8_neg["proved"]) and (not vu8_neg["safe_to_unroll"]) and
+        vu8_sneg["ok"] and (not vu8_sneg["proved"]) and (not vu8_sneg["safe_to_unroll"]) and
+        (not vu8_f0["ok"]) and (not vu8_f0["proved"]) and (not vu8_f0["safe_to_unroll"]) and
+        (not vu8_f1["ok"]) and (not vu8_f1["proved"]) and (not vu8_f1["safe_to_unroll"]) and
+        (not vu8_f17["ok"]) and (not vu8_f17["proved"]) and (not vu8_f17["safe_to_unroll"]),
+        "fail_closed_neg_n_f0_f1_f17");
+
+    // --- Category 35: `verify_simd_lane_bounds` CWE-125-Free SIMD Load Certificates (8 theorems) ---
+    let vs1 = tac_verify_simd_lane_bounds("i", 4, "n", "cap", ["0 <= i", "i + 4 <= n", "n <= cap"]);
+    _la_record_thm(thms, "simd_bounds_avx2_4_f64", "verify_simd_lane_bounds", vs1["ok"] and vs1["proved"] and vs1["safe_simd_load"] and vs1["cwe_125_free"] and vs1["certificate_verified"] and vs1["engine_used"] == "omega", "lane=4,f64");
+
+    let vs2 = tac_verify_simd_lane_bounds("i", 8, "n", "cap", ["0 <= i", "i + 8 <= n", "n <= cap"]);
+    _la_record_thm(thms, "simd_bounds_avx2_8_f32", "verify_simd_lane_bounds", vs2["ok"] and vs2["proved"] and vs2["safe_simd_load"] and vs2["cwe_125_free"] and vs2["certificate_verified"] and vs2["engine_used"] == "omega", "lane=8,f32");
+
+    let vs3 = tac_verify_simd_lane_bounds("i", 32, "n", "cap", ["0 <= i", "i + 32 <= n", "n <= cap"]);
+    _la_record_thm(thms, "simd_bounds_avx2_32_u8", "verify_simd_lane_bounds", vs3["ok"] and vs3["proved"] and vs3["safe_simd_load"] and vs3["cwe_125_free"] and vs3["certificate_verified"] and vs3["engine_used"] == "omega", "lane=32,u8");
+
+    let vs4_64 = tac_verify_simd_lane_bounds("i", 64, "n", "cap", ["0 <= i", "i + 64 <= n", "n <= cap"]);
+    let vs4_128 = tac_verify_simd_lane_bounds("i", 128, "n", "cap", ["0 <= i", "i + 128 <= n", "n <= cap"]);
+    _la_record_thm(thms, "simd_bounds_64_u8_and_cap128_rejected", "verify_simd_lane_bounds",
+        vs4_64["ok"] and vs4_64["proved"] and vs4_64["safe_simd_load"] and vs4_64["cwe_125_free"] and
+        (not vs4_128["ok"]) and (not vs4_128["proved"]) and (not vs4_128["safe_simd_load"]) and (not vs4_128["cwe_125_free"]),
+        "lane64_ok,lane128_capped");
+
+    let vs5 = tac_verify_simd_lane_bounds("i + 2", 16, "cols", "cols", ["i >= 0", "i + 18 <= cols"]);
+    _la_record_thm(thms, "simd_bounds_sobel_plus2_margin", "verify_simd_lane_bounds", vs5["ok"] and vs5["proved"] and vs5["safe_simd_load"] and vs5["cwe_125_free"] and vs5["certificate_verified"], "sobel_i+2+16<=cols");
+
+    let vs6 = tac_verify_simd_lane_bounds("i + 1", 32, "n", "cap", ["i >= 0", "i + 33 <= n", "n <= cap"]);
+    _la_record_thm(thms, "simd_bounds_rle_plus1_transition", "verify_simd_lane_bounds", vs6["ok"] and vs6["proved"] and vs6["safe_simd_load"] and vs6["cwe_125_free"] and vs6["certificate_verified"], "rle_i+1+32<=cap");
+
+    let vs7 = tac_verify_simd_lane_bounds("i", 16, 1024, 1024, ["i >= 0", "i <= 1008"]);
+    _la_record_thm(thms, "simd_bounds_concrete_1024_slice", "verify_simd_lane_bounds", vs7["ok"] and vs7["proved"] and vs7["safe_simd_load"] and vs7["cwe_125_free"] and vs7["certificate_verified"], "lane=16,cap=1024");
+
+    let vs8_tail = tac_verify_simd_lane_bounds("i", 32, "n", "cap", ["0 <= i", "i < n", "n <= cap"]);
+    let vs8_lo = tac_verify_simd_lane_bounds("i", 32, "n", "cap", ["i + 32 <= n", "n <= cap"]);
+    let vs8_w0 = tac_verify_simd_lane_bounds("i", 0, "n", "cap", ["0 <= i", "i <= cap"]);
+    _la_record_thm(thms, "simd_bounds_refute_cwe125_overread", "verify_simd_lane_bounds",
+        vs8_tail["ok"] and (not vs8_tail["proved"]) and (not vs8_tail["safe_simd_load"]) and (not vs8_tail["cwe_125_free"]) and
+        vs8_lo["ok"] and (not vs8_lo["proved"]) and (not vs8_lo["cwe_125_free"]) and
+        (not vs8_w0["ok"]) and (not vs8_w0["proved"]),
+        "fail_closed_cwe125_tail_lo_w0");
+
+    // --- Category 36: `abbrev_ring` Named Algebraic Abbreviation Ring Prover (8 theorems) ---
+    let ar1 = tac_abbrev_ring("e1^2 - 2*e2", "a^2 + b^2", map{ e1: "a + b", e2: "a * b" });
+    _la_record_thm(thms, "abbrev_ring_newton_s2_elem_sym", "abbrev_ring", ar1["ok"] and ar1["proved"] and ar1["certificate_verified"] and ar1["engine_used"] == "abbrev+ring", ar1["expanded_lhs"]);
+
+    let ar2 = tac_abbrev_ring("e1^3 - 3*e1*e2 + 3*e3", "a^3 + b^3 + c^3", map{ e1: "a + b + c", e2: "a*b + b*c + c*a", e3: "a*b*c" });
+    _la_record_thm(thms, "abbrev_ring_newton_s3_3var", "abbrev_ring", ar2["ok"] and ar2["proved"] and ar2["certificate_verified"] and ar2["engine_used"] == "abbrev+ring", "s3=e1^3-3e1e2+3e3");
+
+    let ar3 = tac_abbrev_ring("(x - r1)*(x - r2)", "x^2 - s*x + p", map{ s: "r1 + r2", p: "r1 * r2" });
+    _la_record_thm(thms, "abbrev_ring_vieta_quadratic", "abbrev_ring", ar3["ok"] and ar3["proved"] and ar3["certificate_verified"], ar3["expanded_rhs"]);
+
+    let ar4 = tac_abbrev_ring("(x - r1)*(x - r2)*(x - r3)", "x^3 - e1*x^2 + e2*x - e3", map{ e1: "r1 + r2 + r3", e2: "r1*r2 + r2*r3 + r3*r1", e3: "r1*r2*r3" });
+    _la_record_thm(thms, "abbrev_ring_vieta_cubic", "abbrev_ring", ar4["ok"] and ar4["proved"] and ar4["certificate_verified"], "vieta_3var");
+
+    let ar5 = tac_abbrev_ring("re^2 + im^2", "(a^2 + b^2)*(c^2 + d^2)", map{ re: "a*c - b*d", im: "a*d + b*c" });
+    _la_record_thm(thms, "abbrev_ring_complex_norm_mult", "abbrev_ring", ar5["ok"] and ar5["proved"] and ar5["certificate_verified"], ar5["expanded_lhs"]);
+
+    let ar6 = tac_abbrev_ring("p * u * v * w", "2*a^2*b^2 + 2*b^2*c^2 + 2*c^2*a^2 - a^4 - b^4 - c^4", map{ p: "a + b + c", u: "p - 2*a", v: "p - 2*b", w: "p - 2*c" });
+    _la_record_thm(thms, "abbrev_ring_heron_semiperimeter", "abbrev_ring", ar6["ok"] and ar6["proved"] and ar6["certificate_verified"], "chained_heron_16A^2");
+
+    let ar7 = tac_abbrev_ring("s^2 - s2", "2*a*b", map{ s: "a + b", s2: "a^2 + b^2" });
+    _la_record_thm(thms, "abbrev_ring_token_safe_prefix", "abbrev_ring", ar7["ok"] and ar7["proved"] and ar7["certificate_verified"], ar7["expanded_lhs"]);
+
+    let ar8_false = tac_abbrev_ring("s^2 - p", "a^2 + b^2", map{ s: "a + b", p: "a * b" });
+    let ar8_cyc = tac_abbrev_ring("x", "y", map{ x: "y + 1", y: "x + 1" });
+    let ar8_big = map{ d1: "a", d2: "a", d3: "a", d4: "a", d5: "a", d6: "a", d7: "a", d8: "a", d9: "a", d10: "a", d11: "a", d12: "a", d13: "a", d14: "a", d15: "a", d16: "a", d17: "a" };
+    let ar8_cap = tac_abbrev_ring("d1", "a", ar8_big);
+    _la_record_thm(thms, "abbrev_ring_refute_false_cycle_cap", "abbrev_ring",
+        ar8_false["ok"] and (not ar8_false["proved"]) and ar8_false["counterexample"] != nil and
+        (not ar8_cyc["ok"]) and (not ar8_cyc["proved"]) and
+        (not ar8_cap["ok"]) and (not ar8_cap["proved"]),
+        "fail_closed_false_cycle_cwe400");
+
+    // --- Category 37: Number Theory, Algebra, Geometry, Analysis & Compiler Classics (24 theorems) ---
+    let nt_f23 = tac_norm_num("mod_pow(2, 22, 23) = 1");
+    let nt_f29 = tac_norm_num("mod_pow(3, 28, 29) = 1");
+    let nt_p23 = tac_norm_num("is_prime(23) = 1");
+    let nt_p29 = tac_norm_num("is_prime(29) = 1");
+    _la_record_thm(thms, "norm_num_fermat_p23_and_p29", "norm_num", nt_f23["proved"] and nt_f29["proved"] and nt_p23["proved"] and nt_p29["proved"], "2^22%23=1,3^28%29=1");
+
+    let nt_w23 = tac_norm_num("fact(22) % 23 = 22");
+    let nt_w29 = tac_norm_num("fact(28) % 29 = 28");
+    _la_record_thm(thms, "norm_num_wilson_p23_and_p29", "norm_num", nt_w23["proved"] and nt_w29["proved"], "22!%23=22,28!%29=28");
+
+    let nt_e437 = tac_norm_num("mod_pow(5, 396, 437) = 1");
+    let nt_g437 = tac_norm_num("gcd(5, 437) = 1");
+    _la_record_thm(thms, "norm_num_euler_totient_mod437", "norm_num", nt_e437["proved"] and nt_g437["proved"], "5^396%437=1");
+
+    let nt_rsa437 = tac_norm_num("mod_pow(mod_pow(211, 5, 437), 317, 437) = 211");
+    let nt_rsa437_k = tac_norm_num("(5 * 317) % 396 = 1");
+    _la_record_thm(thms, "norm_num_rsa_p19_q23_roundtrip", "norm_num", nt_rsa437["proved"] and nt_rsa437_k["proved"], "p=19,q=23,n=437,m=211");
+
+    let nt_fl7 = tac_norm_num("29^2 - 5 * 13^2 = -4");
+    let nt_fl8 = tac_norm_num("47^2 - 5 * 21^2 = 4");
+    let nt_fl10 = tac_norm_num("123^2 - 5 * 55^2 = 4");
+    _la_record_thm(thms, "norm_num_lucas_fibonacci_pm4", "norm_num", nt_fl7["proved"] and nt_fl8["proved"] and nt_fl10["proved"], "L_n^2-5*F_n^2=+-4");
+
+    let nt_fd1 = tac_norm_num("8 * 18 = 144");
+    let nt_fd2 = tac_norm_num("13 * 29 = 377");
+    let nt_fd3 = tac_norm_num("21 * 47 = 987");
+    let nt_fd4 = tac_norm_num("18^2 - 2 = 322");
+    _la_record_thm(thms, "norm_num_fibonacci_lucas_doubling", "norm_num", nt_fd1["proved"] and nt_fd2["proved"] and nt_fd3["proved"] and nt_fd4["proved"], "F_2n=F_n*L_n");
+
+    let r44 = tac_ring(
+        "(a1^2 + a2^2 + a3^2 + a4^2)*(b1^2 + b2^2 + b3^2 + b4^2)",
+        "(a1*b1 - a2*b2 - a3*b3 - a4*b4)^2 + (a1*b2 + a2*b1 + a3*b4 - a4*b3)^2 + (a1*b3 - a2*b4 + a3*b1 + a4*b2)^2 + (a1*b4 + a2*b3 - a3*b2 + a4*b1)^2"
+    );
+    _la_record_thm(thms, "ring_euler_quaternion_four_square", "ring", r44["proved"], r44["diff_nf"]);
+
+    let r45_a = tac_ring("(x^2 - d*y^2)*(u^2 - d*v^2)", "(x*u + d*y*v)^2 - d*(x*v + y*u)^2");
+    let r45_b = tac_ring("(x^2 - d*y^2)*(u^2 - d*v^2)", "(x*u - d*y*v)^2 - d*(x*v - y*u)^2");
+    _la_record_thm(thms, "ring_brahmagupta_general_d_norm", "ring", r45_a["proved"] and r45_b["proved"], "both_signs=0");
+
+    let dg_lhs = "(a1^2 + a2^2 + a3^2 + a4^2 + a5^2 + a6^2 + a7^2 + a8^2)*(b1^2 + b2^2 + b3^2 + b4^2 + b5^2 + b6^2 + b7^2 + b8^2)";
+    let dg_c1 = "(a1*b1 - a2*b2 - a3*b3 - a4*b4 - a5*b5 - a6*b6 - a7*b7 - a8*b8)^2";
+    let dg_c2 = "(a1*b2 + a2*b1 + a3*b4 - a4*b3 + a5*b6 - a6*b5 - a7*b8 + a8*b7)^2";
+    let dg_c3 = "(a1*b3 - a2*b4 + a3*b1 + a4*b2 + a5*b7 + a6*b8 - a7*b5 - a8*b6)^2";
+    let dg_c4 = "(a1*b4 + a2*b3 - a3*b2 + a4*b1 + a5*b8 - a6*b7 + a7*b6 - a8*b5)^2";
+    let dg_c5 = "(a1*b5 - a2*b6 - a3*b7 - a4*b8 + a5*b1 + a6*b2 + a7*b3 + a8*b4)^2";
+    let dg_c6 = "(a1*b6 + a2*b5 - a3*b8 + a4*b7 - a5*b2 + a6*b1 - a7*b4 + a8*b3)^2";
+    let dg_c7 = "(a1*b7 + a2*b8 + a3*b5 - a4*b6 - a5*b3 + a6*b4 + a7*b1 - a8*b2)^2";
+    let dg_c8 = "(a1*b8 - a2*b7 + a3*b6 + a4*b5 - a5*b4 - a6*b3 + a7*b2 + a8*b1)^2";
+    let r46 = tac_ring(dg_lhs, dg_c1 + " + " + dg_c2 + " + " + dg_c3 + " + " + dg_c4 + " + " + dg_c5 + " + " + dg_c6 + " + " + dg_c7 + " + " + dg_c8);
+    _la_record_thm(thms, "ring_degen_8term_octonion_norm", "ring", r46["proved"], r46["diff_nf"]);
+
+    let tr_lin = tac_ring("(k*a11 + m*b11) + (k*a22 + m*b22) + (k*a33 + m*b33)", "k*(a11 + a22 + a33) + m*(b11 + b22 + b33)");
+    let tr_cyc = tac_ring(
+        "(a11*b11 + a12*b21 + a13*b31) + (a21*b12 + a22*b22 + a23*b32) + (a31*b13 + a32*b23 + a33*b33)",
+        "(b11*a11 + b12*a21 + b13*a31) + (b21*a12 + b22*a22 + b23*a32) + (b31*a13 + b32*a23 + b33*a33)"
+    );
+    _la_record_thm(thms, "ring_matrix_3x3_trace_linearity", "ring", tr_lin["proved"] and tr_cyc["proved"], "tr_linear_and_cyclic");
+
+    let r47 = tac_ring(
+        "2*(a*(a + b)*(a + c) + b*(b + c)*(b + a) + c*(c + a)*(c + b)) - 3*(a + b)*(b + c)*(c + a)",
+        "(a + b)*(a - b)^2 + (b + c)*(b - c)^2 + (c + a)*(c - a)^2"
+    );
+    _la_record_thm(thms, "ring_nesbitt_3var_sos_decomp", "ring", r47["proved"], r47["diff_nf"]);
+
+    let nl22 = tac_nlinarith([], "(a^2 + b^2 + c^2 + d^2)*(w^2 + x^2 + y^2 + z^2) >= (a*w + b*x + c*y + d*z)^2");
+    _la_record_thm(thms, "nlinarith_cauchy_schwarz_4var_sos", "nlinarith", nl22["proved"] and nl22["certificate_verified"], nl22["sos_expression"]);
+
+    let nl23 = tac_nlinarith([], "a^2*(b - c)^2 + b^2*(c - a)^2 + c^2*(a - b)^2 >= 0");
+    _la_record_thm(thms, "nlinarith_nesbitt_cyclic_sq_sos", "nlinarith", nl23["proved"] and nl23["certificate_verified"], nl23["sos_expression"]);
+
+    let sch4_r = tac_ring(
+        "2*(a^2*(a - b)*(a - c) + b^2*(b - c)*(b - a) + c^2*(c - a)*(c - b))",
+        "(a - b)^2*(a + b - c)^2 + (b - c)^2*(b + c - a)^2 + (c - a)^2*(c + a - b)^2"
+    );
+    let sch4_p = tac_positivity("(a - b)^2*(a + b - c)^2 + (b - c)^2*(b + c - a)^2 + (c - a)^2*(c + a - b)^2");
+    _la_record_thm(thms, "positivity_schur_3var_quartic_sos", "positivity", sch4_r["proved"] and sch4_p["proved"] and sch4_p["sign"] == "nonneg" and sch4_p["certificate_verified"], "ring+positivity:" + sch4_p["sign"]);
+
+    let ind15 = tac_induction_poly("n", "sum(i, 1, n, 4*i^3 + 6*i^2 + 4*i + 1)", "(n + 1)^4 - 1", 0);
+    _la_record_thm(thms, "induction_telescoping_fourth_powers", "induction_poly", ind15["proved"] and ind15["base_case"]["proved"] and ind15["inductive_step"]["proved"], "base=norm_num,step=ring");
+
+    let z23 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22];
+    let alg22 = verify_algebraic_laws("field", z23, fn(a, b) { return (a + b) % 23; }, map{ mul: fn(a, b) { return (a * b) % 23; } });
+    _la_record_thm(thms, "algebra_z23_is_field", "algebra", alg22["ok"], "laws=" + str(len(alg22["laws_checked"])));
+
+    let z21 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
+    let alg23_r = verify_algebraic_laws("ring", z21, fn(a, b) { return (a + b) % 21; }, map{ mul: fn(a, b) { return (a * b) % 21; } });
+    let alg23_f = verify_algebraic_laws("field", z21, fn(a, b) { return (a + b) % 21; }, map{ mul: fn(a, b) { return (a * b) % 21; } });
+    _la_record_thm(thms, "algebra_z21_ring_nonfield", "algebra", alg23_r["ok"] and (not alg23_f["ok"]) and alg23_f["counterexample"] != nil, "z21_ring_ok_field_cex");
+
+    let z20 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19];
+    let alg24 = verify_algebraic_laws("abelian_group", z20, fn(a, b) { return (a + b) % 20; });
+    _la_record_thm(thms, "algebra_z20_abelian_group", "algebra", alg24["ok"], "laws=" + str(len(alg24["laws_checked"])));
+
+    let pr9 = tac_polyrith("x^4 - y^4 = 0", ["x - y = 0"]);
+    _la_record_thm(thms, "polyrith_fourth_power_diff_ideal", "polyrith", pr9["ok"] and pr9["proved"] and pr9["certificate_verified"] and len(pr9["witness_found"]) == 1, pr9["witness_found"][0]["weight"]);
+
+    let pr10 = tac_polyrith("a^2 + b^2 + c^2 = 14", ["a + b + c = 6", "a*b + b*c + c*a = 11"]);
+    _la_record_thm(thms, "polyrith_3var_symmetric_elim", "polyrith", pr10["ok"] and pr10["proved"] and pr10["certificate_verified"] and len(pr10["witness_found"]) >= 2, pr10["engine_used"]);
+
+    let dr9 = tac_decide_range("n", 1, 10, "mod_pow(n, 10, 11) = 1", "forall");
+    _la_record_thm(thms, "decide_range_fermat_p11_residues", "decide_range", dr9["ok"] and dr9["proved"] and dr9["certificate_verified"] and dr9["checked_points"] == 10, "checked=10");
+
+    let dr10 = tac_decide_range("n", 0, 200, "(n * (n + 1) * (n + 2)) % 6 = 0", "forall");
+    _la_record_thm(thms, "decide_range_div6_consecutive_prod", "decide_range", dr10["ok"] and dr10["proved"] and dr10["certificate_verified"] and dr10["checked_points"] == 201, "checked=201");
+
+    let cm7 = tac_verify_cost_monotonic("16*n + 32", "4*n + 8", ["n >= 0"]);
+    _la_record_thm(thms, "cost_monotonic_avx2_unroll4_drop", "verify_cost_monotonic", cm7["ok"] and cm7["proved"] and cm7["monotonic_zero_loss"] and cm7["certificate_verified"] and cm7["engine_used"] == "omega", "16n+32->4n+8");
+
+    let cm8_ok = tac_verify_cost_monotonic(512, 64);
+    let cm8_reg = tac_verify_cost_monotonic("4*n + 8", "8*n + 4", ["n >= 10"]);
+    _la_record_thm(thms, "cost_monotonic_simd_fusion_and_reg", "verify_cost_monotonic", cm8_ok["ok"] and cm8_ok["proved"] and cm8_ok["monotonic_zero_loss"] and cm8_reg["ok"] and (not cm8_reg["proved"]) and (not cm8_reg["monotonic_zero_loss"]), "512->64_ok,reg_refuted");
+
     let proved_cnt = 0;
     let i = 0;
     while i < len(thms) {
@@ -10299,4 +10966,7 @@ export tac_proof_carry_ir;
 export tac_polyrith;
 export tac_decide_range;
 export tac_verify_cost_monotonic;
+export tac_verify_unroll_equiv;
+export tac_verify_simd_lane_bounds;
+export tac_abbrev_ring;
 export pbmathlib_auto_suite;
