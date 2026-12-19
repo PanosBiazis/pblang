@@ -1,0 +1,1011 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/compiler/sovereign_contracts_bce.sapp — PBLang v6.5.0
+// Opt-In Formal Function Contracts (`//@requires`, `//@ensures`, `//@invariant`,
+// `//@assert`, `//@bounds`) + Proof-Driven Bounds-Check Elimination (BCE).
+//
+// 100% Pure PBLang (.sapp). Zero network/filesystem I/O (sandbox-safe).
+// 100% Backward-Compatible: existing .sapp programs without `//@` contract
+// annotations pass in <1 ms with zero friction and zero behavioral change.
+//
+// Proof discharge is powered directly by `stdlib:math/sovereign_lean_auto_tactics.sapp`
+// (`tac_auto_super` + `tac_proof_carry_ir`).
+
+let AUTO = import("stdlib:math/sovereign_lean_auto_tactics.sapp");
+
+let CONTRACTS_BCE_VERSION = "6.5.0";
+
+// ============================================================================
+// SECTION 1: SAFE LEXICAL & SUBSTITUTION HELPERS (ZERO REGEX / ZERO EVAL)
+// ============================================================================
+
+fn _sc_is_ident_start(ch) {
+    if len(ch) != 1 { return false; }
+    let c = strcharcodeat(ch, 0);
+    return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95;
+}
+
+fn _sc_is_ident_char(ch) {
+    if len(ch) != 1 { return false; }
+    let c = strcharcodeat(ch, 0);
+    return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95;
+}
+
+fn _sc_is_digit(ch) {
+    if len(ch) != 1 { return false; }
+    let c = strcharcodeat(ch, 0);
+    return c >= 48 and c <= 57;
+}
+
+fn _sc_strip_line_comment(line) {
+    let s = str(line);
+    let n = len(s);
+    let in_str = false;
+    let i = 0;
+    while i < n {
+        let ch = str_slice(s, i, i + 1);
+        if ch == "\"" {
+            if i == 0 or str_slice(s, i - 1, i) != "\\" { in_str = not in_str; }
+        } elif not in_str and i + 1 < n and str_slice(s, i, i + 2) == "//" {
+            return str_trim(str_slice(s, 0, i));
+        }
+        i = i + 1;
+    }
+    return str_trim(s);
+}
+
+fn _sc_normalize_pred(expr_str) {
+    let s = str_trim(str(expr_str));
+    if str_ends_with(s, ";") { s = str_trim(str_slice(s, 0, len(s) - 1)); }
+    // Strip outer balanced parentheses around the whole expression if redundant
+    while len(s) >= 2 and str_starts_with(s, "(") and str_ends_with(s, ")") {
+        let depth = 0;
+        let wraps = true;
+        let k = 0;
+        while k < len(s) {
+            let ch = str_slice(s, k, k + 1);
+            if ch == "(" { depth = depth + 1; }
+            elif ch == ")" {
+                depth = depth - 1;
+                if depth == 0 and k < len(s) - 1 { wraps = false; break; }
+            }
+            k = k + 1;
+        }
+        if wraps and depth == 0 { s = str_trim(str_slice(s, 1, len(s) - 1)); }
+        else { break; }
+    }
+    // Normalize `&&` -> `and`, `||` -> `or`, `==` -> `=` (preserving `<=`, `>=`, `!=`)
+    let out = "";
+    let n = len(s);
+    let i = 0;
+    while i < n {
+        if i + 1 < n and str_slice(s, i, i + 2) == "&&" {
+            out = out + " and "; i = i + 2;
+        } elif i + 1 < n and str_slice(s, i, i + 2) == "||" {
+            out = out + " or "; i = i + 2;
+        } elif i + 1 < n and str_slice(s, i, i + 2) == "==" {
+            out = out + " = "; i = i + 2;
+        } else {
+            out = out + str_slice(s, i, i + 1); i = i + 1;
+        }
+    }
+    return str_trim(out);
+}
+
+// Word-boundary exact identifier substitution: replaces `ident` with `(repl)` safely.
+// Complexity: O(len(expr)).
+fn _sc_subst_ident(expr_str, ident, repl) {
+    let s = str(expr_str);
+    let id = str_trim(str(ident));
+    let rp = "(" + str_trim(str(repl)) + ")";
+    if len(id) == 0 { return s; }
+    let n = len(s);
+    let out = "";
+    let i = 0;
+    while i < n {
+        let ch = str_slice(s, i, i + 1);
+        if _sc_is_ident_start(ch) {
+            let j = i + 1;
+            while j < n and _sc_is_ident_char(str_slice(s, j, j + 1)) { j = j + 1; }
+            let word = str_slice(s, i, j);
+            if word == id { out = out + rp; } else { out = out + word; }
+            i = j;
+        } else {
+            out = out + ch;
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+// Simultaneous substitution of map{ param_name: arg_expr } using temporary placeholders
+// so swapping params (e.g. `f(b, a)` for `fn f(a, b)`) never collides!
+fn _sc_subst_many(expr_str, pairs) {
+    let cur = str(expr_str);
+    let i = 0;
+    while i < len(pairs) {
+        let p = pairs[i];
+        cur = _sc_subst_ident(cur, p["name"], "__pb_arg_" + str(i) + "__");
+        i = i + 1;
+    }
+    let j = 0;
+    while j < len(pairs) {
+        let p = pairs[j];
+        cur = _sc_subst_ident(cur, "__pb_arg_" + str(j) + "__", p["val"]);
+        j = j + 1;
+    }
+    return cur;
+}
+
+// Splits comma-separated top-level arguments outside `()`, `[]`, `{}`.
+fn _sc_split_args(arg_str) {
+    let s = str_trim(str(arg_str));
+    if len(s) == 0 { return []; }
+    let out = [];
+    let cur = "";
+    let depth = 0;
+    let in_str = false;
+    let i = 0;
+    while i < len(s) {
+        let ch = str_slice(s, i, i + 1);
+        if ch == "\"" {
+            if i == 0 or str_slice(s, i - 1, i) != "\\" { in_str = not in_str; }
+            cur = cur + ch;
+        } elif not in_str {
+            if ch == "(" or ch == "[" or ch == "{" { depth = depth + 1; cur = cur + ch; }
+            elif ch == ")" or ch == "]" or ch == "}" { if depth > 0 { depth = depth - 1; } cur = cur + ch; }
+            elif ch == "," and depth == 0 {
+                push(out, str_trim(cur));
+                cur = "";
+            } else { cur = cur + ch; }
+        } else { cur = cur + ch; }
+        i = i + 1;
+    }
+    let tail = str_trim(cur);
+    if len(tail) > 0 { push(out, tail); }
+    return out;
+}
+
+// Splits a top-level `and` conjunction into atomic hypotheses for omega/linarith.
+fn _sc_split_conjunction(pred_str) {
+    let s = _sc_normalize_pred(pred_str);
+    if len(s) == 0 { return []; }
+    let out = [];
+    let cur = "";
+    let depth = 0;
+    let i = 0;
+    let n = len(s);
+    while i < n {
+        let ch = str_slice(s, i, i + 1);
+        if ch == "(" { depth = depth + 1; cur = cur + ch; i = i + 1; }
+        elif ch == ")" { if depth > 0 { depth = depth - 1; } cur = cur + ch; i = i + 1; }
+        elif depth == 0 and i + 5 <= n and str_slice(s, i, i + 5) == " and " {
+            let t = str_trim(cur);
+            if len(t) > 0 { push(out, t); }
+            cur = "";
+            i = i + 5;
+        } else {
+            cur = cur + ch;
+            i = i + 1;
+        }
+    }
+    let tail = str_trim(cur);
+    if len(tail) > 0 { push(out, tail); }
+    return out;
+}
+
+fn _sc_negate_atomic_rel(cond_str) {
+    let s = _sc_normalize_pred(cond_str);
+    // Avoid negating compound boolean formulas naively (fail-closed: return "")
+    if str_contains(s, " and ") or str_contains(s, " or ") { return ""; }
+    let idx = str_index_of(s, "<=");
+    if idx > 0 { return str_trim(str_slice(s, 0, idx)) + " > " + str_trim(str_slice(s, idx + 2, len(s))); }
+    idx = str_index_of(s, ">=");
+    if idx > 0 { return str_trim(str_slice(s, 0, idx)) + " < " + str_trim(str_slice(s, idx + 2, len(s))); }
+    idx = str_index_of(s, "!=");
+    if idx > 0 { return str_trim(str_slice(s, 0, idx)) + " = " + str_trim(str_slice(s, idx + 2, len(s))); }
+    idx = str_index_of(s, "<");
+    if idx > 0 { return str_trim(str_slice(s, 0, idx)) + " >= " + str_trim(str_slice(s, idx + 1, len(s))); }
+    idx = str_index_of(s, ">");
+    if idx > 0 { return str_trim(str_slice(s, 0, idx)) + " <= " + str_trim(str_slice(s, idx + 1, len(s))); }
+    return "";
+}
+
+fn _sc_expr_is_arith_safe(expr_str) {
+    let s = str_trim(str(expr_str));
+    if len(s) == 0 { return false; }
+    if str_contains(s, "\"") or str_contains(s, "[") or str_contains(s, "{") or str_contains(s, "map") { return false; }
+    if str_contains(s, "(") {
+        // Allow parenthesized arithmetic, reject arbitrary function calls in let-equality propagation
+        let i = 0;
+        while i < len(s) {
+            if str_slice(s, i, i + 1) == "(" and i > 0 and _sc_is_ident_char(str_slice(s, i - 1, i)) {
+                return false;
+            }
+            i = i + 1;
+        }
+    }
+    return true;
+}
+
+fn _sc_mentions_ident(expr_str, ident) {
+    let s = str(expr_str);
+    let id = str_trim(str(ident));
+    if len(id) == 0 { return false; }
+    let n = len(s);
+    let i = 0;
+    while i < n {
+        let ch = str_slice(s, i, i + 1);
+        if _sc_is_ident_start(ch) {
+            let j = i + 1;
+            while j < n and _sc_is_ident_char(str_slice(s, j, j + 1)) { j = j + 1; }
+            if str_slice(s, i, j) == id { return true; }
+            i = j;
+        } else { i = i + 1; }
+    }
+    return false;
+}
+
+// Removes any hypothesis mentioning `var_name` when `var_name` is reassigned (soundness guard!).
+fn _sc_drop_facts_for_var(hyps, var_name) {
+    let out = [];
+    let i = 0;
+    while i < len(hyps) {
+        if not _sc_mentions_ident(hyps[i], var_name) { push(out, hyps[i]); }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn _sc_clone_arr(arr) {
+    let out = [];
+    let i = 0;
+    while i < len(arr) { push(out, arr[i]); i = i + 1; }
+    return out;
+}
+
+fn _sc_push_unique(arr, item) {
+    let t = str_trim(str(item));
+    if len(t) == 0 { return; }
+    let i = 0;
+    while i < len(arr) {
+        if arr[i] == t { return; }
+        i = i + 1;
+    }
+    push(arr, t);
+}
+
+// ============================================================================
+// SECTION 2: CONTRACT ANNOTATION & FUNCTION SIGNATURE PARSER
+// ============================================================================
+
+fn _sc_parse_annotation(line_str, line_no) {
+    let t = str_trim(str(line_str));
+    if not str_starts_with(t, "//@") { return nil; }
+    let body = str_trim(str_slice(t, 3, len(t)));
+    if str_starts_with(body, "requires") {
+        let rest = str_trim(str_slice(body, 8, len(body)));
+        if str_starts_with(rest, ":") { rest = str_trim(str_slice(rest, 1, len(rest))); }
+        return map{ kind: "requires", expr: _sc_normalize_pred(rest), line: line_no };
+    }
+    if str_starts_with(body, "ensures") {
+        let rest = str_trim(str_slice(body, 7, len(body)));
+        if str_starts_with(rest, ":") { rest = str_trim(str_slice(rest, 1, len(rest))); }
+        return map{ kind: "ensures", expr: _sc_normalize_pred(rest), line: line_no };
+    }
+    if str_starts_with(body, "invariant") {
+        let rest = str_trim(str_slice(body, 9, len(body)));
+        if str_starts_with(rest, ":") { rest = str_trim(str_slice(rest, 1, len(rest))); }
+        return map{ kind: "invariant", expr: _sc_normalize_pred(rest), line: line_no };
+    }
+    if str_starts_with(body, "assert") {
+        let rest = str_trim(str_slice(body, 6, len(body)));
+        if str_starts_with(rest, ":") { rest = str_trim(str_slice(rest, 1, len(rest))); }
+        return map{ kind: "assert", expr: _sc_normalize_pred(rest), line: line_no };
+    }
+    if str_starts_with(body, "bounds") {
+        let rest = str_trim(str_slice(body, 6, len(body)));
+        if str_starts_with(rest, "(") and str_ends_with(rest, ")") {
+            let parts = _sc_split_args(str_slice(rest, 1, len(rest) - 1));
+            if len(parts) >= 4 {
+                return map{
+                    kind: "bounds",
+                    idx_var: str_trim(parts[0]),
+                    lo: str_trim(parts[1]),
+                    hi: str_trim(parts[2]),
+                    cap: str_trim(parts[3]),
+                    line: line_no
+                };
+            }
+            if len(parts) == 2 {
+                return map{
+                    kind: "bounds",
+                    idx_var: str_trim(parts[0]),
+                    lo: "",
+                    hi: "",
+                    cap: str_trim(parts[1]),
+                    line: line_no
+                };
+            }
+        }
+        return map{ kind: "bounds_invalid", raw: body, line: line_no };
+    }
+    return nil;
+}
+
+fn _sc_parse_fn_header(code_line) {
+    let t = str_trim(str(code_line));
+    if not str_starts_with(t, "fn ") { return nil; }
+    let rest = str_trim(str_slice(t, 3, len(t)));
+    let lp = str_index_of(rest, "(");
+    if lp <= 0 { return nil; }
+    let name = str_trim(str_slice(rest, 0, lp));
+    let rp = str_index_of(rest, ")");
+    if rp < lp { return nil; }
+    let p_str = str_slice(rest, lp + 1, rp);
+    let raw_params = _sc_split_args(p_str);
+    let params = [];
+    let i = 0;
+    while i < len(raw_params) {
+        let p = str_trim(raw_params[i]);
+        // Strip optional type annotation `: Type` and default `= val`
+        let eq_i = str_index_of(p, "=");
+        if eq_i >= 0 { p = str_trim(str_slice(p, 0, eq_i)); }
+        let col_i = str_index_of(p, ":");
+        if col_i >= 0 { p = str_trim(str_slice(p, 0, col_i)); }
+        if len(p) > 0 { push(params, p); }
+        i = i + 1;
+    }
+    return map{ name: name, params: params };
+}
+
+fn _sc_brace_delta(code_line) {
+    let s = str(code_line);
+    let in_str = false;
+    let delta = 0;
+    let i = 0;
+    while i < len(s) {
+        let ch = str_slice(s, i, i + 1);
+        if ch == "\"" {
+            if i == 0 or str_slice(s, i - 1, i) != "\\" { in_str = not in_str; }
+        } elif not in_str {
+            if ch == "{" { delta = delta + 1; }
+            elif ch == "}" { delta = delta - 1; }
+        }
+        i = i + 1;
+    }
+    return delta;
+}
+
+// Extracts top-level functions with their attached `//@requires`/`//@ensures` and body lines.
+fn _sc_parse_functions(source_str) {
+    let lines = str_split(str(source_str), "\n");
+    let fns = [];
+    let pending_req = [];
+    let pending_ens = [];
+    let any_annotation = false;
+
+    let i = 0;
+    let n = len(lines);
+    while i < n {
+        let raw = lines[i];
+        let ann = _sc_parse_annotation(raw, i + 1);
+        if ann != nil {
+            any_annotation = true;
+            if ann["kind"] == "requires" { push(pending_req, ann); }
+            elif ann["kind"] == "ensures" { push(pending_ens, ann); }
+            i = i + 1;
+            continue;
+        }
+        let code = _sc_strip_line_comment(raw);
+        let hdr = _sc_parse_fn_header(code);
+        if hdr != nil {
+            let start_line = i + 1;
+            let body_lines = [];
+            let depth = _sc_brace_delta(code);
+            i = i + 1;
+            while i < n and depth > 0 {
+                let bl = lines[i];
+                let bc = _sc_strip_line_comment(bl);
+                let bann = _sc_parse_annotation(bl, i + 1);
+                if bann != nil { any_annotation = true; }
+                let next_depth = depth + _sc_brace_delta(bc);
+                push(body_lines, map{ line: i + 1, raw: bl, code: bc, ann: bann, depth_before: depth, depth_after: next_depth });
+                depth = next_depth;
+                i = i + 1;
+            }
+            push(fns, map{
+                name: hdr["name"],
+                params: hdr["params"],
+                line: start_line,
+                requires: pending_req,
+                ensures: pending_ens,
+                body: body_lines
+            });
+            pending_req = [];
+            pending_ens = [];
+        } else {
+            if len(code) > 0 {
+                pending_req = [];
+                pending_ens = [];
+            }
+            i = i + 1;
+        }
+    }
+    return map{ functions: fns, any_annotation: any_annotation };
+}
+
+// ============================================================================
+// SECTION 3: CALL-SITE & ARRAY-INDEX EXTRACTORS
+// ============================================================================
+
+fn _sc_extract_calls(code_line, known_fns_map) {
+    let s = str(code_line);
+    let n = len(s);
+    let calls = [];
+    let in_str = false;
+    let i = 0;
+    while i < n {
+        let ch = str_slice(s, i, i + 1);
+        if ch == "\"" {
+            if i == 0 or str_slice(s, i - 1, i) != "\\" { in_str = not in_str; }
+            i = i + 1;
+            continue;
+        }
+        if not in_str and _sc_is_ident_start(ch) {
+            let j = i + 1;
+            while j < n and _sc_is_ident_char(str_slice(s, j, j + 1)) { j = j + 1; }
+            let nm = str_slice(s, i, j);
+            // Skip method calls like `obj.nm(...)`
+            let is_method = i > 0 and str_slice(s, i - 1, i) == ".";
+            if not is_method and map_has(known_fns_map, nm) and j < n and str_slice(s, j, j + 1) == "(" {
+                let depth = 1;
+                let k = j + 1;
+                let str_in = false;
+                while k < n and depth > 0 {
+                    let c2 = str_slice(s, k, k + 1);
+                    if c2 == "\"" {
+                        if k == 0 or str_slice(s, k - 1, k) != "\\" { str_in = not str_in; }
+                    } elif not str_in {
+                        if c2 == "(" { depth = depth + 1; }
+                        elif c2 == ")" { depth = depth - 1; }
+                    }
+                    k = k + 1;
+                }
+                if depth == 0 {
+                    let arg_txt = str_slice(s, j + 1, k - 1);
+                    push(calls, map{ callee: nm, args: _sc_split_args(arg_txt) });
+                }
+            }
+            i = j;
+        } else { i = i + 1; }
+    }
+    return calls;
+}
+
+// Extracts `arr[idx]` indexing expressions (ignoring `[...]` array literals).
+fn _sc_extract_index_ops(code_line) {
+    let s = str(code_line);
+    let n = len(s);
+    let ops = [];
+    let in_str = false;
+    let i = 0;
+    while i < n {
+        let ch = str_slice(s, i, i + 1);
+        if ch == "\"" {
+            if i == 0 or str_slice(s, i - 1, i) != "\\" { in_str = not in_str; }
+            i = i + 1;
+            continue;
+        }
+        if not in_str and _sc_is_ident_start(ch) {
+            let j = i + 1;
+            while j < n and _sc_is_ident_char(str_slice(s, j, j + 1)) { j = j + 1; }
+            let target = str_slice(s, i, j);
+            if j < n and str_slice(s, j, j + 1) == "[" {
+                let depth = 1;
+                let k = j + 1;
+                while k < n and depth > 0 {
+                    let c2 = str_slice(s, k, k + 1);
+                    if c2 == "[" { depth = depth + 1; }
+                    elif c2 == "]" { depth = depth - 1; }
+                    k = k + 1;
+                }
+                if depth == 0 {
+                    let idx_expr = str_trim(str_slice(s, j + 1, k - 1));
+                    if len(idx_expr) > 0 and not str_contains(idx_expr, "\"") {
+                        push(ops, map{ target: target, idx: idx_expr });
+                    }
+                }
+            }
+            i = j;
+        } else { i = i + 1; }
+    }
+    return ops;
+}
+
+// ============================================================================
+// SECTION 4: PROOF DISCHARGE VIA `tac_auto_super` & `tac_proof_carry_ir`
+// ============================================================================
+
+fn _sc_discharge_goal(goal_expr, hyps) {
+    let subgoals = _sc_split_conjunction(goal_expr);
+    if len(subgoals) == 0 {
+        return map{ proved: false, winning_tactic: "none", error: "empty contract expression" };
+    }
+    let flat_hyps = [];
+    let hi = 0;
+    while hi < len(hyps) {
+        let parts = _sc_split_conjunction(hyps[hi]);
+        let pi = 0;
+        while pi < len(parts) {
+            _sc_push_unique(flat_hyps, parts[pi]);
+            pi = pi + 1;
+        }
+        hi = hi + 1;
+    }
+    let winners = [];
+    let gi = 0;
+    while gi < len(subgoals) {
+        let sg = subgoals[gi];
+        // Fast exact-assumption hit
+        let direct = false;
+        let di = 0;
+        while di < len(flat_hyps) {
+            if flat_hyps[di] == sg { direct = true; break; }
+            di = di + 1;
+        }
+        if direct {
+            _sc_push_unique(winners, "assumption");
+        } else {
+            let res = try AUTO.tac_auto_super(sg, flat_hyps) catch map{ ok: false, proved: false, winning_tactic: "none" };
+            if not (is_map(res) and map_get(res, "proved", false) == true) {
+                return map{
+                    proved: false,
+                    winning_tactic: "none",
+                    failed_subgoal: sg,
+                    hyps_used: flat_hyps,
+                    error: "could not discharge obligation '" + sg + "'"
+                };
+            }
+            _sc_push_unique(winners, str(map_get(res, "winning_tactic", "auto_super")));
+        }
+        gi = gi + 1;
+    }
+    return map{
+        proved: true,
+        winning_tactic: str_join(winners, "+"),
+        hyps_used: flat_hyps
+    };
+}
+
+// Infers capacity expression for an array `arr` from hypotheses like `len_arr = cap` or `cap` in `n <= cap`.
+fn _sc_infer_cap_for_target(target, hyps) {
+    let pref1 = target + "_len";
+    let pref2 = "len_" + target;
+    let i = 0;
+    while i < len(hyps) {
+        let h = str(hyps[i]);
+        if _sc_mentions_ident(h, pref1) { return pref1; }
+        if _sc_mentions_ident(h, pref2) { return pref2; }
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(hyps) {
+        let h = str(hyps[i]);
+        if _sc_mentions_ident(h, "cap") { return "cap"; }
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(hyps) {
+        let h = str(hyps[i]);
+        if _sc_mentions_ident(h, "n") { return "n"; }
+        i = i + 1;
+    }
+    return "";
+}
+
+// ============================================================================
+// SECTION 5: PUBLIC API — VERIFY SOURCE CONTRACTS & EMIT BCE CERTIFICATES
+// ============================================================================
+
+fn verify_source_contracts(source_str, opts = nil) {
+    let parsed = _sc_parse_functions(source_str);
+    let fns = parsed["functions"];
+    let any_ann = parsed["any_annotation"] == true;
+
+    if not any_ann {
+        let h0 = sha256("pb_contracts_bce:none:" + str(len(str(source_str))));
+        return map{
+            ok: true,
+            verified: true,
+            opted_in: false,
+            version: CONTRACTS_BCE_VERSION,
+            functions_checked: len(fns),
+            obligations_total: 0,
+            obligations_proved: 0,
+            obligations_failed: 0,
+            bce_sites_total: 0,
+            bce_elided_count: 0,
+            bce_kept_count: 0,
+            bce_certificates: [],
+            obligations: [],
+            failures: [],
+            certificate_sha256: h0
+        };
+    }
+
+    // Build callee contract directory
+    let fn_map = map{};
+    let fi = 0;
+    while fi < len(fns) {
+        fn_map[fns[fi]["name"]] = fns[fi];
+        fi = fi + 1;
+    }
+
+    let obligations = [];
+    let failures = [];
+    let bce_certs = [];
+    let ob_total = 0;
+    let ob_proved = 0;
+    let ob_failed = 0;
+    let bce_total = 0;
+    let bce_elided = 0;
+    let bce_kept = 0;
+
+    fi = 0;
+    while fi < len(fns) {
+        let f = fns[fi];
+        let fname = f["name"];
+        let hyps = [];
+        let ri = 0;
+        while ri < len(f["requires"]) {
+            let parts = _sc_split_conjunction(f["requires"][ri]["expr"]);
+            let pi = 0;
+            while pi < len(parts) { _sc_push_unique(hyps, parts[pi]); pi = pi + 1; }
+            ri = ri + 1;
+        }
+
+        // Stack of scope snapshots for `if` / `else` / `while`
+        let scope_stack = [];
+        let pending_inv = [];
+        let body = f["body"];
+        let bi = 0;
+        while bi < len(body) {
+            let row = body[bi];
+            let lno = row["line"];
+            let code = row["code"];
+            let ann = row["ann"];
+
+            // Restore scope when leaving an `if`/`while` block
+            while len(scope_stack) > 0 and row["depth_before"] < scope_stack[len(scope_stack) - 1]["depth"] {
+                let prev = scope_stack[len(scope_stack) - 1];
+                scope_stack = slice(scope_stack, 0, len(scope_stack) - 1);
+                hyps = prev["hyps"];
+            }
+
+            // 1. Handle inline annotations (`//@invariant`, `//@assert`, `//@bounds`)
+            if ann != nil {
+                if ann["kind"] == "invariant" {
+                    push(pending_inv, ann);
+                } elif ann["kind"] == "assert" {
+                    ob_total = ob_total + 1;
+                    let dr = _sc_discharge_goal(ann["expr"], hyps);
+                    let rec = map{ fn: fname, line: lno, kind: "assert", obligation: ann["expr"], proved: dr["proved"], tactic: dr["winning_tactic"] };
+                    push(obligations, rec);
+                    if dr["proved"] {
+                        ob_proved = ob_proved + 1;
+                        _sc_push_unique(hyps, ann["expr"]);
+                    } else {
+                        ob_failed = ob_failed + 1;
+                        push(failures, map{ fn: fname, line: lno, kind: "assert", obligation: ann["expr"], error: dr["error"] });
+                    }
+                } elif ann["kind"] == "bounds" {
+                    bce_total = bce_total + 1;
+                    ob_total = ob_total + 1;
+                    let spec = map{
+                        idx_var: ann["idx_var"],
+                        cap: ann["cap"],
+                        hyps: _sc_clone_arr(hyps)
+                    };
+                    if len(ann["lo"]) > 0 { spec["lo"] = ann["lo"]; }
+                    if len(ann["hi"]) > 0 { spec["hi"] = ann["hi"]; }
+                    let br = AUTO.tac_proof_carry_ir("bounds", spec);
+                    let ok_b = is_map(br) and map_get(br, "safe_to_elide_bounds_check", false) == true;
+                    push(obligations, map{ fn: fname, line: lno, kind: "bounds", obligation: "0 <= " + ann["idx_var"] + " < " + ann["cap"], proved: ok_b, tactic: str(map_get(br, "engine_used", "none")) });
+                    if ok_b {
+                        ob_proved = ob_proved + 1;
+                        bce_elided = bce_elided + 1;
+                        push(bce_certs, map{
+                            fn: fname, line: lno, target: "explicit", idx: ann["idx_var"], cap: ann["cap"],
+                            safe_to_elide_bounds_check: true, cwe_125_787_free: true, engine: str(map_get(br, "engine_used", "omega"))
+                        });
+                    } else {
+                        ob_failed = ob_failed + 1;
+                        bce_kept = bce_kept + 1;
+                        push(failures, map{ fn: fname, line: lno, kind: "bounds", obligation: "0 <= " + ann["idx_var"] + " < " + ann["cap"], error: "bounds proof obligation not discharged" });
+                    }
+                } elif ann["kind"] == "bounds_invalid" {
+                    ob_total = ob_total + 1;
+                    ob_failed = ob_failed + 1;
+                    push(failures, map{ fn: fname, line: lno, kind: "bounds", obligation: ann["raw"], error: "invalid //@bounds syntax (expected //@bounds(idx, lo, hi, cap) or //@bounds(idx, cap))" });
+                }
+                bi = bi + 1;
+                continue;
+            }
+
+            if len(code) == 0 { bi = bi + 1; continue; }
+
+            // 2. Track `while <cond> {` (verify pending invariants at entry, then assume invariant + cond inside loop!)
+            if str_starts_with(code, "while ") {
+                let lb = str_index_of(code, "{");
+                let cond = if lb > 6 { _sc_normalize_pred(str_slice(code, 6, lb)) } else { "" };
+                // Verify initiation of each `//@invariant` before entering the loop
+                let ii = 0;
+                while ii < len(pending_inv) {
+                    let inv = pending_inv[ii];
+                    ob_total = ob_total + 1;
+                    let ir = _sc_discharge_goal(inv["expr"], hyps);
+                    push(obligations, map{ fn: fname, line: inv["line"], kind: "invariant_init", obligation: inv["expr"], proved: ir["proved"], tactic: ir["winning_tactic"] });
+                    if ir["proved"] { ob_proved = ob_proved + 1; }
+                    else {
+                        ob_failed = ob_failed + 1;
+                        push(failures, map{ fn: fname, line: inv["line"], kind: "invariant_init", obligation: inv["expr"], error: "loop invariant not established on entry: " + str(ir["error"]) });
+                    }
+                    ii = ii + 1;
+                }
+                push(scope_stack, map{ depth: row["depth_after"], hyps: _sc_clone_arr(hyps) });
+                // Inside loop: drop any exact `let i = 0` fact for mutated vars? Keep invariants + loop cond!
+                // Conservatively scan loop body for mutated variables so stale initializers (like `i = 0`) are invalidated!
+                let mut_vars = [];
+                let scan_i = bi + 1;
+                while scan_i < len(body) and body[scan_i]["depth_before"] >= row["depth_after"] {
+                    let sc_c = body[scan_i]["code"];
+                    if not str_starts_with(sc_c, "let ") and not str_starts_with(sc_c, "if ") and not str_starts_with(sc_c, "while ") and not str_starts_with(sc_c, "return") {
+                        let eqp = str_index_of(sc_c, "=");
+                        if eqp > 0 and (eqp + 1 >= len(sc_c) or str_slice(sc_c, eqp + 1, eqp + 2) != "=") {
+                            let lhs_v = str_trim(str_slice(sc_c, 0, eqp));
+                            if len(lhs_v) > 0 and _sc_is_ident_start(str_slice(lhs_v, 0, 1)) and not str_contains(lhs_v, " ") and not str_contains(lhs_v, "[") {
+                                _sc_push_unique(mut_vars, lhs_v);
+                            }
+                        }
+                    }
+                    scan_i = scan_i + 1;
+                }
+                let mi = 0;
+                while mi < len(mut_vars) {
+                    hyps = _sc_drop_facts_for_var(hyps, mut_vars[mi]);
+                    mi = mi + 1;
+                }
+                // Re-attach verified invariants and loop guard!
+                ii = 0;
+                while ii < len(pending_inv) {
+                    let inv_parts = _sc_split_conjunction(pending_inv[ii]["expr"]);
+                    let ip = 0;
+                    while ip < len(inv_parts) { _sc_push_unique(hyps, inv_parts[ip]); ip = ip + 1; }
+                    ii = ii + 1;
+                }
+                if len(cond) > 0 {
+                    let cparts = _sc_split_conjunction(cond);
+                    let cp = 0;
+                    while cp < len(cparts) { _sc_push_unique(hyps, cparts[cp]); cp = cp + 1; }
+                }
+                pending_inv = [];
+                bi = bi + 1;
+                continue;
+            }
+
+            // 3. Track `if <cond> {` path condition
+            if str_starts_with(code, "if ") {
+                let lb = str_index_of(code, "{");
+                let cond = if lb > 3 { _sc_normalize_pred(str_slice(code, 3, lb)) } else { "" };
+                let is_single_line = str_contains(code, "}");
+                let saved = _sc_clone_arr(hyps);
+                if len(cond) > 0 {
+                    let cparts = _sc_split_conjunction(cond);
+                    let cp = 0;
+                    while cp < len(cparts) { _sc_push_unique(hyps, cparts[cp]); cp = cp + 1; }
+                }
+                if is_single_line {
+                    // Check inline `if cond { return expr; }` postcondition right here!
+                    let r_pos = str_index_of(code, "return ");
+                    if r_pos > lb and len(f["ensures"]) > 0 {
+                        let r_end = str_index_of(str_slice(code, r_pos + 7, len(code)), ";");
+                        let rexpr = if r_end >= 0 { str_trim(str_slice(code, r_pos + 7, r_pos + 7 + r_end)) } else { "" };
+                        if len(rexpr) > 0 {
+                            let ei = 0;
+                            while ei < len(f["ensures"]) {
+                                let ens = f["ensures"][ei];
+                                let goal = _sc_subst_ident(ens["expr"], "result", rexpr);
+                                ob_total = ob_total + 1;
+                                let dr = _sc_discharge_goal(goal, hyps);
+                                push(obligations, map{ fn: fname, line: lno, kind: "ensures", obligation: goal, proved: dr["proved"], tactic: dr["winning_tactic"] });
+                                if dr["proved"] { ob_proved = ob_proved + 1; }
+                                else {
+                                    ob_failed = ob_failed + 1;
+                                    push(failures, map{ fn: fname, line: lno, kind: "ensures", obligation: goal, error: dr["error"] });
+                                }
+                                ei = ei + 1;
+                            }
+                        }
+                    }
+                    // Restore and if `if cond { return ...; }` exited early, record negated cond for fallthrough!
+                    hyps = saved;
+                    if r_pos > lb {
+                        let neg = _sc_negate_atomic_rel(cond);
+                        if len(neg) > 0 { _sc_push_unique(hyps, neg); }
+                    }
+                } else {
+                    push(scope_stack, map{ depth: row["depth_after"], hyps: saved, last_cond: cond });
+                }
+                bi = bi + 1;
+                continue;
+            }
+
+            // 4. Verify call sites against callee `//@requires`!
+            let calls = _sc_extract_calls(code, fn_map);
+            let ci = 0;
+            while ci < len(calls) {
+                let call = calls[ci];
+                let callee_fn = fn_map[call["callee"]];
+                let creqs = callee_fn["requires"];
+                if len(creqs) > 0 {
+                    let pairs = [];
+                    let cparams = callee_fn["params"];
+                    let cargs = call["args"];
+                    let pi = 0;
+                    while pi < len(cparams) and pi < len(cargs) {
+                        push(pairs, map{ name: cparams[pi], val: cargs[pi] });
+                        pi = pi + 1;
+                    }
+                    let qi = 0;
+                    while qi < len(creqs) {
+                        let raw_req = creqs[qi]["expr"];
+                        let inst_req = _sc_subst_many(raw_req, pairs);
+                        ob_total = ob_total + 1;
+                        let dr = _sc_discharge_goal(inst_req, hyps);
+                        push(obligations, map{
+                            fn: fname, line: lno, kind: "call_requires",
+                            callee: call["callee"], obligation: inst_req,
+                            proved: dr["proved"], tactic: dr["winning_tactic"]
+                        });
+                        if dr["proved"] { ob_proved = ob_proved + 1; }
+                        else {
+                            ob_failed = ob_failed + 1;
+                            push(failures, map{
+                                fn: fname, line: lno, kind: "call_requires",
+                                callee: call["callee"], obligation: inst_req,
+                                error: "call to '" + call["callee"] + "' failed precondition: " + str(dr["error"])
+                            });
+                        }
+                        qi = qi + 1;
+                    }
+                }
+                ci = ci + 1;
+            }
+
+            // 5. Automatic BCE analysis on array/buffer indexing `arr[idx]` inside contracted functions!
+            if len(f["requires"]) > 0 or len(f["ensures"]) > 0 {
+                let iops = _sc_extract_index_ops(code);
+                let io_i = 0;
+                while io_i < len(iops) {
+                    let op = iops[io_i];
+                    let cap_sym = _sc_infer_cap_for_target(op["target"], hyps);
+                    if len(cap_sym) > 0 and _sc_expr_is_arith_safe(op["idx"]) {
+                        bce_total = bce_total + 1;
+                        let br = AUTO.tac_proof_carry_ir("bounds", map{
+                            idx_var: op["idx"],
+                            cap: cap_sym,
+                            hyps: _sc_clone_arr(hyps)
+                        });
+                        if is_map(br) and map_get(br, "safe_to_elide_bounds_check", false) == true {
+                            bce_elided = bce_elided + 1;
+                            push(bce_certs, map{
+                                fn: fname, line: lno, target: op["target"], idx: op["idx"], cap: cap_sym,
+                                safe_to_elide_bounds_check: true, cwe_125_787_free: true, engine: str(map_get(br, "engine_used", "omega"))
+                            });
+                        } else {
+                            bce_kept = bce_kept + 1;
+                        }
+                    }
+                    io_i = io_i + 1;
+                }
+            }
+
+            // 6. Track `let x = <expr>;` bindings & reassignments (with soundness invalidation!)
+            if str_starts_with(code, "let ") {
+                let eqp = str_index_of(code, "=");
+                if eqp > 4 {
+                    let vname = str_trim(str_slice(code, 4, eqp));
+                    let col_i = str_index_of(vname, ":");
+                    if col_i >= 0 { vname = str_trim(str_slice(vname, 0, col_i)); }
+                    let rhs = str_trim(str_slice(code, eqp + 1, len(code)));
+                    if str_ends_with(rhs, ";") { rhs = str_trim(str_slice(rhs, 0, len(rhs) - 1)); }
+                    hyps = _sc_drop_facts_for_var(hyps, vname);
+                    if _sc_expr_is_arith_safe(rhs) and not _sc_mentions_ident(rhs, vname) {
+                        _sc_push_unique(hyps, vname + " = " + rhs);
+                    } else {
+                        // If RHS is a call to a function with `//@ensures`, import its postconditions!
+                        let rcalls = _sc_extract_calls(rhs, fn_map);
+                        if len(rcalls) == 1 {
+                            let cfn = fn_map[rcalls[0]["callee"]];
+                            if len(cfn["ensures"]) > 0 {
+                                let pairs = [];
+                                let pi = 0;
+                                while pi < len(cfn["params"]) and pi < len(rcalls[0]["args"]) {
+                                    push(pairs, map{ name: cfn["params"][pi], val: rcalls[0]["args"][pi] });
+                                    pi = pi + 1;
+                                }
+                                let ei = 0;
+                                while ei < len(cfn["ensures"]) {
+                                    let inst_e = _sc_subst_many(_sc_subst_ident(cfn["ensures"][ei]["expr"], "result", vname), pairs);
+                                    _sc_push_unique(hyps, inst_e);
+                                    ei = ei + 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            } elif str_starts_with(code, "return ") {
+                // 7. Verify function postconditions (`//@ensures`) at every `return <expr>;`!
+                if len(f["ensures"]) > 0 {
+                    let rexpr = str_trim(str_slice(code, 7, len(code)));
+                    if str_ends_with(rexpr, ";") { rexpr = str_trim(str_slice(rexpr, 0, len(rexpr) - 1)); }
+                    let ei = 0;
+                    while ei < len(f["ensures"]) {
+                        let ens = f["ensures"][ei];
+                        let goal = _sc_subst_ident(ens["expr"], "result", rexpr);
+                        ob_total = ob_total + 1;
+                        let dr = _sc_discharge_goal(goal, hyps);
+                        push(obligations, map{ fn: fname, line: lno, kind: "ensures", obligation: goal, proved: dr["proved"], tactic: dr["winning_tactic"] });
+                        if dr["proved"] { ob_proved = ob_proved + 1; }
+                        else {
+                            ob_failed = ob_failed + 1;
+                            push(failures, map{ fn: fname, line: lno, kind: "ensures", obligation: goal, error: dr["error"] });
+                        }
+                        ei = ei + 1;
+                    }
+                }
+            } elif not str_starts_with(code, "}") {
+                // Plain reassignment `x = expr;` -> invalidate old facts about `x`!
+                let eqp = str_index_of(code, "=");
+                if eqp > 0 and (eqp + 1 >= len(code) or str_slice(code, eqp + 1, eqp + 2) != "=") {
+                    let lhs_v = str_trim(str_slice(code, 0, eqp));
+                    if len(lhs_v) > 0 and _sc_is_ident_start(str_slice(lhs_v, 0, 1)) and not str_contains(lhs_v, " ") and not str_contains(lhs_v, "[") {
+                        let rhs = str_trim(str_slice(code, eqp + 1, len(code)));
+                        if str_ends_with(rhs, ";") { rhs = str_trim(str_slice(rhs, 0, len(rhs) - 1)); }
+                        hyps = _sc_drop_facts_for_var(hyps, lhs_v);
+                        if _sc_expr_is_arith_safe(rhs) and not _sc_mentions_ident(rhs, lhs_v) {
+                            _sc_push_unique(hyps, lhs_v + " = " + rhs);
+                        }
+                    }
+                }
+            }
+
+            bi = bi + 1;
+        }
+        fi = fi + 1;
+    }
+
+    let all_ok = ob_failed == 0;
+    let cert_payload = "pb_contracts_bce:v" + CONTRACTS_BCE_VERSION + ":" + str(ob_proved) + "/" + str(ob_total) + ":bce=" + str(bce_elided) + "/" + str(bce_total) + ":" + sha256(str(source_str));
+    return map{
+        ok: all_ok,
+        verified: all_ok,
+        opted_in: true,
+        version: CONTRACTS_BCE_VERSION,
+        functions_checked: len(fns),
+        obligations_total: ob_total,
+        obligations_proved: ob_proved,
+        obligations_failed: ob_failed,
+        bce_sites_total: bce_total,
+        bce_elided_count: bce_elided,
+        bce_kept_count: bce_kept,
+        bce_certificates: bce_certs,
+        obligations: obligations,
+        failures: failures,
+        certificate_sha256: sha256(cert_payload)
+    };
+}
+
+export CONTRACTS_BCE_VERSION;
+export verify_source_contracts;

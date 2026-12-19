@@ -1,0 +1,788 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/native/sovereign_isa_verifier.sapp — PBLang v6.5.0
+// Pure-PBLang Lightweight Dual-ISA (x86-64 + ARM64/AArch64) Binary, ELF64 `W^X`,
+// Instruction Encoding, Branch-Target Bounds & Privilege Verifier.
+//
+// 0-import leaf module (100% Pure PBLang, zero external `objdump`/`readelf` needed,
+// safe in `--sandbox`). Catches bad bit-encodings, out-of-bounds branches, truncated
+// instructions, `RWX` segments (`W^X` violations), misaligned ARM64 entry/branches,
+// and Ring-0 privileged opcodes leaking into Ring-3 userland binaries.
+
+let ISA_VERIFIER_VERSION = "6.5.0";
+
+// ============================================================================
+// SECTION 1: LITTLE-ENDIAN & SIGNED INTEGER HELPERS
+// ============================================================================
+
+fn _iv_u16(b, off) {
+    return b[off] + (b[off + 1] * 256);
+}
+
+fn _iv_u32(b, off) {
+    return b[off] + (b[off + 1] * 256) + (b[off + 2] * 65536) + (b[off + 3] * 16777216);
+}
+
+fn _iv_u64_lo48(b, off) {
+    // Exact in IEEE-754 f64 up to 2^53 - 1 (covers all valid ELF offsets & 48-bit canonical vaddrs)
+    let lo = _iv_u32(b, off);
+    let hi = _iv_u16(b, off + 4);
+    return lo + (hi * 4294967296);
+}
+
+fn _iv_i8(v) {
+    return if v >= 128 { v - 256 } else { v };
+}
+
+fn _iv_i32(v) {
+    return if v >= 2147483648 { v - 4294967296 } else { v };
+}
+
+fn _iv_sign_ext(val, bits) {
+    let half = 1;
+    let i = 0;
+    while i < bits - 1 { half = half * 2; i = i + 1; }
+    let full = half * 2;
+    return if val >= half { val - full } else { val };
+}
+
+fn _iv_hex_nibble(n) {
+    let digs = "0123456789abcdef";
+    let d = num_floor(n) & 15;
+    return str_slice(digs, d, d + 1);
+}
+
+fn _iv_hex32(v) {
+    let n = num_floor(v);
+    let out = "0x";
+    let shift = 28;
+    while shift >= 0 {
+        let div = 1;
+        let k = 0;
+        while k < shift { div = div * 2; k = k + 1; }
+        out = out + _iv_hex_nibble(num_floor(n / div));
+        shift = shift - 4;
+    }
+    return out;
+}
+
+fn _iv_shr(v, bits) {
+    let d = 1;
+    let i = 0;
+    while i < bits { d = d * 2; i = i + 1; }
+    return num_floor(v / d);
+}
+
+fn _iv_bits(w, lo, width) {
+    let mask = 1;
+    let i = 0;
+    while i < width { mask = mask * 2; i = i + 1; }
+    return _iv_shr(w, lo) % mask;
+}
+
+// ============================================================================
+// SECTION 2: ARM64 (AArch64) INSTRUCTION DECODER & BOUNDS VERIFIER
+// ============================================================================
+
+fn _iv_decode_arm64_word(w, pc) {
+    // 0x00000000 or UDF (top 16 bits == 0)
+    if _iv_bits(w, 16, 16) == 0 {
+        return map{ ok: false, cls: "udf", mnem: "udf", err: "reserved/undefined UDF word " + _iv_hex32(w) };
+    }
+    // NOP / HINT / System instructions (top 10 bits == 0x354 -> 0xD5000000..0xD53FFFFF)
+    if _iv_bits(w, 22, 10) == 852 {
+        if w == 3573751839 { return map{ ok: true, cls: "hint", mnem: "nop" }; }
+        return map{ ok: true, cls: "sys", mnem: "sys/barrier" };
+    }
+    // Unconditional Branch (immediate): B (op=000101) / BL (op=100101)
+    let op31_26 = _iv_bits(w, 26, 6);
+    if op31_26 == 5 or op31_26 == 37 {
+        let imm26 = _iv_sign_ext(_iv_bits(w, 0, 26), 26);
+        let tgt = pc + (imm26 * 4);
+        return map{ ok: true, cls: "branch", mnem: if op31_26 == 37 { "bl" } else { "b" }, target: tgt };
+    }
+    // Compare & Branch: CBZ / CBNZ (bits 30..25 == 011010 -> 26)
+    let op30_25 = _iv_bits(w, 25, 6);
+    if op30_25 == 26 {
+        let imm19 = _iv_sign_ext(_iv_bits(w, 5, 19), 19);
+        let tgt = pc + (imm19 * 4);
+        let is_nz = _iv_bits(w, 24, 1) == 1;
+        return map{ ok: true, cls: "branch", mnem: if is_nz { "cbnz" } else { "cbz" }, target: tgt };
+    }
+    // Test & Branch: TBZ / TBNZ (bits 30..25 == 011011 -> 27)
+    if op30_25 == 27 {
+        let imm14 = _iv_sign_ext(_iv_bits(w, 5, 14), 14);
+        let tgt = pc + (imm14 * 4);
+        let is_nz = _iv_bits(w, 24, 1) == 1;
+        return map{ ok: true, cls: "branch", mnem: if is_nz { "tbnz" } else { "tbz" }, target: tgt };
+    }
+    // Conditional Branch: B.cond (bits 31..24 == 0x54, bit 4 == 0)
+    if _iv_bits(w, 24, 8) == 84 and _iv_bits(w, 4, 1) == 0 {
+        let imm19 = _iv_sign_ext(_iv_bits(w, 5, 19), 19);
+        let tgt = pc + (imm19 * 4);
+        return map{ ok: true, cls: "branch", mnem: "b.cond", target: tgt };
+    }
+    // Exception generation: SVC / HVC / SMC / BRK / HLT (bits 31..24 == 0xD4)
+    if _iv_bits(w, 24, 8) == 212 {
+        let opc = _iv_bits(w, 21, 3);
+        let ll = _iv_bits(w, 0, 2);
+        if opc == 0 and ll == 1 {
+            return map{ ok: true, cls: "syscall", mnem: "svc", imm: _iv_bits(w, 5, 16) };
+        }
+        if opc == 1 and ll == 0 {
+            return map{ ok: true, cls: "trap", mnem: "brk", imm: _iv_bits(w, 5, 16) };
+        }
+        if opc == 2 and ll == 0 {
+            return map{ ok: true, cls: "privileged", mnem: "hlt", imm: _iv_bits(w, 5, 16) };
+        }
+        if opc == 0 and (ll == 2 or ll == 3) {
+            return map{ ok: true, cls: "privileged", mnem: if ll == 2 { "hvc" } else { "smc" } };
+        }
+        return map{ ok: false, cls: "bad_exc", mnem: "exc?", err: "invalid exception opcode " + _iv_hex32(w) };
+    }
+    // Unconditional Branch (register): BR / BLR / RET (bits 31..25 == 0x6B -> 0xD6xxxxxx)
+    if _iv_bits(w, 25, 7) == 107 {
+        let opc = _iv_bits(w, 21, 4);
+        if opc == 0 { return map{ ok: true, cls: "branch_reg", mnem: "br" }; }
+        if opc == 1 { return map{ ok: true, cls: "branch_reg", mnem: "blr" }; }
+        if opc == 2 { return map{ ok: true, cls: "ret", mnem: "ret" }; }
+        return map{ ok: false, cls: "bad_br", mnem: "br?", err: "invalid register branch " + _iv_hex32(w) };
+    }
+    // PC-relative addressing: ADR / ADRP (bits 28..24 == 10000 -> 16)
+    let op28_24 = _iv_bits(w, 24, 5);
+    if op28_24 == 16 {
+        let is_adrp = _iv_bits(w, 31, 1) == 1;
+        let immlo = _iv_bits(w, 29, 2);
+        let immhi = _iv_bits(w, 5, 19);
+        let imm21 = _iv_sign_ext((immhi * 4) + immlo, 21);
+        let tgt = if is_adrp {
+            (num_floor(pc / 4096) * 4096) + (imm21 * 4096)
+        } else {
+            pc + imm21
+        };
+        return map{ ok: true, cls: "pcrel", mnem: if is_adrp { "adrp" } else { "adr" }, target: tgt };
+    }
+    // Add/Sub Immediate (bits 28..24 == 10001 -> 17)
+    if op28_24 == 17 {
+        return map{ ok: true, cls: "alu_imm", mnem: if _iv_bits(w, 30, 1) == 1 { "sub_imm" } else { "add_imm" } };
+    }
+    // Logical Immediate (bits 28..23 == 100100 -> 36)
+    let op28_23 = _iv_bits(w, 23, 6);
+    if op28_23 == 36 {
+        let sf = _iv_bits(w, 31, 1);
+        let nbit = _iv_bits(w, 22, 1);
+        if sf == 0 and nbit == 1 {
+            return map{ ok: false, cls: "bad_log_imm", mnem: "log_imm?", err: "invalid 32-bit logical immediate (N=1) " + _iv_hex32(w) };
+        }
+        return map{ ok: true, cls: "alu_imm", mnem: "log_imm" };
+    }
+    // Move Wide Immediate: MOVN / MOVZ / MOVK (bits 28..23 == 100101 -> 37)
+    if op28_23 == 37 {
+        let opc = _iv_bits(w, 29, 2);
+        if opc == 1 {
+            return map{ ok: false, cls: "bad_movw", mnem: "movw?", err: "unallocated move-wide opc=1 " + _iv_hex32(w) };
+        }
+        let sf = _iv_bits(w, 31, 1);
+        let hw = _iv_bits(w, 21, 2);
+        if sf == 0 and hw >= 2 {
+            return map{ ok: false, cls: "bad_movw", mnem: "movw?", err: "invalid 32-bit mov wide shift hw>=2 " + _iv_hex32(w) };
+        }
+        let m = if opc == 0 { "movn" } elif opc == 2 { "movz" } else { "movk" };
+        return map{ ok: true, cls: "mov_imm", mnem: m };
+    }
+    // Bitfield: SBFM / BFM / UBFM (bits 28..23 == 100110 -> 38)
+    if op28_23 == 38 {
+        let sf = _iv_bits(w, 31, 1);
+        let nbit = _iv_bits(w, 22, 1);
+        if sf != nbit {
+            return map{ ok: false, cls: "bad_bfm", mnem: "bfm?", err: "invalid bitfield sf!=N " + _iv_hex32(w) };
+        }
+        return map{ ok: true, cls: "bitfield", mnem: "bfm" };
+    }
+    // Extract / ROR: EXTR (bits 28..23 == 100111 -> 39)
+    if op28_23 == 39 {
+        let sf = _iv_bits(w, 31, 1);
+        let nbit = _iv_bits(w, 22, 1);
+        if sf != nbit {
+            return map{ ok: false, cls: "bad_extr", mnem: "extr?", err: "invalid extr sf!=N " + _iv_hex32(w) };
+        }
+        return map{ ok: true, cls: "bitfield", mnem: "extr/ror" };
+    }
+    // Load/Store family (bits 27 == 1, bit 25 == 0 -> op27=1, op25=0, excluding branches)
+    let op27 = _iv_bits(w, 27, 1);
+    let op25 = _iv_bits(w, 25, 1);
+    if op27 == 1 and op25 == 0 {
+        let op29_28 = _iv_bits(w, 28, 2);
+        let op26 = _iv_bits(w, 26, 1);
+        // Load literal (bits 29..24 == 011000 / 011100 -> op29_28==1, op24==0)
+        if op29_28 == 1 and _iv_bits(w, 24, 1) == 0 {
+            let imm19 = _iv_sign_ext(_iv_bits(w, 5, 19), 19);
+            return map{ ok: true, cls: "ldr_lit", mnem: "ldr_lit", target: pc + (imm19 * 4) };
+        }
+        // LDP/STP (bits 29..27 == 010/101? Actually bit 29..27 == x10, bit 25==0)
+        if op29_28 == 2 { return map{ ok: true, cls: "ldst_pair", mnem: "ldp/stp" }; }
+        if op29_28 == 3 { return map{ ok: true, cls: "ldst", mnem: if op26 == 1 { "ldst_fp" } else { "ldr/str" } }; }
+        if op29_28 == 0 { return map{ ok: true, cls: "ldst_excl", mnem: "ldxr/stxr" }; }
+    }
+    // Data Processing — Register (bits 27..25 == 101 -> 5)
+    let op27_25 = _iv_bits(w, 25, 3);
+    if op27_25 == 5 {
+        let op28 = _iv_bits(w, 28, 1);
+        if op28 == 0 { return map{ ok: true, cls: "alu_reg", mnem: "alu_reg" }; }
+        // op28 == 1: Data processing 1-source (REV/CLZ/RBIT), 2-source (UDIV/SDIV/LSLV), 3-source (MADD/MSUB), CSEL
+        return map{ ok: true, cls: "alu_reg_ext", mnem: "dp_reg/csel/rev/mul/div" };
+    }
+    // Data Processing — Scalar Floating-Point & Advanced SIMD (bits 27..25 == 111 -> 7)
+    if op27_25 == 7 {
+        return map{ ok: true, cls: "simd_fp", mnem: "simd/fp" };
+    }
+    return map{ ok: false, cls: "unknown", mnem: "???", err: "unrecognized AArch64 encoding " + _iv_hex32(w) };
+}
+
+fn verify_arm64_stream(code_bytes, base_vaddr, opts = nil) {
+    let o = if is_map(opts) { opts } else { map{} };
+    let ring0 = map_get(o, "ring0", false) == true;
+    let stop_at_zero_pad = map_get(o, "stop_at_zero_pad", true) == true;
+    let total_len = len(code_bytes);
+    let range_lo = map_get(o, "range_lo", base_vaddr);
+    let range_hi = map_get(o, "range_hi", base_vaddr + total_len);
+    let data_lo = map_get(o, "data_lo", range_lo);
+    let data_hi = map_get(o, "data_hi", range_hi);
+
+    let violations = [];
+    if (total_len % 4) != 0 {
+        push(violations, map{ kind: "alignment", offset: total_len, detail: "ARM64 instruction stream length " + str(total_len) + " is not 4-byte aligned" });
+    }
+    if (base_vaddr % 4) != 0 {
+        push(violations, map{ kind: "alignment", offset: 0, detail: "ARM64 base_vaddr " + _iv_hex32(base_vaddr) + " is not 4-byte aligned" });
+    }
+
+    let insn_count = 0;
+    let branch_count = 0;
+    let syscall_count = 0;
+    let simd_count = 0;
+    let off = 0;
+    let limit = total_len - (total_len % 4);
+    let saw_terminator = false;
+    while off < limit {
+        let w = _iv_u32(code_bytes, off);
+        if w == 0 and stop_at_zero_pad and saw_terminator {
+            // Trailing zero alignment padding after terminal RET/B/SVC is clean
+            break;
+        }
+        let pc = base_vaddr + off;
+        let dec = _iv_decode_arm64_word(w, pc);
+        if not dec["ok"] {
+            push(violations, map{ kind: "bad_encoding", offset: off, vaddr: pc, word: _iv_hex32(w), detail: dec["err"] });
+            if len(violations) >= 32 { break; }
+        } else {
+            insn_count = insn_count + 1;
+            let cls = dec["cls"];
+            if cls == "branch" {
+                branch_count = branch_count + 1;
+                let tgt = dec["target"];
+                if tgt < range_lo or tgt >= range_hi or (tgt % 4) != 0 {
+                    push(violations, map{ kind: "branch_oob", offset: off, vaddr: pc, mnem: dec["mnem"], target: tgt, detail: "branch target out of executable segment bounds" });
+                }
+                if dec["mnem"] == "b" { saw_terminator = true; }
+            } elif cls == "pcrel" or cls == "ldr_lit" {
+                let tgt = dec["target"];
+                if dec["mnem"] != "adrp" and (tgt < data_lo or tgt >= data_hi) {
+                    push(violations, map{ kind: "pcrel_oob", offset: off, vaddr: pc, mnem: dec["mnem"], target: tgt, detail: "PC-relative address out of mapped image bounds" });
+                }
+            } elif cls == "syscall" {
+                syscall_count = syscall_count + 1;
+                saw_terminator = true;
+            } elif cls == "ret" or cls == "branch_reg" {
+                saw_terminator = true;
+            } elif cls == "simd_fp" {
+                simd_count = simd_count + 1;
+            } elif cls == "privileged" and not ring0 {
+                push(violations, map{ kind: "privileged_opcode", offset: off, vaddr: pc, mnem: dec["mnem"], detail: "privileged instruction '" + dec["mnem"] + "' forbidden in Ring-3 binary" });
+            }
+        }
+        off = off + 4;
+    }
+
+    let ok = len(violations) == 0;
+    return map{
+        ok: ok,
+        verified: ok,
+        arch: "arm64",
+        instructions_decoded: insn_count,
+        bytes_verified: off,
+        branches_checked: branch_count,
+        syscalls_found: syscall_count,
+        simd_instructions: simd_count,
+        violations: violations,
+        certificate_sha256: sha256("pb_isa_arm64:" + str(ok) + ":" + str(insn_count) + ":" + str(off))
+    };
+}
+
+// ============================================================================
+// SECTION 3: x86-64 VARIABLE-LENGTH DECODER, BRANCH-BOUNDS & RING-3 VERIFIER
+// ============================================================================
+
+fn _iv_x64_modrm_len(b, pos, limit) {
+    if pos >= limit { return -1; }
+    let modrm = b[pos];
+    let mod_v = _iv_shr(modrm, 6) & 3;
+    let rm = modrm & 7;
+    let extra = 1; // ModR/M byte itself
+    if mod_v != 3 and rm == 4 {
+        // SIB byte present
+        if pos + extra >= limit { return -1; }
+        let sib = b[pos + extra];
+        extra = extra + 1;
+        let base = sib & 7;
+        if mod_v == 0 and base == 5 { extra = extra + 4; }
+    }
+    if mod_v == 0 and rm == 5 { extra = extra + 4; }
+    elif mod_v == 1 { extra = extra + 1; }
+    elif mod_v == 2 { extra = extra + 4; }
+    if pos + extra > limit { return -1; }
+    return extra;
+}
+
+fn verify_x64_stream(code_bytes, base_vaddr, opts = nil) {
+    let o = if is_map(opts) { opts } else { map{} };
+    let ring0 = map_get(o, "ring0", false) == true;
+    let stop_at_zero_pad = map_get(o, "stop_at_zero_pad", true) == true;
+    let total_len = len(code_bytes);
+    let range_lo = map_get(o, "range_lo", base_vaddr);
+    let range_hi = map_get(o, "range_hi", base_vaddr + total_len);
+
+    let violations = [];
+    let insn_count = 0;
+    let branch_count = 0;
+    let syscall_count = 0;
+    let ud2_count = 0;
+    let simd_count = 0;
+
+    let off = 0;
+    let saw_term = false;
+    while off < total_len {
+        let start = off;
+        let pc = base_vaddr + start;
+        // Stop cleanly at 4+ zero-byte padding after a terminal RET/JMP/SYSCALL/UD2
+        if stop_at_zero_pad and saw_term and off + 3 < total_len and code_bytes[off] == 0 and code_bytes[off + 1] == 0 and code_bytes[off + 2] == 0 and code_bytes[off + 3] == 0 {
+            break;
+        }
+
+        // 1. Legacy prefixes
+        let p66 = false;
+        let pf2 = false;
+        let pf3 = false;
+        let pref_cnt = 0;
+        while off < total_len and pref_cnt < 4 {
+            let pb = code_bytes[off];
+            if pb == 102 { p66 = true; off = off + 1; pref_cnt = pref_cnt + 1; }
+            elif pb == 242 { pf2 = true; off = off + 1; pref_cnt = pref_cnt + 1; }
+            elif pb == 243 { pf3 = true; off = off + 1; pref_cnt = pref_cnt + 1; }
+            elif pb == 103 or pb == 240 or pb == 38 or pb == 46 or pb == 54 or pb == 62 or pb == 100 or pb == 101 {
+                off = off + 1; pref_cnt = pref_cnt + 1;
+            } else { break; }
+        }
+        if off >= total_len {
+            push(violations, map{ kind: "truncated", offset: start, detail: "trailing prefix without opcode" });
+            break;
+        }
+
+        // 2. VEX2 (0xC5), VEX3 (0xC4), EVEX (0x62) SIMD prefixes
+        let b0 = code_bytes[off];
+        if b0 == 197 { // VEX2 (2 bytes + opcode + ModR/M [+ imm8])
+            if off + 3 >= total_len {
+                push(violations, map{ kind: "truncated", offset: start, detail: "truncated VEX2 instruction" });
+                break;
+            }
+            let vop = code_bytes[off + 2];
+            if vop == 119 { // vzeroupper / vzeroall (no ModR/M!)
+                off = off + 3;
+                simd_count = simd_count + 1;
+                insn_count = insn_count + 1;
+                continue;
+            }
+            let ml = _iv_x64_modrm_len(code_bytes, off + 3, total_len);
+            if ml < 0 { push(violations, map{ kind: "truncated", offset: start, detail: "truncated VEX2 ModR/M" }); break; }
+            let extra_imm = if vop == 194 or vop == 196 or vop == 197 or vop == 198 or vop == 112 or vop == 113 or vop == 114 or vop == 115 { 1 } else { 0 };
+            if off + 3 + ml + extra_imm > total_len { push(violations, map{ kind: "truncated", offset: start, detail: "truncated VEX2 immediate" }); break; }
+            off = off + 3 + ml + extra_imm;
+            simd_count = simd_count + 1;
+            insn_count = insn_count + 1;
+            continue;
+        }
+        if b0 == 196 { // VEX3 (3 bytes + opcode + ModR/M [+ imm8])
+            if off + 4 >= total_len {
+                push(violations, map{ kind: "truncated", offset: start, detail: "truncated VEX3 instruction" });
+                break;
+            }
+            let map_sel = code_bytes[off + 1] & 31;
+            let vop = code_bytes[off + 3];
+            let ml = _iv_x64_modrm_len(code_bytes, off + 4, total_len);
+            if ml < 0 { push(violations, map{ kind: "truncated", offset: start, detail: "truncated VEX3 ModR/M" }); break; }
+            let extra_imm = if map_sel == 3 or vop == 194 or vop == 196 or vop == 197 or vop == 198 or vop == 112 or vop == 113 or vop == 114 or vop == 115 { 1 } else { 0 };
+            if off + 4 + ml + extra_imm > total_len { push(violations, map{ kind: "truncated", offset: start, detail: "truncated VEX3 immediate" }); break; }
+            off = off + 4 + ml + extra_imm;
+            simd_count = simd_count + 1;
+            insn_count = insn_count + 1;
+            continue;
+        }
+        if b0 == 98 { // EVEX (4 bytes + opcode + ModR/M [+ imm8])
+            if off + 5 >= total_len {
+                push(violations, map{ kind: "truncated", offset: start, detail: "truncated EVEX instruction" });
+                break;
+            }
+            let map_sel = code_bytes[off + 1] & 7;
+            let vop = code_bytes[off + 4];
+            let ml = _iv_x64_modrm_len(code_bytes, off + 5, total_len);
+            if ml < 0 { push(violations, map{ kind: "truncated", offset: start, detail: "truncated EVEX ModR/M" }); break; }
+            let extra_imm = if map_sel == 3 or vop == 194 or vop == 198 or vop == 112 or vop == 113 or vop == 114 or vop == 115 { 1 } else { 0 };
+            if off + 5 + ml + extra_imm > total_len { push(violations, map{ kind: "truncated", offset: start, detail: "truncated EVEX immediate" }); break; }
+            off = off + 5 + ml + extra_imm;
+            simd_count = simd_count + 1;
+            insn_count = insn_count + 1;
+            continue;
+        }
+
+        // 3. Optional REX prefix (0x40..0x4F)
+        let rex_w = false;
+        if b0 >= 64 and b0 <= 79 {
+            rex_w = (b0 & 8) != 0;
+            off = off + 1;
+            if off >= total_len { push(violations, map{ kind: "truncated", offset: start, detail: "trailing REX without opcode" }); break; }
+            b0 = code_bytes[off];
+        }
+        off = off + 1;
+
+        // 4. Two-byte (0x0F) and three-byte (0x0F 0x38 / 0x0F 0x3A) opcodes
+        if b0 == 15 {
+            if off >= total_len { push(violations, map{ kind: "truncated", offset: start, detail: "truncated 0x0F opcode" }); break; }
+            let b1 = code_bytes[off];
+            off = off + 1;
+            if b1 == 5 { // SYSCALL
+                syscall_count = syscall_count + 1;
+                insn_count = insn_count + 1;
+                continue;
+            }
+            if b1 == 11 { // UD2 (overflow/safety trap)
+                ud2_count = ud2_count + 1;
+                saw_term = true;
+                insn_count = insn_count + 1;
+                continue;
+            }
+            if b1 == 162 or b1 == 49 { // CPUID / RDTSC
+                insn_count = insn_count + 1;
+                continue;
+            }
+            if b1 == 48 or b1 == 50 { // WRMSR / RDMSR
+                if not ring0 {
+                    push(violations, map{ kind: "privileged_opcode", offset: start, vaddr: pc, detail: "MSR instruction forbidden in Ring-3 binary" });
+                }
+                insn_count = insn_count + 1;
+                continue;
+            }
+            if b1 >= 128 and b1 <= 143 { // Jcc rel32 (0F 80..8F)
+                if off + 4 > total_len { push(violations, map{ kind: "truncated", offset: start, detail: "truncated Jcc rel32" }); break; }
+                let rel = _iv_i32(_iv_u32(code_bytes, off));
+                off = off + 4;
+                let tgt = base_vaddr + off + rel;
+                branch_count = branch_count + 1;
+                if tgt < range_lo or tgt >= range_hi {
+                    push(violations, map{ kind: "branch_oob", offset: start, vaddr: pc, target: tgt, detail: "Jcc rel32 target out of executable bounds" });
+                }
+                insn_count = insn_count + 1;
+                continue;
+            }
+            if b1 >= 200 and b1 <= 207 { // BSWAP r32/r64
+                insn_count = insn_count + 1;
+                continue;
+            }
+            if b1 == 56 or b1 == 58 { // 0F 38 / 0F 3A 3-byte opcode + ModR/M (+ imm8 for 3A)
+                if off >= total_len { push(violations, map{ kind: "truncated", offset: start, detail: "truncated 3-byte opcode" }); break; }
+                off = off + 1;
+                let ml = _iv_x64_modrm_len(code_bytes, off, total_len);
+                if ml < 0 { push(violations, map{ kind: "truncated", offset: start, detail: "truncated 3-byte ModR/M" }); break; }
+                let imm_b = if b1 == 58 { 1 } else { 0 };
+                if off + ml + imm_b > total_len { push(violations, map{ kind: "truncated", offset: start, detail: "truncated 3-byte imm8" }); break; }
+                off = off + ml + imm_b;
+                simd_count = simd_count + 1;
+                insn_count = insn_count + 1;
+                continue;
+            }
+            // Most other 0F xx opcodes take ModR/M (+ optional imm8 for shifts/shuf/cmp)
+            let ml = _iv_x64_modrm_len(code_bytes, off, total_len);
+            if ml < 0 { push(violations, map{ kind: "truncated", offset: start, detail: "truncated 0F ModR/M" }); break; }
+            let imm_b = if b1 == 112 or b1 == 113 or b1 == 114 or b1 == 115 or b1 == 164 or b1 == 172 or b1 == 186 or b1 == 194 or b1 == 196 or b1 == 197 or b1 == 198 { 1 } else { 0 };
+            if off + ml + imm_b > total_len { push(violations, map{ kind: "truncated", offset: start, detail: "truncated 0F imm8" }); break; }
+            off = off + ml + imm_b;
+            if p66 or pf2 or pf3 { simd_count = simd_count + 1; }
+            insn_count = insn_count + 1;
+            continue;
+        }
+
+        // 5. One-byte opcodes
+        // Privileged Ring-0 opcodes check
+        if b0 == 244 or b0 == 250 or b0 == 251 { // HLT, CLI, STI
+            if not ring0 {
+                push(violations, map{ kind: "privileged_opcode", offset: start, vaddr: pc, detail: "Ring-0 opcode 0x" + _iv_hex_nibble(_iv_shr(b0, 4)) + _iv_hex_nibble(b0) + " forbidden in Ring-3" });
+            }
+            insn_count = insn_count + 1;
+            continue;
+        }
+        if b0 >= 228 and b0 <= 231 { // IN/OUT imm8
+            if not ring0 { push(violations, map{ kind: "privileged_opcode", offset: start, vaddr: pc, detail: "I/O port IN/OUT forbidden in Ring-3" }); }
+            off = off + 1; insn_count = insn_count + 1; continue;
+        }
+        if b0 >= 236 and b0 <= 239 { // IN/OUT DX
+            if not ring0 { push(violations, map{ kind: "privileged_opcode", offset: start, vaddr: pc, detail: "I/O port IN/OUT forbidden in Ring-3" }); }
+            insn_count = insn_count + 1; continue;
+        }
+
+        // Simple 1-byte no-operand instructions: PUSH/POP reg (50..5F), NOP/XCHG/CWDE/CQO (90..9F), LEAVE (C9), RET (C3), INT3 (CC), string ops (A4..A7, AA..AF — NOT A8/A9 TEST imm!)
+        if (b0 >= 80 and b0 <= 95) or (b0 >= 144 and b0 <= 159) or b0 == 195 or b0 == 201 or b0 == 204 or (b0 >= 164 and b0 <= 167) or (b0 >= 170 and b0 <= 175) {
+            if b0 == 195 { saw_term = true; }
+            insn_count = insn_count + 1;
+            continue;
+        }
+        if b0 == 194 { // RET imm16
+            if off + 2 > total_len { push(violations, map{ kind: "truncated", offset: start, detail: "truncated RET imm16" }); break; }
+            off = off + 2; saw_term = true; insn_count = insn_count + 1; continue;
+        }
+        if b0 == 205 { // INT imm8
+            if off + 1 > total_len { push(violations, map{ kind: "truncated", offset: start, detail: "truncated INT imm8" }); break; }
+            off = off + 1; insn_count = insn_count + 1; continue;
+        }
+        // Short conditional jumps Jcc rel8 (70..7F) & JMP rel8 (EB)
+        if (b0 >= 112 and b0 <= 127) or b0 == 235 {
+            if off + 1 > total_len { push(violations, map{ kind: "truncated", offset: start, detail: "truncated rel8 jump" }); break; }
+            let rel = _iv_i8(code_bytes[off]);
+            off = off + 1;
+            let tgt = base_vaddr + off + rel;
+            branch_count = branch_count + 1;
+            if tgt < range_lo or tgt >= range_hi {
+                push(violations, map{ kind: "branch_oob", offset: start, vaddr: pc, target: tgt, detail: "short jump target out of executable bounds" });
+            }
+            if b0 == 235 { saw_term = true; }
+            insn_count = insn_count + 1;
+            continue;
+        }
+        // CALL rel32 (E8) & JMP rel32 (E9)
+        if b0 == 232 or b0 == 233 {
+            if off + 4 > total_len { push(violations, map{ kind: "truncated", offset: start, detail: "truncated CALL/JMP rel32" }); break; }
+            let rel = _iv_i32(_iv_u32(code_bytes, off));
+            off = off + 4;
+            let tgt = base_vaddr + off + rel;
+            branch_count = branch_count + 1;
+            if tgt < range_lo or tgt >= range_hi {
+                push(violations, map{ kind: "branch_oob", offset: start, vaddr: pc, target: tgt, detail: "CALL/JMP rel32 target out of executable bounds" });
+            }
+            if b0 == 233 { saw_term = true; }
+            insn_count = insn_count + 1;
+            continue;
+        }
+        // MOV r8, imm8 (B0..B7)
+        if b0 >= 176 and b0 <= 183 {
+            if off + 1 > total_len { push(violations, map{ kind: "truncated", offset: start, detail: "truncated MOV r8 imm8" }); break; }
+            off = off + 1; insn_count = insn_count + 1; continue;
+        }
+        // MOV r32/r64, imm32/imm64 (B8..BF)
+        if b0 >= 184 and b0 <= 191 {
+            let imm_sz = if rex_w { 8 } elif p66 { 2 } else { 4 };
+            if off + imm_sz > total_len { push(violations, map{ kind: "truncated", offset: start, detail: "truncated MOV imm" }); break; }
+            off = off + imm_sz; insn_count = insn_count + 1; continue;
+        }
+        // ALU AL, imm8 (04,0C,14,1C,24,2C,34,3C,A8) & PUSH imm8 (6A)
+        if b0 == 106 or b0 == 168 or ((b0 & 7) == 4 and b0 <= 60) {
+            if off + 1 > total_len { push(violations, map{ kind: "truncated", offset: start, detail: "truncated imm8" }); break; }
+            off = off + 1; insn_count = insn_count + 1; continue;
+        }
+        // ALU EAX/RAX, imm32 (05,0D,15,1D,25,2D,35,3D,A9) & PUSH imm32 (68)
+        if b0 == 104 or b0 == 169 or ((b0 & 7) == 5 and b0 <= 61) {
+            let imm_sz = if p66 and not rex_w { 2 } else { 4 };
+            if off + imm_sz > total_len { push(violations, map{ kind: "truncated", offset: start, detail: "truncated imm32" }); break; }
+            off = off + imm_sz; insn_count = insn_count + 1; continue;
+        }
+        // ModR/M instructions (00..3B, 63, 69, 6B, 80..8F, C0, C1, C6, C7, D0..D3, F6, F7, FE, FF)
+        let has_modrm = (b0 <= 59 and (b0 & 7) <= 3) or b0 == 99 or b0 == 105 or b0 == 107
+            or (b0 >= 128 and b0 <= 143) or b0 == 192 or b0 == 193 or b0 == 198 or b0 == 199
+            or (b0 >= 208 and b0 <= 211) or b0 == 246 or b0 == 247 or b0 == 254 or b0 == 255;
+        if has_modrm {
+            let ml = _iv_x64_modrm_len(code_bytes, off, total_len);
+            if ml < 0 { push(violations, map{ kind: "truncated", offset: start, detail: "truncated ModR/M" }); break; }
+            let reg_op = _iv_shr(code_bytes[off], 3) & 7;
+            let imm_sz = 0;
+            if b0 == 107 or b0 == 128 or b0 == 131 or b0 == 192 or b0 == 193 or b0 == 198 { imm_sz = 1; }
+            elif b0 == 105 or b0 == 129 or b0 == 199 { imm_sz = if p66 and not rex_w { 2 } else { 4 }; }
+            elif b0 == 246 and (reg_op == 0 or reg_op == 1) { imm_sz = 1; }
+            elif b0 == 247 and (reg_op == 0 or reg_op == 1) { imm_sz = if p66 and not rex_w { 2 } else { 4 }; }
+            if off + ml + imm_sz > total_len { push(violations, map{ kind: "truncated", offset: start, detail: "truncated ModR/M imm" }); break; }
+            if b0 == 255 and reg_op == 4 { saw_term = true; } // JMP r/m64
+            off = off + ml + imm_sz;
+            insn_count = insn_count + 1;
+            continue;
+        }
+
+        push(violations, map{ kind: "bad_encoding", offset: start, vaddr: pc, opcode: b0, detail: "unrecognized/invalid x86-64 opcode 0x" + _iv_hex_nibble(_iv_shr(b0, 4)) + _iv_hex_nibble(b0) });
+        if len(violations) >= 32 { break; }
+    }
+
+    let ok = len(violations) == 0;
+    return map{
+        ok: ok,
+        verified: ok,
+        arch: "x86_64",
+        instructions_decoded: insn_count,
+        bytes_verified: off,
+        branches_checked: branch_count,
+        syscalls_found: syscall_count,
+        ud2_traps_found: ud2_count,
+        simd_instructions: simd_count,
+        violations: violations,
+        certificate_sha256: sha256("pb_isa_x64:" + str(ok) + ":" + str(insn_count) + ":" + str(off))
+    };
+}
+
+// ============================================================================
+// SECTION 4: FULL ELF64 CONTAINER + STRICT `W^X` + DUAL-ISA VERIFIER
+// ============================================================================
+
+fn verify_elf64_binary(elf_bytes, opts = nil) {
+    let o = if is_map(opts) { opts } else { map{} };
+    let n = len(elf_bytes);
+    let violations = [];
+
+    if n < 64 {
+        return map{ ok: false, verified: false, version: ISA_VERIFIER_VERSION, violations: [map{ kind: "elf_header", detail: "binary too small (< 64 bytes)" }] };
+    }
+    if elf_bytes[0] != 127 or elf_bytes[1] != 69 or elf_bytes[2] != 76 or elf_bytes[3] != 70 {
+        return map{ ok: false, verified: false, version: ISA_VERIFIER_VERSION, violations: [map{ kind: "elf_magic", detail: "invalid ELF magic" }] };
+    }
+    if elf_bytes[4] != 2 or elf_bytes[5] != 1 {
+        return map{ ok: false, verified: false, version: ISA_VERIFIER_VERSION, violations: [map{ kind: "elf_class", detail: "expected 64-bit little-endian ELF64" }] };
+    }
+
+    let e_machine = _iv_u16(elf_bytes, 18);
+    let arch = if e_machine == 62 { "x86_64" } elif e_machine == 183 { "arm64" } else { "unsupported_" + str(e_machine) };
+    if arch != "x86_64" and arch != "arm64" {
+        return map{ ok: false, verified: false, arch: arch, version: ISA_VERIFIER_VERSION, violations: [map{ kind: "elf_machine", detail: "unsupported e_machine " + str(e_machine) + " (expected x86-64=62 or ARM64=183)" }] };
+    }
+
+    let e_entry = _iv_u64_lo48(elf_bytes, 24);
+    let e_phoff = _iv_u64_lo48(elf_bytes, 32);
+    let e_phentsize = _iv_u16(elf_bytes, 54);
+    let e_phnum = _iv_u16(elf_bytes, 56);
+
+    if e_phnum == 0 or e_phentsize < 56 or (e_phoff + (e_phnum * e_phentsize)) > n {
+        push(violations, map{ kind: "elf_phdr_oob", detail: "program header table out of file bounds" });
+        return map{ ok: false, verified: false, arch: arch, version: ISA_VERIFIER_VERSION, violations: violations };
+    }
+
+    let rwx_segments = 0;
+    let exec_segments = [];
+    let min_vaddr = -1;
+    let max_vaddr = 0;
+    let entry_in_exec = false;
+    let entry_seg = nil;
+
+    let pi = 0;
+    while pi < e_phnum {
+        let ph = e_phoff + (pi * e_phentsize);
+        let p_type = _iv_u32(elf_bytes, ph);
+        let p_flags = _iv_u32(elf_bytes, ph + 4);
+        let p_offset = _iv_u64_lo48(elf_bytes, ph + 8);
+        let p_vaddr = _iv_u64_lo48(elf_bytes, ph + 16);
+        let p_filesz = _iv_u64_lo48(elf_bytes, ph + 32);
+        let p_memsz = _iv_u64_lo48(elf_bytes, ph + 40);
+
+        if p_type == 1 { // PT_LOAD
+            if (p_offset + p_filesz) > n {
+                push(violations, map{ kind: "segment_oob", phdr: pi, detail: "PT_LOAD p_offset+p_filesz exceeds file size" });
+            }
+            if p_filesz > p_memsz {
+                push(violations, map{ kind: "segment_memsz", phdr: pi, detail: "PT_LOAD p_filesz > p_memsz" });
+            }
+            let is_w = (p_flags & 2) != 0;
+            let is_x = (p_flags & 1) != 0;
+            if is_w and is_x {
+                rwx_segments = rwx_segments + 1;
+                if map_get(o, "allow_rwx", false) != true {
+                    push(violations, map{ kind: "wx_violation", phdr: pi, detail: "strict W^X violation: PT_LOAD segment is both WRITABLE and EXECUTABLE (RWX)" });
+                }
+            }
+            if min_vaddr < 0 or p_vaddr < min_vaddr { min_vaddr = p_vaddr; }
+            if (p_vaddr + p_memsz) > max_vaddr { max_vaddr = p_vaddr + p_memsz; }
+            if is_x {
+                let srec = map{ phdr: pi, offset: p_offset, vaddr: p_vaddr, filesz: p_filesz, memsz: p_memsz };
+                push(exec_segments, srec);
+                if e_entry >= p_vaddr and e_entry < (p_vaddr + p_filesz) {
+                    entry_in_exec = true;
+                    entry_seg = srec;
+                }
+            }
+        }
+        pi = pi + 1;
+    }
+
+    if not entry_in_exec {
+        push(violations, map{ kind: "entry_oob", entry: e_entry, detail: "e_entry does not fall inside any executable PT_LOAD segment" });
+    }
+    if arch == "arm64" and (e_entry % 4) != 0 {
+        push(violations, map{ kind: "entry_align", entry: e_entry, detail: "ARM64 e_entry is not 4-byte aligned" });
+    }
+
+    let isa_rep = map{ ok: true, instructions_decoded: 0, branches_checked: 0, syscalls_found: 0, simd_instructions: 0, violations: [] };
+    if entry_seg != nil and entry_in_exec {
+        let entry_file_off = entry_seg["offset"] + (e_entry - entry_seg["vaddr"]);
+        let max_code_len = map_get(o, "code_bytes_limit", (entry_seg["offset"] + entry_seg["filesz"]) - entry_file_off);
+        let avail = (entry_seg["offset"] + entry_seg["filesz"]) - entry_file_off;
+        if max_code_len > avail { max_code_len = avail; }
+        let code_slice = [];
+        let ci = 0;
+        while ci < max_code_len {
+            push(code_slice, elf_bytes[entry_file_off + ci]);
+            ci = ci + 1;
+        }
+        let s_opts = map{
+            ring0: map_get(o, "ring0", false) == true,
+            stop_at_zero_pad: map_get(o, "stop_at_zero_pad", true) == true,
+            range_lo: entry_seg["vaddr"],
+            range_hi: entry_seg["vaddr"] + entry_seg["filesz"],
+            data_lo: if min_vaddr >= 0 { min_vaddr } else { entry_seg["vaddr"] },
+            data_hi: max_vaddr
+        };
+        if arch == "arm64" {
+            isa_rep = verify_arm64_stream(code_slice, e_entry, s_opts);
+        } else {
+            isa_rep = verify_x64_stream(code_slice, e_entry, s_opts);
+        }
+        let vi = 0;
+        while vi < len(isa_rep["violations"]) {
+            push(violations, isa_rep["violations"][vi]);
+            vi = vi + 1;
+        }
+    }
+
+    let all_ok = len(violations) == 0;
+    return map{
+        ok: all_ok,
+        verified: all_ok,
+        version: ISA_VERIFIER_VERSION,
+        arch: arch,
+        binary_bytes: n,
+        entry_vaddr: e_entry,
+        wx_strict: rwx_segments == 0,
+        rwx_segments: rwx_segments,
+        exec_segments: len(exec_segments),
+        instructions_decoded: isa_rep["instructions_decoded"],
+        branches_checked: isa_rep["branches_checked"],
+        syscalls_found: isa_rep["syscalls_found"],
+        simd_instructions: isa_rep["simd_instructions"],
+        violations: violations,
+        certificate_sha256: sha256("pb_elf64_isa:" + arch + ":" + str(all_ok) + ":" + str(n) + ":" + str(isa_rep["instructions_decoded"]))
+    };
+}
+
+export ISA_VERIFIER_VERSION;
+export verify_arm64_stream;
+export verify_x64_stream;
+export verify_elf64_binary;

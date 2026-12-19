@@ -43,6 +43,7 @@ let arm64_native = import("stdlib:native/codegen_arm64.sapp");
 let s32 = import("stdlib:native/codegen_sub32.sapp");
 let ipr = import("stdlib:ip_rights_provenance.sapp");
 let cshield = import("stdlib:security/closed_source_shield.sapp");
+let isav = import("stdlib:native/sovereign_isa_verifier.sapp");
 
 fn _bad_option(message) { print "pbc: " + message; os_exit(2); }
 fn _count(text) {
@@ -74,6 +75,23 @@ fn _maybe_seal_bytes(raw_bytes, fmt_kind, should_seal, ip_opts, sign_env_name) {
     return ipr.seal_artifact_bytes(raw_bytes, fmt_kind, pol, sec);
 }
 
+fn _maybe_verify_isa(raw_bytes, enabled, ring0_mode) {
+    if not enabled { return nil; }
+    let rep = isav.verify_elf64_binary(raw_bytes, map{ ring0: ring0_mode });
+    if not rep["ok"] {
+        print "pbc: ISA VERIFICATION FAILED (arch=" + str(map_get(rep, "arch", "unknown")) + ", wx_strict=" + str(map_get(rep, "wx_strict", false)) + ", violations=" + str(len(rep["violations"])) + ")";
+        let vi = 0;
+        while vi < len(rep["violations"]) and vi < 8 {
+            let v = rep["violations"][vi];
+            print "  ✗ [" + str(map_get(v, "kind", "err")) + "] " + str(map_get(v, "detail", ""));
+            vi = vi + 1;
+        }
+        os_exit(4);
+    }
+    print "  ✓ ISA verified (" + str(rep["arch"]) + ", W^X=" + str(rep["wx_strict"]) + ", insns=" + str(rep["instructions_decoded"]) + ", branches=" + str(rep["branches_checked"]) + ", syscalls=" + str(rep["syscalls_found"]) + ", cert=" + str_slice(str(rep["certificate_sha256"]), 0, 16) + ")";
+    return rep;
+}
+
 fn main() {
     let a = OS.script_args();
     let src: any = nil; let out: any = nil; let safe = false; let overflow = false; let target = "x64"; let i = 0;
@@ -85,6 +103,7 @@ fn main() {
     let ip_mode = "proprietary"; let ip_spdx: any = nil; let ip_holder: any = nil; let sign_env_name: any = nil;
     let capture_shield = true; let capture_shield_explicit = false;
     let open_symbols = false; let obfuscate_mode = false; let split_out: any = nil;
+    let verify_contracts = false; let verify_isa = false;
     while i < len(a) {
         let arg = a[i];
         if arg == "--out" {
@@ -162,6 +181,9 @@ fn main() {
             bundle=true;
         } elif arg == "--safe" { safe = true; }
         elif arg == "--overflow" or arg == "--checked-arith" { overflow = true; }
+        elif arg == "--verify-contracts" { verify_contracts = true; }
+        elif arg == "--verify-isa" { verify_isa = true; }
+        elif arg == "--verify" { verify_contracts = true; verify_isa = true; }
         elif arg == "--local-source" {
             if local_source { _bad_option("duplicate local source option"); }
             local_source = true;
@@ -243,6 +265,21 @@ fn main() {
 
     // The optional byte budget applies after this existing whole-file read.
     let source = fs_read(src);
+    if verify_contracts {
+        let cbce = import("stdlib:compiler/sovereign_contracts_bce.sapp");
+        let crep = cbce.verify_source_contracts(source);
+        if not crep["ok"] {
+            print "pbc: CONTRACT VERIFICATION FAILED (" + str(crep["obligations_proved"]) + "/" + str(crep["obligations_total"]) + " proved, " + str(crep["obligations_failed"]) + " failed)";
+            let fi = 0;
+            while fi < len(crep["failures"]) and fi < 8 {
+                let fl = crep["failures"][fi];
+                print "  ✗ line " + str(fl["line"]) + " fn " + str(fl["fn"]) + " [" + str(fl["kind"]) + "]: " + str(fl["obligation"]) + " — " + str(fl["error"]);
+                fi = fi + 1;
+            }
+            os_exit(3);
+        }
+        print "  ✓ contracts verified (opted_in=" + str(crep["opted_in"]) + ", proved=" + str(crep["obligations_proved"]) + "/" + str(crep["obligations_total"]) + ", bce_elided=" + str(crep["bce_elided_count"]) + "/" + str(crep["bce_sites_total"]) + ", cert=" + str_slice(str(crep["certificate_sha256"]), 0, 16) + ")";
+    }
     let prevent_ss = if capture_shield_explicit { capture_shield } else { ip_mode != "free" };
     let ip_opts = map{ mode: ip_mode };
     if ip_spdx != nil { ip_opts["license"] = ip_spdx; }
@@ -343,6 +380,7 @@ fn main() {
     // ── Sovereign Pure-PBLang Native ARM64 (Linux AArch64 ELF64 & Apple Silicon macOS Mach-O 64) ──
     if target == "linux-arm64" or target == "aarch64" {
         let bin = arm64_native.build_linux_arm64_elf64(source, nil);
+        _maybe_verify_isa(bin, verify_isa, false);
         bin = _maybe_seal_bytes(bin, "elf", seal_exec_default, ip_opts, sign_env_name);
         fs_write_bytes(out, bin);
         print "pbc: compiled '" + str(src) + "' → '" + str(out) + "' (" + str(len(bin)) + " bytes, static Linux AArch64/ARM64 ELF64)";
@@ -362,6 +400,7 @@ fn main() {
     if target == "arm64" {
         if safe or overflow { print "  note: --safe/--overflow are x64-only; the arm64 backend emits a static native ELF"; }
         let bin = try acg.compile_elf(source) catch arm64_native.build_linux_arm64_elf64(source, nil);
+        _maybe_verify_isa(bin, verify_isa, false);
         bin = _maybe_seal_bytes(bin, "elf", seal_exec_default, ip_opts, sign_env_name);
         fs_write_bytes(out, bin);
         print "pbc: compiled '" + str(src) + "' → '" + str(out) + "' (" + str(len(bin)) + " bytes, static AArch64/ARM64 ELF)";
@@ -374,6 +413,7 @@ fn main() {
         cg.set_overflow_check(overflow);
         let dbin = dcg.compile_dyn(source);
         cg.set_overflow_check(false);
+        _maybe_verify_isa(dbin, verify_isa, false);
         dbin = _maybe_seal_bytes(dbin, "elf", seal_exec_default, ip_opts, sign_env_name);
         fs_write_bytes(out, dbin);
         print "pbc: compiled '" + str(src) + "' → '" + str(out) + "' (" + str(len(dbin)) + " bytes, dynamic x86-64 ELF64 with dlopen FFI)";
@@ -405,6 +445,7 @@ fn main() {
         let bmk = import("stdlib:native/baremetal_kernel_x64.sapp");
         let kopts = map{ target: target, freestanding: true };
         let krep = bmk.compile_baremetal_kernel(source, kopts);
+        if target == "baremetal-x64" { _maybe_verify_isa(krep["binary"], verify_isa, true); }
         let kbin = _maybe_seal_bytes(krep["binary"], "elf", seal_explicit_only, ip_opts, sign_env_name);
         fs_write_bytes(out, kbin);
         print "pbc: compiled '" + str(src) + "' → '" + str(out) + "' (" + str(len(kbin)) + " bytes, Ring-0 " + krep["format"] + ")";
@@ -478,6 +519,7 @@ fn main() {
     cg.set_overflow_check(overflow);
     if safe {
         let r = cg.compile_safe(source);
+        _maybe_verify_isa(r.binary, verify_isa, false);
         let sbin = _maybe_seal_bytes(r.binary, "elf", seal_exec_default, ip_opts, sign_env_name);
         fs_write_bytes(out, sbin);
         print "pbc: compiled '" + str(src) + "' → '" + str(out) + "' (" + str(len(sbin)) + " bytes, selected runtime checks)";
@@ -486,6 +528,7 @@ fn main() {
         while k < len(g) { print "  ✓ " + g[k]; k = k + 1; }
     } else {
         let bin = cg.compile_fns(source);
+        _maybe_verify_isa(bin, verify_isa, false);
         bin = _maybe_seal_bytes(bin, "elf", seal_exec_default, ip_opts, sign_env_name);
         fs_write_bytes(out, bin);
         print "pbc: compiled '" + str(src) + "' → '" + str(out) + "' (" + str(len(bin)) + " bytes, static native ELF)";
