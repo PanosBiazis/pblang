@@ -1,3 +1,20 @@
+## [6.6.0] - 2026-12-20
+
+### Added (100% Pure `PBLang` `.sapp`: **`Proof-Carrying Dual-ISA Apex`** — Opt-In `requires`/`ensures`/`invariant`/`bounds` Compile Gate + Proof-Driven BCE via `tac_auto_super` & Dual-ISA `x86-64`/`ARM64` ELF64 `W^X`/Encoding/Branch-Bounds Verifier)
+- **Opt-In Formal Function Contracts & Proof-Driven Bounds-Check Elimination (`stdlib/compiler/sovereign_contracts_bce.sapp`, `100%` backward-compatible & sandbox-safe)**:
+  - Supports structured proof-contract annotations (`//@requires`, `//@ensures`, `//@invariant`, `//@assert`, `//@bounds(idx, lo, hi, cap)`) with `0` friction and `0` runtime overhead on unannotated `.sapp` code (`opted_in: false`).
+  - Automatically discharges preconditions at every call site (`call_requires`), postconditions at every `return` (`ensures`), loop-entry invariants (`invariant_init`), inline assertions (`assert`), and array/buffer bounds (`bounds`) via `stdlib:math/sovereign_lean_auto_tactics.sapp` (`tac_auto_super` + `tac_proof_carry_ir`).
+  - Includes path-sensitive `if` guard propagation, variable-reassignment fact invalidation (soundness guard against stale `let` facts), fail-closed retention of runtime bounds checks on unproven accesses, and SHA-256 Proof-Carrying BCE certificates (`safe_to_elide_bounds_check: true`, `cwe_125_787_free: true`).
+- **Zero-Dependency Dual-ISA (`x86-64` & `ARM64` AArch64) ELF64 Verifier (`stdlib/native/sovereign_isa_verifier.sapp`, `0`-import leaf module)**:
+  - Audits ELF64 headers, `PT_LOAD` file/memory bounds (CWE-125), strict `W^X` (`0 RWX` segments), executable entry-point containment, and ARM64 4-byte alignment.
+  - Decodes real **ARM64 (AArch64)** 32-bit instruction streams (`B`/`BL`/`B.cond`/`CBZ`/`CBNZ`/`TBZ`/`ADR`/`ADRP`/`SVC`/`MOVZ`/`MOVK`/`REV`/`ROR`/Load-Store/SIMD), rejecting `UDF`/`0x00000000`, invalid bitfield encodings, out-of-bounds branches, and `HLT`/`HVC`/`SMC` in Ring-3 userland.
+  - Decodes real variable-length **x86-64** instruction streams (legacy prefixes, `REX`, `VEX2`/`VEX3`/`EVEX` AVX2/AVX-512, `0F`/`0F 38`/`0F 3A`, `ModR/M`+`SIB`+displacements+immediates), rejecting truncated instructions, out-of-bounds `JMP`/`Jcc`/`CALL`, and Ring-0 privileged opcodes (`CLI`/`HLT`/`IN`/`OUT`/`RDMSR`/`WRMSR`) in Ring-3 userland (allowing them only under explicit `ring0: true` for bare-metal kernels).
+- **Opt-In Compiler & Prover CLI Integration (`tools/pbc.sapp`, `tools/pbprove.sapp`)**:
+  - `tools/pbc.sapp` adds opt-in `--verify-contracts` (exit `3` on unproven contract before emitting binary), `--verify-isa` (exit `4` on `W^X`/encoding/bounds/privilege violation before writing ELF64), and `--verify` (both gates together).
+  - `tools/pbprove.sapp` adds `verify_contracts <file.sapp> [--json]` and `verify_isa <binary> [--ring0] [--allow-rwx] [--json]`.
+- **Comprehensive Verification Suite (`tests/test_sovereign_contracts_bce_and_isa_verifier.sapp`, `20/20 PASS`) & Synchronized `v6.6.0` Universal Release Matrix**:
+  - Synchronized runtime version banners (`runtime_stage3/` & `stdlib/devtools/sovereign_pure_runtime.sapp` `6.6.0-stage4-pure`), manifests (`pblang.toml`, `pblang.lock`, `Cargo.toml`, `CITATION.cff`, `editors/vscode/package.json`), `README.md`, `SECURITY.md`, and complete Universal Binary Matrix (`64-bit`/`WASM`/`32-bit`/`MCU`/`16-bit`/`8-bit`/`SBOM`/`SHA256SUMS.txt`).
+
 ## [6.5.0] - 2026-12-13
 
 ### Added (100% Pure `PBLang` `.sapp` — `0` C LOC Changed: **`PB-NooGraph Total Sweep — All OS & All Devices`**: Stage-4 `v6.5.0` Total-Sweep x86-64 + 6 New Composable 0-Libc Primitives + Universal Cross-OS & Cross-ISA 2nd-Wave Strict-`W^X` Optimizers [Windows PE64, Linux/macOS ARM64, All 7 Sub-32 Targets, WASM32 `5.27×` vs V8 JS] + `PB-NooGraph v6.5.0` Total-Sweep Pass Planner & Aggregate Certifier + Landmark `PBMathlib 507/507` [`507` Verified Theorems, `0 sorry`])
