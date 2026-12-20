@@ -1,0 +1,434 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/math/sovereign_randomness_nist_suite.sapp — PBLang v6.6.0
+// Pure-PBLang Statistical Randomness & CSPRNG Quality Audit Suite:
+//   1. NIST SP 800-22 Monobit Frequency Test (exact Abramowitz-Stegun erfc p-value)
+//   2. NIST SP 800-22 Block Frequency Test (localized sub-block bias detection)
+//   3. NIST SP 800-22 Runs Test (oscillation vs clustering detection)
+//   4. Pearson Chi-Square Uniformity Goodness-of-Fit Test (Wilson-Hilferty p-value)
+//   5. Shannon Entropy (H1) & NIST Min-Entropy (H_inf) per symbol
+//   6. Lag-1 & Multi-Lag Serial Autocorrelation Test (sequential independence check)
+//   7. Rolling Sub-Period Stationarity Check (tests whether sub-periods drift from uniformity)
+//   8. Built-in SHA-256 CTR-DRBG Stream Generator (for deterministic CSPRNG self-verification)
+//
+// 0-import leaf module (100% Pure PBLang, sandbox-safe).
+
+let NIST_SUITE_VERSION = "6.6.0";
+
+// ============================================================================
+// SECTION 1: EXACT SPECIAL FUNCTIONS (ERFC, SQRT, LOG2, NORMAL TAIL)
+// ============================================================================
+
+fn _rn_abs(x) { return if x < 0 { 0 - x } else { x }; }
+
+fn _rn_sqrt(x) {
+    if x <= 0 { return 0.0; }
+    let g = if x >= 1 { x * 0.5 } else { 1.0 };
+    let i = 0;
+    while i < 32 {
+        g = 0.5 * (g + (x / g));
+        i = i + 1;
+    }
+    return g;
+}
+
+fn _rn_exp(x) {
+    if x < -40.0 { return 0.0; }
+    if x > 40.0 { return 235385266837019985.0; }
+    let neg = x < 0;
+    let a = if neg { 0 - x } else { x };
+    // Range reduction: exp(a) = exp(a / 2^k)^(2^k) so a_red <= 0.25
+    let k = 0;
+    while a > 0.25 { a = a * 0.5; k = k + 1; }
+    let term = 1.0;
+    let sum = 1.0;
+    let n = 1;
+    while n <= 16 {
+        term = (term * a) / n;
+        sum = sum + term;
+        n = n + 1;
+    }
+    let j = 0;
+    while j < k { sum = sum * sum; j = j + 1; }
+    return if neg { 1.0 / sum } else { sum };
+}
+
+fn _rn_ln(x) {
+    if x <= 0 { return -1000.0; }
+    let m = x;
+    let e2 = 0;
+    while m >= 2.0 { m = m * 0.5; e2 = e2 + 1; }
+    while m < 0.5 { m = m * 2.0; e2 = e2 - 1; }
+    let y = (m - 1.0) / (m + 1.0);
+    let y2 = y * y;
+    let p = y;
+    let acc = 0.0;
+    let k = 1;
+    while k <= 21 {
+        acc = acc + (p / k);
+        p = p * y2;
+        k = k + 2;
+    }
+    return (2.0 * acc) + (e2 * 0.6931471805599453);
+}
+
+fn _rn_log2(x) {
+    return _rn_ln(x) / 0.6931471805599453;
+}
+
+// Complementary error function erfc(x) via Abramowitz & Stegun 7.1.26 (max abs error < 1.5e-7)
+fn _rn_erfc(x) {
+    let z = _rn_abs(x);
+    let t = 1.0 / (1.0 + 0.3275911 * z);
+    let poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    let ans = poly * _rn_exp(0.0 - (z * z));
+    return if x >= 0.0 { ans } else { 2.0 - ans };
+}
+
+// Upper-tail normal probability P(Z >= z) = 0.5 * erfc(z / sqrt(2))
+fn _rn_normal_upper_p(z) {
+    return 0.5 * _rn_erfc(z / 1.4142135623730951);
+}
+
+// Upper-tail Chi-Square p-value P(X^2_df >= chi2) via Wilson-Hilferty cube-root approximation (df >= 1)
+fn _rn_chi2_upper_p(chi2, df) {
+    if df <= 0 { return 0.0; }
+    if chi2 <= 0.0 { return 1.0; }
+    if df == 1 {
+        return _rn_erfc(_rn_sqrt(chi2 * 0.5));
+    }
+    if df == 2 {
+        return _rn_exp(-0.5 * chi2);
+    }
+    // Cube root via Newton iteration
+    let r = chi2 / df;
+    let cbrt = 1.0;
+    let i = 0;
+    while i < 20 {
+        cbrt = (2.0 * cbrt + (r / (cbrt * cbrt))) / 3.0;
+        i = i + 1;
+    }
+    let two_9df = 2.0 / (9.0 * df);
+    let z = (cbrt - (1.0 - two_9df)) / _rn_sqrt(two_9df);
+    let p = _rn_normal_upper_p(z);
+    if p < 0.0 { return 0.0; }
+    if p > 1.0 { return 1.0; }
+    return p;
+}
+
+// ============================================================================
+// SECTION 2: BYTE-TO-BIT CONVERSION & SHA-256 CTR-DRBG GENERATOR
+// ============================================================================
+
+fn bytes_to_bits(byte_arr) {
+    let bits = [];
+    let i = 0;
+    let n = len(byte_arr);
+    while i < n {
+        let b = num_floor(byte_arr[i]) & 255;
+        let sh = 7;
+        while sh >= 0 {
+            let mask = 1;
+            let k = 0;
+            while k < sh { mask = mask * 2; k = k + 1; }
+            push(bits, if (b & mask) != 0 { 1 } else { 0 });
+            sh = sh - 1;
+        }
+        i = i + 1;
+    }
+    return bits;
+}
+
+fn _rn_hex_byte(s, off) {
+    let hi_c = str_slice(s, off, off + 1);
+    let lo_c = str_slice(s, off + 1, off + 2);
+    let digs = "0123456789abcdef";
+    let hi = str_index_of(digs, str_lower(hi_c));
+    let lo = str_index_of(digs, str_lower(lo_c));
+    if hi < 0 { hi = 0; }
+    if lo < 0 { lo = 0; }
+    return (hi * 16) + lo;
+}
+
+// Pure-PBLang SHA-256 CTR-DRBG byte generator (for CSPRNG self-testing)
+fn generate_sha256_ctr_bytes(seed_str, num_bytes) {
+    let out = [];
+    let ctr = 0;
+    while len(out) < num_bytes {
+        let dig = sha256(str(seed_str) + "|ctr=" + str(ctr));
+        let j = 0;
+        while j < 64 and len(out) < num_bytes {
+            push(out, _rn_hex_byte(dig, j));
+            j = j + 2;
+        }
+        ctr = ctr + 1;
+    }
+    return out;
+}
+
+// ============================================================================
+// SECTION 3: NIST SP 800-22 CORE TESTS (ALPHA = 0.01)
+// ============================================================================
+
+// Test 1: NIST SP 800-22 Section 2.1 — Frequency (Monobit) Test
+fn nist_monobit_test(bits, alpha = 0.01) {
+    let n = len(bits);
+    if n < 32 {
+        return map{ ok: false, pass: false, test: "monobit", error: "need at least 32 bits" };
+    }
+    let s = 0;
+    let ones = 0;
+    let i = 0;
+    while i < n {
+        if bits[i] != 0 { s = s + 1; ones = ones + 1; }
+        else { s = s - 1; }
+        i = i + 1;
+    }
+    let s_obs = _rn_abs(s) / _rn_sqrt(n);
+    let p_val = _rn_erfc(s_obs / 1.4142135623730951);
+    return map{
+        ok: true,
+        test: "nist_monobit",
+        n_bits: n,
+        ones: ones,
+        zeros: n - ones,
+        proportion_ones: ones / n,
+        s_obs: s_obs,
+        p_value: p_val,
+        alpha: alpha,
+        pass: p_val >= alpha
+    };
+}
+
+// Test 2: NIST SP 800-22 Section 2.2 — Frequency Test within a Block
+fn nist_block_frequency_test(bits, block_size = 64, alpha = 0.01) {
+    let n = len(bits);
+    let m = num_floor(block_size);
+    if m < 8 or n < m * 2 {
+        return map{ ok: false, pass: false, test: "block_frequency", error: "insufficient bits for block_size" };
+    }
+    let num_blocks = num_floor(n / m);
+    let sum_sq = 0.0;
+    let b = 0;
+    while b < num_blocks {
+        let ones = 0;
+        let j = 0;
+        let base = b * m;
+        while j < m {
+            if bits[base + j] != 0 { ones = ones + 1; }
+            j = j + 1;
+        }
+        let pi = ones / m;
+        let diff = pi - 0.5;
+        sum_sq = sum_sq + (diff * diff);
+        b = b + 1;
+    }
+    let chi2 = 4.0 * m * sum_sq;
+    let p_val = _rn_chi2_upper_p(chi2, num_blocks);
+    return map{
+        ok: true,
+        test: "nist_block_frequency",
+        block_size: m,
+        num_blocks: num_blocks,
+        chi2: chi2,
+        p_value: p_val,
+        alpha: alpha,
+        pass: p_val >= alpha
+    };
+}
+
+// Test 3: NIST SP 800-22 Section 2.3 — Runs Test (detects oscillation or clustering)
+fn nist_runs_test(bits, alpha = 0.01) {
+    let n = len(bits);
+    if n < 32 {
+        return map{ ok: false, pass: false, test: "runs", error: "need at least 32 bits" };
+    }
+    let ones = 0;
+    let i = 0;
+    while i < n { if bits[i] != 0 { ones = ones + 1; } i = i + 1; }
+    let pi = ones / n;
+    let tau = 2.0 / _rn_sqrt(n);
+    if _rn_abs(pi - 0.5) >= tau {
+        return map{
+            ok: true, test: "nist_runs", n_bits: n, pi: pi, runs: 0,
+            p_value: 0.0, alpha: alpha, pass: false,
+            note: "failed pre-test |pi - 0.5| >= 2/sqrt(n)"
+        };
+    }
+    let v_obs = 1;
+    i = 1;
+    while i < n {
+        let a = if bits[i] != 0 { 1 } else { 0 };
+        let b = if bits[i - 1] != 0 { 1 } else { 0 };
+        if a != b { v_obs = v_obs + 1; }
+        i = i + 1;
+    }
+    let denom = 2.0 * _rn_sqrt(2.0 * n) * pi * (1.0 - pi);
+    let num = _rn_abs(v_obs - (2.0 * n * pi * (1.0 - pi)));
+    let p_val = if denom > 0.0 { _rn_erfc(num / denom) } else { 0.0 };
+    return map{
+        ok: true,
+        test: "nist_runs",
+        n_bits: n,
+        pi: pi,
+        runs: v_obs,
+        p_value: p_val,
+        alpha: alpha,
+        pass: p_val >= alpha
+    };
+}
+
+// ============================================================================
+// SECTION 4: DISCRETE SYMBOL UNIFORMITY (CHI-SQUARE, ENTROPY, AUTOCORR, SUB-PERIODS)
+// ============================================================================
+
+// Test 4: Pearson Chi-Square Uniformity + Shannon Entropy + Min-Entropy over k symbols [0..k-1]
+fn symbol_uniformity_and_entropy(samples, k_symbols, alpha = 0.01) {
+    let n = len(samples);
+    let k = num_floor(k_symbols);
+    if n < k * 2 or k < 2 {
+        return map{ ok: false, pass: false, test: "chi2_uniformity", error: "need n >= 2*k and k >= 2" };
+    }
+    let counts = [];
+    let c = 0;
+    while c < k { push(counts, 0); c = c + 1; }
+    let i = 0;
+    while i < n {
+        let v = num_floor(samples[i]);
+        if v >= 0 and v < k { counts[v] = counts[v] + 1; }
+        i = i + 1;
+    }
+    let expected = n / k;
+    let chi2 = 0.0;
+    let h_shannon = 0.0;
+    let max_p = 0.0;
+    c = 0;
+    while c < k {
+        let cnt = counts[c];
+        let diff = cnt - expected;
+        chi2 = chi2 + ((diff * diff) / expected);
+        if cnt > 0 {
+            let p = cnt / n;
+            if p > max_p { max_p = p; }
+            h_shannon = h_shannon - (p * _rn_log2(p));
+        }
+        c = c + 1;
+    }
+    let max_h = _rn_log2(k);
+    let h_min = if max_p > 0.0 { 0.0 - _rn_log2(max_p) } else { 0.0 };
+    let p_val = _rn_chi2_upper_p(chi2, k - 1);
+    return map{
+        ok: true,
+        test: "chi2_uniformity_entropy",
+        n_samples: n,
+        k_symbols: k,
+        df: k - 1,
+        chi2: chi2,
+        p_value: p_val,
+        shannon_entropy_bits: h_shannon,
+        max_entropy_bits: max_h,
+        entropy_efficiency: if max_h > 0.0 { h_shannon / max_h } else { 0.0 },
+        min_entropy_bits: h_min,
+        alpha: alpha,
+        pass: p_val >= alpha
+    };
+}
+
+// Test 5: Lag-k Serial Autocorrelation (tests whether sample[t] predicts sample[t+lag])
+fn serial_autocorrelation_test(samples, lag = 1, alpha = 0.01) {
+    let n = len(samples);
+    let l = num_floor(lag);
+    if l < 1 or n < l + 16 {
+        return map{ ok: false, pass: false, test: "autocorr", error: "insufficient samples for lag" };
+    }
+    let mean = 0.0;
+    let i = 0;
+    while i < n { mean = mean + samples[i]; i = i + 1; }
+    mean = mean / n;
+
+    let num = 0.0;
+    let den = 0.0;
+    i = 0;
+    while i < n {
+        let d = samples[i] - mean;
+        den = den + (d * d);
+        if i + l < n { num = num + (d * (samples[i + l] - mean)); }
+        i = i + 1;
+    }
+    let r = if den > 0.0 { num / den } else { 1.0 };
+    let z = _rn_abs(r) * _rn_sqrt(n - l);
+    let p_val = _rn_erfc(z / 1.4142135623730951);
+    return map{
+        ok: true,
+        test: "serial_autocorrelation",
+        lag: l,
+        n_pairs: n - l,
+        r_lag: r,
+        z_stat: z,
+        p_value: p_val,
+        alpha: alpha,
+        pass: p_val >= alpha
+    };
+}
+
+// Test 6: Sub-Period Stationarity Audit (checks each equal sub-window for chi-square drift)
+fn subperiod_stationarity_test(samples, k_symbols, num_periods = 4, alpha = 0.01) {
+    let n = len(samples);
+    let np = num_floor(num_periods);
+    if np < 2 or n < np * k_symbols * 2 {
+        return map{ ok: false, pass: false, test: "subperiod_stationarity", error: "insufficient samples for sub-periods" };
+    }
+    let win = num_floor(n / np);
+    let period_reports = [];
+    let passed = 0;
+    let p = 0;
+    while p < np {
+        let sub = [];
+        let j = 0;
+        let base = p * win;
+        while j < win { push(sub, samples[base + j]); j = j + 1; }
+        let rep = symbol_uniformity_and_entropy(sub, k_symbols, alpha);
+        if rep["pass"] { passed = passed + 1; }
+        push(period_reports, map{ period: p, chi2: rep["chi2"], p_value: rep["p_value"], entropy: rep["shannon_entropy_bits"], pass: rep["pass"] });
+        p = p + 1;
+    }
+    return map{
+        ok: true,
+        test: "subperiod_stationarity",
+        num_periods: np,
+        window_size: win,
+        periods_passed: passed,
+        pass: passed == np,
+        periods: period_reports
+    };
+}
+
+// Full Combined Audit on any byte array (0..255)
+fn audit_byte_stream_randomness(byte_arr, alpha = 0.01) {
+    let bits = bytes_to_bits(byte_arr);
+    let t1 = nist_monobit_test(bits, alpha);
+    let t2 = nist_block_frequency_test(bits, 64, alpha);
+    let t3 = nist_runs_test(bits, alpha);
+    let t4 = symbol_uniformity_and_entropy(byte_arr, 256, alpha);
+    let t5 = serial_autocorrelation_test(byte_arr, 1, alpha);
+    let all_pass = t1["pass"] and t2["pass"] and t3["pass"] and t4["pass"] and t5["pass"];
+    return map{
+        ok: true,
+        version: NIST_SUITE_VERSION,
+        n_bytes: len(byte_arr),
+        n_bits: len(bits),
+        all_pass: all_pass,
+        monobit: t1,
+        block_frequency: t2,
+        runs: t3,
+        uniformity_entropy: t4,
+        autocorr_lag1: t5,
+        certificate_sha256: sha256("pb_nist_audit:" + str(len(byte_arr)) + ":" + str(all_pass))
+    };
+}
+
+export NIST_SUITE_VERSION;
+export bytes_to_bits, generate_sha256_ctr_bytes;
+export nist_monobit_test, nist_block_frequency_test, nist_runs_test;
+export symbol_uniformity_and_entropy, serial_autocorrelation_test, subperiod_stationarity_test;
+export audit_byte_stream_randomness;
