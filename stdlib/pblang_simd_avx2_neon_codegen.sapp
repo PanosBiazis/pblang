@@ -1,0 +1,1388 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/pblang_simd_avx2_neon_codegen.sapp — PBLang v6.6.0+
+// 100% Pure-PBLang Hardware Vector SIMD Compiler Backend (x86_64 AVX2 256-bit YMM + ARM64 NEON 128-bit V0..V31).
+//
+// Zero C, zero Rust, zero Python, zero external assembler/linker:
+//   1. Real x86_64 VEX2 (0xC5) & VEX3 (0xC4) 256-bit AVX2 encoders:
+//      VMOVDQU (load/store), VPADDD, VPSUBD, VPXOR, VPAND, VPOR, VPCMPEQD,
+//      VPMOVSXBD, VEXTRACTI128, VPSHUFD, VMOVD, VZEROUPPER.
+//   2. Real ARM64 (AArch64) 128-bit NEON 32-bit fixed-width encoders:
+//      LD1 {v.4s}/{v.16b}, ST1 {v.4s}/{v.16b}, ADD v.4s, SUB v.4s,
+//      AND v.16b, ORR v.16b, EOR v.16b, CMEQ v.4s, ADDV s, v.4s, UMOV, DUP.
+//   3. Strict Split-RX/RW W^X (rwx_segments == 0) ELF64 builders for both
+//      EM_X86_64 (62) and EM_AARCH64 (183) with proper .text/.data/.shstrtab sections.
+//   4. End-to-end BitNet b1.58 (mul=0, ternary {-1, 0, +1}) MatVec/GEMV codegen:
+//      - Pure-PBLang VM Reference
+//      - Native Split-RX/RW x86_64 Scalar AOT ELF64
+//      - Native Split-RX/RW x86_64 256-bit AVX2 ELF64 (8x i32 parallel lanes, 2x unrolled = 16 lanes/iter)
+//      - Native Split-RX/RW AArch64 128-bit NEON ELF64 (4x i32 parallel lanes)
+
+let SIMD_CODEGEN_VERSION = "6.6.0-simd-avx2-neon";
+
+// x86_64 GPR indices
+let RAX = 0; let RCX = 1; let RDX = 2; let RBX = 3;
+let RSP = 4; let RBP = 5; let RSI = 6; let RDI = 7;
+let R8  = 8; let R9  = 9; let R10 = 10; let R11 = 11;
+let R12 = 12; let R13 = 13; let R14 = 14; let R15 = 15;
+
+// ELF64 constants
+let ELF_VBASE = 4194304;        // 0x400000
+let ELF_EM_X86_64 = 62;         // 0x3E
+let ELF_EM_AARCH64 = 183;       // 0xB7
+let ELF_CODE_OFF = 256;         // 0x100 (32-byte aligned, > 64 + 2*56 = 176)
+
+// ============================================================================
+// SECTION 1: LITTLE-ENDIAN & ALIGNMENT HELPERS
+// ============================================================================
+
+fn _align_up(val, align) {
+    let r = val % align;
+    if r == 0 { return val; }
+    return val + (align - r);
+}
+
+fn _push_le16(buf, v) {
+    let n = num_floor(v);
+    if n < 0 { n = n + 65536; }
+    push(buf, n % 256);
+    push(buf, num_floor(n / 256) % 256);
+}
+
+fn _push_le32(buf, v) {
+    let n = num_floor(v);
+    if n < 0 { n = n + 4294967296; }
+    let i = 0;
+    while i < 4 {
+        let b = n % 256;
+        push(buf, b);
+        n = num_floor((n - b) / 256);
+        i = i + 1;
+    }
+}
+
+fn _push_le64(buf, v) {
+    let n = num_floor(v);
+    if n < 0 {
+        // Two's complement 64-bit via low/high 32-bit limbs
+        let pos = 0 - n;
+        let lo = pos % 4294967296;
+        let hi = num_floor((pos - lo) / 4294967296);
+        let inv_lo = (4294967295 - lo) + 1;
+        let carry = if inv_lo >= 4294967296 { 1 } else { 0 };
+        inv_lo = inv_lo % 4294967296;
+        let inv_hi = (4294967295 - hi) + carry;
+        inv_hi = inv_hi % 4294967296;
+        _push_le32(buf, inv_lo);
+        _push_le32(buf, inv_hi);
+        return nil;
+    }
+    let i = 0;
+    while i < 8 {
+        let b = n % 256;
+        push(buf, b);
+        n = num_floor((n - b) / 256);
+        i = i + 1;
+    }
+}
+
+fn _patch_le32(buf, off, v) {
+    let n = num_floor(v);
+    if n < 0 { n = n + 4294967296; }
+    let i = 0;
+    while i < 4 {
+        let b = n % 256;
+        buf[off + i] = b;
+        n = num_floor((n - b) / 256);
+        i = i + 1;
+    }
+}
+
+fn _push_bytes(dst, src) {
+    let i = 0;
+    let n = len(src);
+    while i < n {
+        push(dst, src[i]);
+        i = i + 1;
+    }
+}
+
+fn _push_ascii(dst, s) {
+    let i = 0;
+    let n = len(s);
+    while i < n {
+        push(dst, strcharcodeat(s, i));
+        i = i + 1;
+    }
+}
+
+// ============================================================================
+// SECTION 2: x86_64 VEX2 (0xC5) & VEX3 (0xC4) HARDWARE AVX2 ENCODERS
+// ============================================================================
+
+fn _chk_ymm(r, label) {
+    if r < 0 or r > 15 { throw "simd_avx2: invalid YMM/XMM register " + str(r) + " in " + label; }
+    return r;
+}
+
+fn _chk_gpr(r, label) {
+    if r < 0 or r > 15 { throw "simd_avx2: invalid x86_64 GPR " + str(r) + " in " + label; }
+    return r;
+}
+
+fn _x64_modrm_rr(reg, rm) {
+    return 192 + ((reg & 7) * 8) + (rm & 7);
+}
+
+fn _x64_emit_mem(buf, reg_field, base_reg, disp) {
+    let rlo = reg_field & 7;
+    let blo = base_reg & 7;
+    if disp == 0 and blo != 5 {
+        push(buf, (rlo * 8) + blo);
+        if blo == 4 { push(buf, 36); } // SIB 0x24 for [rsp]/[r12]
+    } elif disp >= -128 and disp <= 127 {
+        push(buf, 64 + (rlo * 8) + blo);
+        if blo == 4 { push(buf, 36); }
+        let d8 = if disp < 0 { disp + 256 } else { disp };
+        push(buf, d8);
+    } else {
+        push(buf, 128 + (rlo * 8) + blo);
+        if blo == 4 { push(buf, 36); }
+        _push_le32(buf, disp);
+    }
+}
+
+// Explicit 2-byte VEX prefix (0xC5)
+// R_inv(7) | ~vvvv(6..3) | L(2) | pp(1..0)
+fn x64_emit_vex2(buf, reg, vvvv, L, pp) {
+    let r_inv = if reg >= 8 { 0 } else { 1 };
+    let b1 = (r_inv * 128) + ((15 - (vvvv & 15)) * 8) + ((L & 1) * 4) + (pp & 3);
+    push(buf, 197); // 0xC5
+    push(buf, b1);
+}
+
+// Explicit 3-byte VEX prefix (0xC4)
+// Byte 1: R_inv(7) | X_inv(6) | B_inv(5) | mmmmm(4..0)
+// Byte 2: W(7) | ~vvvv(6..3) | L(2) | pp(1..0)
+fn x64_emit_vex3(buf, reg, idx, rm, mmmmm, W, vvvv, L, pp) {
+    let r_inv = if reg >= 8 { 0 } else { 1 };
+    let x_inv = if idx >= 8 { 0 } else { 1 };
+    let b_inv = if rm >= 8 { 0 } else { 1 };
+    let b1 = (r_inv * 128) + (x_inv * 64) + (b_inv * 32) + (mmmmm & 31);
+    let b2 = ((W & 1) * 128) + ((15 - (vvvv & 15)) * 8) + ((L & 1) * 4) + (pp & 3);
+    push(buf, 196); // 0xC4
+    push(buf, b1);
+    push(buf, b2);
+}
+
+// Compact VEX selector: uses VEX2 (0xC5) when mmmmm==1, W==0, X==1, B==1; else VEX3 (0xC4).
+fn x64_emit_vex(buf, reg, idx, rm, mmmmm, W, vvvv, L, pp) {
+    if mmmmm == 1 and W == 0 and idx < 8 and rm < 8 {
+        x64_emit_vex2(buf, reg, vvvv, L, pp);
+    } else {
+        x64_emit_vex3(buf, reg, idx, rm, mmmmm, W, vvvv, L, pp);
+    }
+}
+
+// VMOVDQU ymm_dst, [base_reg + disp]  (VEX.256.F3.0F.WIG 6F /r)
+fn avx2_vmovdqu_load(buf, ymm_dst, base_reg, disp = 0) {
+    _chk_ymm(ymm_dst, "vmovdqu_load");
+    _chk_gpr(base_reg, "vmovdqu_load");
+    x64_emit_vex(buf, ymm_dst, 0, base_reg, 1, 0, 0, 1, 2); // pp=2 (F3), L=1 (256-bit)
+    push(buf, 111); // 0x6F
+    _x64_emit_mem(buf, ymm_dst, base_reg, disp);
+}
+
+// VMOVDQU [base_reg + disp], ymm_src  (VEX.256.F3.0F.WIG 7F /r)
+fn avx2_vmovdqu_store(buf, base_reg, disp, ymm_src) {
+    _chk_ymm(ymm_src, "vmovdqu_store");
+    _chk_gpr(base_reg, "vmovdqu_store");
+    x64_emit_vex(buf, ymm_src, 0, base_reg, 1, 0, 0, 1, 2); // pp=2 (F3), L=1
+    push(buf, 127); // 0x7F
+    _x64_emit_mem(buf, ymm_src, base_reg, disp);
+}
+
+// VPADDD ymm_dst, ymm_s1, ymm_s2  (VEX.256.66.0F.WIG FE /r)
+fn avx2_vpaddd(buf, dst, s1, s2) {
+    _chk_ymm(dst, "vpaddd"); _chk_ymm(s1, "vpaddd"); _chk_ymm(s2, "vpaddd");
+    x64_emit_vex(buf, dst, 0, s2, 1, 0, s1, 1, 1); // pp=1 (66), L=1
+    push(buf, 254); // 0xFE
+    push(buf, _x64_modrm_rr(dst, s2));
+}
+
+// VPADDD xmm_dst, xmm_s1, xmm_s2  (VEX.128.66.0F.WIG FE /r) — 128-bit horizontal reduction
+fn avx2_vpaddd_xmm(buf, dst, s1, s2) {
+    _chk_ymm(dst, "vpaddd_xmm"); _chk_ymm(s1, "vpaddd_xmm"); _chk_ymm(s2, "vpaddd_xmm");
+    x64_emit_vex(buf, dst, 0, s2, 1, 0, s1, 0, 1); // pp=1 (66), L=0 (128-bit)
+    push(buf, 254); // 0xFE
+    push(buf, _x64_modrm_rr(dst, s2));
+}
+
+// VPSUBD ymm_dst, ymm_s1, ymm_s2  (VEX.256.66.0F.WIG FA /r)
+fn avx2_vpsubd(buf, dst, s1, s2) {
+    _chk_ymm(dst, "vpsubd"); _chk_ymm(s1, "vpsubd"); _chk_ymm(s2, "vpsubd");
+    x64_emit_vex(buf, dst, 0, s2, 1, 0, s1, 1, 1);
+    push(buf, 250); // 0xFA
+    push(buf, _x64_modrm_rr(dst, s2));
+}
+
+// VPXOR ymm_dst, ymm_s1, ymm_s2  (VEX.256.66.0F.WIG EF /r)
+fn avx2_vpxor(buf, dst, s1, s2) {
+    _chk_ymm(dst, "vpxor"); _chk_ymm(s1, "vpxor"); _chk_ymm(s2, "vpxor");
+    x64_emit_vex(buf, dst, 0, s2, 1, 0, s1, 1, 1);
+    push(buf, 239); // 0xEF
+    push(buf, _x64_modrm_rr(dst, s2));
+}
+
+// VPAND ymm_dst, ymm_s1, ymm_s2  (VEX.256.66.0F.WIG DB /r)
+fn avx2_vpand(buf, dst, s1, s2) {
+    _chk_ymm(dst, "vpand"); _chk_ymm(s1, "vpand"); _chk_ymm(s2, "vpand");
+    x64_emit_vex(buf, dst, 0, s2, 1, 0, s1, 1, 1);
+    push(buf, 219); // 0xDB
+    push(buf, _x64_modrm_rr(dst, s2));
+}
+
+// VPOR ymm_dst, ymm_s1, ymm_s2  (VEX.256.66.0F.WIG EB /r)
+fn avx2_vpor(buf, dst, s1, s2) {
+    _chk_ymm(dst, "vpor"); _chk_ymm(s1, "vpor"); _chk_ymm(s2, "vpor");
+    x64_emit_vex(buf, dst, 0, s2, 1, 0, s1, 1, 1);
+    push(buf, 235); // 0xEB
+    push(buf, _x64_modrm_rr(dst, s2));
+}
+
+// VPCMPEQD ymm_dst, ymm_s1, ymm_s2  (VEX.256.66.0F.WIG 76 /r)
+fn avx2_vpcmpeqd(buf, dst, s1, s2) {
+    _chk_ymm(dst, "vpcmpeqd"); _chk_ymm(s1, "vpcmpeqd"); _chk_ymm(s2, "vpcmpeqd");
+    x64_emit_vex(buf, dst, 0, s2, 1, 0, s1, 1, 1);
+    push(buf, 118); // 0x76
+    push(buf, _x64_modrm_rr(dst, s2));
+}
+
+// VPMOVSXBD ymm_dst, [base_reg + disp]  (VEX.256.66.0F38.WIG 21 /r — requires VEX3 mmmmm=2)
+fn avx2_vpmovsxbd_load(buf, ymm_dst, base_reg, disp = 0) {
+    _chk_ymm(ymm_dst, "vpmovsxbd_load");
+    _chk_gpr(base_reg, "vpmovsxbd_load");
+    x64_emit_vex3(buf, ymm_dst, 0, base_reg, 2, 0, 0, 1, 1); // mmmmm=2 (0F38), pp=1 (66), L=1
+    push(buf, 33); // 0x21
+    _x64_emit_mem(buf, ymm_dst, base_reg, disp);
+}
+
+// VEXTRACTI128 xmm_dst, ymm_src, imm8  (VEX.256.66.0F3A.W0 39 /r ib — ModRM.reg = ymm_src, ModRM.rm = xmm_dst)
+fn avx2_vextracti128(buf, xmm_dst, ymm_src, imm8) {
+    _chk_ymm(xmm_dst, "vextracti128");
+    _chk_ymm(ymm_src, "vextracti128");
+    x64_emit_vex3(buf, ymm_src, 0, xmm_dst, 3, 0, 0, 1, 1); // mmmmm=3 (0F3A), pp=1 (66), L=1
+    push(buf, 57); // 0x39
+    push(buf, _x64_modrm_rr(ymm_src, xmm_dst));
+    push(buf, imm8 & 1);
+}
+
+// VPSHUFD xmm_dst, xmm_src, imm8  (VEX.128.66.0F.WIG 70 /r ib)
+fn avx2_vpshufd_xmm(buf, dst, src, imm8) {
+    _chk_ymm(dst, "vpshufd_xmm"); _chk_ymm(src, "vpshufd_xmm");
+    x64_emit_vex(buf, dst, 0, src, 1, 0, 0, 0, 1); // L=0 (128-bit), pp=1 (66)
+    push(buf, 112); // 0x70
+    push(buf, _x64_modrm_rr(dst, src));
+    push(buf, imm8 & 255);
+}
+
+// VMOVD gpr_dst32, xmm_src  (VEX.128.66.0F.W0 7E /r — ModRM.reg = xmm_src, ModRM.rm = gpr_dst)
+fn avx2_vmovd_to_r32(buf, gpr_dst, xmm_src) {
+    _chk_gpr(gpr_dst, "vmovd_to_r32");
+    _chk_ymm(xmm_src, "vmovd_to_r32");
+    x64_emit_vex(buf, xmm_src, 0, gpr_dst, 1, 0, 0, 0, 1); // L=0, W=0, pp=1 (66)
+    push(buf, 126); // 0x7E
+    push(buf, _x64_modrm_rr(xmm_src, gpr_dst));
+}
+
+// VZEROUPPER  (VEX.128.NP.0F.WIG 77 -> C5 F8 77)
+fn avx2_vzeroupper(buf) {
+    push(buf, 197); // 0xC5
+    push(buf, 248); // 0xF8
+    push(buf, 119); // 0x77
+}
+
+// ============================================================================
+// SECTION 3: x86_64 SCALAR CONTROL-FLOW & SYSCALL ENCODERS
+// ============================================================================
+
+fn _x64_rex(w, r, x, b) {
+    return 64 + ((w & 1) * 8) + ((if r >= 8 { 1 } else { 0 }) * 4) + ((if x >= 8 { 1 } else { 0 }) * 2) + (if b >= 8 { 1 } else { 0 });
+}
+
+fn _x64_mov_r32_imm32(buf, dst, imm) {
+    if dst >= 8 { push(buf, 65); } // REX.B
+    push(buf, 184 + (dst & 7));
+    _push_le32(buf, imm);
+}
+
+fn _x64_movabs_r64_imm64(buf, dst, imm) {
+    push(buf, _x64_rex(1, 0, 0, dst));
+    push(buf, 184 + (dst & 7));
+    _push_le64(buf, imm);
+}
+
+fn _x64_mov_r64_r64(buf, dst, src) {
+    push(buf, _x64_rex(1, src, 0, dst));
+    push(buf, 137); // 0x89
+    push(buf, _x64_modrm_rr(src, dst));
+}
+
+fn _x64_xor_r32_r32(buf, dst, src) {
+    if src >= 8 or dst >= 8 { push(buf, _x64_rex(0, src, 0, dst)); }
+    push(buf, 49); // 0x31
+    push(buf, _x64_modrm_rr(src, dst));
+}
+
+fn _x64_add_r64_r64(buf, dst, src) {
+    push(buf, _x64_rex(1, src, 0, dst));
+    push(buf, 1); // 0x01
+    push(buf, _x64_modrm_rr(src, dst));
+}
+
+fn _x64_add_r32_r32(buf, dst, src) {
+    if src >= 8 or dst >= 8 { push(buf, _x64_rex(0, src, 0, dst)); }
+    push(buf, 1); // 0x01
+    push(buf, _x64_modrm_rr(src, dst));
+}
+
+fn _x64_sub_r32_r32(buf, dst, src) {
+    if src >= 8 or dst >= 8 { push(buf, _x64_rex(0, src, 0, dst)); }
+    push(buf, 41); // 0x29
+    push(buf, _x64_modrm_rr(src, dst));
+}
+
+fn _x64_add_r64_imm(buf, dst, imm) {
+    push(buf, _x64_rex(1, 0, 0, dst));
+    if imm >= -128 and imm <= 127 {
+        push(buf, 131); // 0x83 /0
+        push(buf, 192 + (dst & 7));
+        push(buf, if imm < 0 { imm + 256 } else { imm });
+    } else {
+        push(buf, 129); // 0x81 /0
+        push(buf, 192 + (dst & 7));
+        _push_le32(buf, imm);
+    }
+}
+
+fn _x64_sub_r64_imm(buf, dst, imm) {
+    push(buf, _x64_rex(1, 0, 0, dst));
+    if imm >= -128 and imm <= 127 {
+        push(buf, 131); // 0x83 /5
+        push(buf, 232 + (dst & 7));
+        push(buf, if imm < 0 { imm + 256 } else { imm });
+    } else {
+        push(buf, 129); // 0x81 /5
+        push(buf, 232 + (dst & 7));
+        _push_le32(buf, imm);
+    }
+}
+
+fn _x64_cmp_r32_imm8(buf, dst, imm8) {
+    if dst >= 8 { push(buf, _x64_rex(0, 0, 0, dst)); }
+    push(buf, 131); // 0x83 /7
+    push(buf, 248 + (dst & 7));
+    push(buf, if imm8 < 0 { imm8 + 256 } else { imm8 });
+}
+
+fn _x64_and_r64_imm8(buf, dst, imm8) {
+    push(buf, _x64_rex(1, 0, 0, dst));
+    push(buf, 131); // 0x83 /4
+    push(buf, 224 + (dst & 7));
+    push(buf, imm8 & 255);
+}
+
+fn _x64_shr_r64_imm8(buf, dst, imm8) {
+    push(buf, _x64_rex(1, 0, 0, dst));
+    push(buf, 193); // 0xC1 /5
+    push(buf, 232 + (dst & 7));
+    push(buf, imm8 & 63);
+}
+
+fn _x64_add_mem32_r32(buf, base, disp, src) {
+    if src >= 8 or base >= 8 { push(buf, _x64_rex(0, src, 0, base)); }
+    push(buf, 1); // 0x01
+    _x64_emit_mem(buf, src, base, disp);
+}
+
+fn _x64_mov_r32_mem32(buf, dst, base, disp) {
+    if dst >= 8 or base >= 8 { push(buf, _x64_rex(0, dst, 0, base)); }
+    push(buf, 139); // 0x8B
+    _x64_emit_mem(buf, dst, base, disp);
+}
+
+fn _x64_mov_r64_mem64(buf, dst, base, disp) {
+    push(buf, _x64_rex(1, dst, 0, base));
+    push(buf, 139); // 0x8B
+    _x64_emit_mem(buf, dst, base, disp);
+}
+
+fn _x64_movsxd_r64_mem32(buf, dst, base, disp) {
+    push(buf, _x64_rex(1, dst, 0, base));
+    push(buf, 99); // 0x63
+    _x64_emit_mem(buf, dst, base, disp);
+}
+
+fn _x64_movsx_r32_mem8(buf, dst, base, disp) {
+    if dst >= 8 or base >= 8 { push(buf, _x64_rex(0, dst, 0, base)); }
+    push(buf, 15); push(buf, 190); // 0F BE /r
+    _x64_emit_mem(buf, dst, base, disp);
+}
+
+fn _x64_movzx_r32_mem8(buf, dst, base, disp) {
+    if dst >= 8 or base >= 8 { push(buf, _x64_rex(0, dst, 0, base)); }
+    push(buf, 15); push(buf, 182); // 0F B6 /r
+    _x64_emit_mem(buf, dst, base, disp);
+}
+
+fn _x64_mov_mem8_r8(buf, base, disp, src) {
+    // src in 0..3 needs no REX unless base >= 8; src >= 4 needs REX for uniform low-byte encoding
+    if src >= 4 or base >= 8 { push(buf, _x64_rex(0, src, 0, base)); }
+    push(buf, 136); // 0x88 /r
+    _x64_emit_mem(buf, src, base, disp);
+}
+
+fn _x64_mov_mem8_imm8(buf, base, disp, imm8) {
+    if base >= 8 { push(buf, _x64_rex(0, 0, 0, base)); }
+    push(buf, 198); // 0xC6 /0
+    _x64_emit_mem(buf, 0, base, disp);
+    push(buf, imm8 & 255);
+}
+
+fn _x64_jcc_rel32(buf, cc_op2, rel) {
+    push(buf, 15);
+    push(buf, cc_op2); // 0x84=jz, 0x85=jnz, 0x8C=jl, 0x8D=jge, 0x8E=jle, 0x8F=jg
+    _push_le32(buf, rel);
+}
+
+fn _x64_jmp_rel32(buf, rel) {
+    push(buf, 233); // 0xE9
+    _push_le32(buf, rel);
+}
+
+fn _x64_syscall(buf) {
+    push(buf, 15); push(buf, 5); // 0F 05
+}
+
+// ============================================================================
+// SECTION 4: REAL ARM64 (AArch64) 128-BIT NEON (V0..V31) HARDWARE ENCODERS
+// ============================================================================
+
+fn _chk_vreg(v, label) {
+    if v < 0 or v > 31 { throw "simd_neon: invalid V register " + str(v) + " in " + label; }
+    return v;
+}
+
+fn _chk_xreg(x, label) {
+    if x < 0 or x > 31 { throw "simd_neon: invalid X register " + str(x) + " in " + label; }
+    return x;
+}
+
+// LD1 {vT.4s}, [xN]  -> 0x4C407800 | (Rn << 5) | Vt
+fn neon_ld1_4s(buf, vt, rn) {
+    _chk_vreg(vt, "ld1_4s"); _chk_xreg(rn, "ld1_4s");
+    _push_le32(buf, 1279293440 + (rn * 32) + vt);
+}
+
+// LD1 {vT.4s}, [xN], #16  -> 0x4CDF7800 | (Rn << 5) | Vt
+fn neon_ld1_4s_post16(buf, vt, rn) {
+    _chk_vreg(vt, "ld1_4s_post16"); _chk_xreg(rn, "ld1_4s_post16");
+    _push_le32(buf, 1289713664 + (rn * 32) + vt);
+}
+
+// ST1 {vT.4s}, [xN]  -> 0x4C007800 | (Rn << 5) | Vt
+fn neon_st1_4s(buf, vt, rn) {
+    _chk_vreg(vt, "st1_4s"); _chk_xreg(rn, "st1_4s");
+    _push_le32(buf, 1275099136 + (rn * 32) + vt);
+}
+
+// ST1 {vT.4s}, [xN], #16  -> 0x4C9F7800 | (Rn << 5) | Vt
+fn neon_st1_4s_post16(buf, vt, rn) {
+    _chk_vreg(vt, "st1_4s_post16"); _chk_xreg(rn, "st1_4s_post16");
+    _push_le32(buf, 1285519360 + (rn * 32) + vt);
+}
+
+// LD1 {vT.16b}, [xN]  -> 0x4C407000 | (Rn << 5) | Vt
+fn neon_ld1_16b(buf, vt, rn) {
+    _chk_vreg(vt, "ld1_16b"); _chk_xreg(rn, "ld1_16b");
+    _push_le32(buf, 1279291392 + (rn * 32) + vt);
+}
+
+// ST1 {vT.16b}, [xN]  -> 0x4C007000 | (Rn << 5) | Vt
+fn neon_st1_16b(buf, vt, rn) {
+    _chk_vreg(vt, "st1_16b"); _chk_xreg(rn, "st1_16b");
+    _push_le32(buf, 1275097088 + (rn * 32) + vt);
+}
+
+// ADD vD.4s, vN.4s, vM.4s  -> 0x4EA08400 | (Vm << 16) | (Vn << 5) | Vd
+fn neon_add_4s(buf, vd, vn, vm) {
+    _chk_vreg(vd, "add_4s"); _chk_vreg(vn, "add_4s"); _chk_vreg(vm, "add_4s");
+    _push_le32(buf, 1319142400 + (vm * 65536) + (vn * 32) + vd);
+}
+
+// SUB vD.4s, vN.4s, vM.4s  -> 0x6EA08400 | (Vm << 16) | (Vn << 5) | Vd
+fn neon_sub_4s(buf, vd, vn, vm) {
+    _chk_vreg(vd, "sub_4s"); _chk_vreg(vn, "sub_4s"); _chk_vreg(vm, "sub_4s");
+    _push_le32(buf, 1856013312 + (vm * 65536) + (vn * 32) + vd);
+}
+
+// AND vD.16b, vN.16b, vM.16b  -> 0x4E201C00 | (Vm << 16) | (Vn << 5) | Vd
+fn neon_and_16b(buf, vd, vn, vm) {
+    _chk_vreg(vd, "and_16b"); _chk_vreg(vn, "and_16b"); _chk_vreg(vm, "and_16b");
+    _push_le32(buf, 1310727168 + (vm * 65536) + (vn * 32) + vd);
+}
+
+// ORR vD.16b, vN.16b, vM.16b  -> 0x4EA01C00 | (Vm << 16) | (Vn << 5) | Vd
+fn neon_orr_16b(buf, vd, vn, vm) {
+    _chk_vreg(vd, "orr_16b"); _chk_vreg(vn, "orr_16b"); _chk_vreg(vm, "orr_16b");
+    _push_le32(buf, 1319115776 + (vm * 65536) + (vn * 32) + vd);
+}
+
+// EOR vD.16b, vN.16b, vM.16b  -> 0x6E201C00 | (Vm << 16) | (Vn << 5) | Vd
+fn neon_eor_16b(buf, vd, vn, vm) {
+    _chk_vreg(vd, "eor_16b"); _chk_vreg(vn, "eor_16b"); _chk_vreg(vm, "eor_16b");
+    _push_le32(buf, 1847598080 + (vm * 65536) + (vn * 32) + vd);
+}
+
+// CMEQ vD.4s, vN.4s, vM.4s  -> 0x6EA08C00 | (Vm << 16) | (Vn << 5) | Vd
+fn neon_cmeq_4s(buf, vd, vn, vm) {
+    _chk_vreg(vd, "cmeq_4s"); _chk_vreg(vn, "cmeq_4s"); _chk_vreg(vm, "cmeq_4s");
+    _push_le32(buf, 1856015360 + (vm * 65536) + (vn * 32) + vd);
+}
+
+// ADDV sD, vN.4s  -> 0x4EB1B800 | (Vn << 5) | Sd
+fn neon_addv_4s(buf, sd, vn) {
+    _chk_vreg(sd, "addv_4s"); _chk_vreg(vn, "addv_4s");
+    _push_le32(buf, 1320269824 + (vn * 32) + sd);
+}
+
+// UMOV wD, vN.s[0]  -> 0x0E043C00 | (Vn << 5) | Wd
+fn neon_umov_w_s0(buf, wd, vn) {
+    _chk_xreg(wd, "umov_w_s0"); _chk_vreg(vn, "umov_w_s0");
+    _push_le32(buf, 235158528 + (vn * 32) + wd);
+}
+
+// DUP vD.4s, wN  -> 0x4E040C00 | (Wn << 5) | Vd
+fn neon_dup_4s_w(buf, vd, wn) {
+    _chk_vreg(vd, "dup_4s_w"); _chk_xreg(wn, "dup_4s_w");
+    _push_le32(buf, 1308888064 + (wn * 32) + vd);
+}
+
+// Minimal AArch64 scalar encoders for the NEON kernel wrapper
+fn _a64_movz(buf, rd, imm16, hw = 0) {
+    _push_le32(buf, 3531603968 + ((hw & 3) * 2097152) + ((imm16 & 65535) * 32) + (rd & 31));
+}
+fn _a64_movk(buf, rd, imm16, hw) {
+    _push_le32(buf, 4068474880 + ((hw & 3) * 2097152) + ((imm16 & 65535) * 32) + (rd & 31));
+}
+fn _a64_mov_u64(buf, rd, val) {
+    let v = num_floor(val);
+    let w0 = v % 65536; v = num_floor((v - w0) / 65536);
+    let w1 = v % 65536; v = num_floor((v - w1) / 65536);
+    let w2 = v % 65536; v = num_floor((v - w2) / 65536);
+    let w3 = v % 65536;
+    _a64_movz(buf, rd, w0, 0);
+    if w1 != 0 { _a64_movk(buf, rd, w1, 1); }
+    if w2 != 0 { _a64_movk(buf, rd, w2, 2); }
+    if w3 != 0 { _a64_movk(buf, rd, w3, 3); }
+}
+fn _a64_mov_rr(buf, rd, rm) {
+    _push_le32(buf, 2852127712 + ((rm & 31) * 65536) + (rd & 31)); // orr Xd, xzr, Xm
+}
+fn _a64_add_imm(buf, rd, rn, imm12) {
+    _push_le32(buf, 2432696320 + ((imm12 & 4095) * 1024) + ((rn & 31) * 32) + (rd & 31));
+}
+fn _a64_sub_imm(buf, rd, rn, imm12) {
+    _push_le32(buf, 3506438144 + ((imm12 & 4095) * 1024) + ((rn & 31) * 32) + (rd & 31));
+}
+fn _a64_ldr_w(buf, wt, rn, uimm_bytes = 0) {
+    let imm12 = num_floor(uimm_bytes / 4) & 4095;
+    _push_le32(buf, 3107979264 + (imm12 * 1024) + ((rn & 31) * 32) + (wt & 31)); // ldr Wt, [Xn, #uimm]
+}
+fn _a64_str_w(buf, wt, rn, uimm_bytes = 0) {
+    let imm12 = num_floor(uimm_bytes / 4) & 4095;
+    _push_le32(buf, 3103784960 + (imm12 * 1024) + ((rn & 31) * 32) + (wt & 31)); // str Wt, [Xn, #uimm]
+}
+fn _a64_add_w(buf, wd, wn, wm) {
+    _push_le32(buf, 184549376 + ((wm & 31) * 65536) + ((wn & 31) * 32) + (wd & 31)); // add Wd, Wn, Wm
+}
+fn _a64_cbnz_x(buf, rt, rel_insns) {
+    let imm19 = if rel_insns < 0 { 524288 + rel_insns } else { rel_insns };
+    _push_le32(buf, 3036676096 + ((imm19 & 524287) * 32) + (rt & 31)); // cbnz Xt, rel
+}
+fn _a64_svc0(buf) {
+    _push_le32(buf, 3556769793); // 0xD4000001
+}
+
+// ============================================================================
+// SECTION 5: SPLIT-RX/RW W^X (rwx_segments == 0) ELF64 CONTAINER BUILDER
+// ============================================================================
+// Emits a textbook Linux ELF64 executable with TWO strictly disjoint PT_LOAD segments:
+//   - Segment 0: PF_R | PF_X (5)  -> ELF headers + .text machine code (read+exec only)
+//   - Segment 1: PF_R | PF_W (6)  -> page-aligned .data + .bss (read+write only)
+// Plus 4 clean section headers (NULL, .text, .data, .shstrtab) so `objdump -d`
+// and `aarch64-linux-gnu-objdump -d` disassemble .text directly with zero extra flags.
+
+fn build_split_rx_rw_elf64(e_machine, code_bytes, rw_data_bytes, bss_extra_bytes = 0) {
+    let page_size = if e_machine == ELF_EM_AARCH64 { 65536 } else { 4096 };
+    let code_align = if e_machine == ELF_EM_AARCH64 { 4 } else { 32 };
+    let entry_vaddr = ELF_VBASE + ELF_CODE_OFF;
+    let rx_filesz = ELF_CODE_OFF + len(code_bytes);
+    let rw_file_off = _align_up(rx_filesz, page_size);
+    let rw_vaddr = ELF_VBASE + rw_file_off;
+    let rw_filesz = len(rw_data_bytes);
+    let rw_memsz = rw_filesz + bss_extra_bytes;
+
+    // Section string table: "\0.shstrtab\0.text\0.data\0"
+    // Offsets: .shstrtab=1, .text=11, .data=17
+    let shstr = [0, 46, 115, 104, 115, 116, 114, 116, 97, 98, 0, 46, 116, 101, 120, 116, 0, 46, 100, 97, 116, 97, 0];
+    let shstr_off = rw_file_off + rw_filesz;
+    let shoff = _align_up(shstr_off + len(shstr), 8);
+
+    let out = [];
+    // ELF64 Header (64 bytes)
+    _push_bytes(out, [127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    _push_le16(out, 2);                // e_type = ET_EXEC
+    _push_le16(out, e_machine);        // e_machine = 62 (x86_64) or 183 (AArch64)
+    _push_le32(out, 1);                // e_version = EV_CURRENT
+    _push_le64(out, entry_vaddr);      // e_entry
+    _push_le64(out, 64);               // e_phoff
+    _push_le64(out, shoff);            // e_shoff
+    _push_le32(out, 0);                // e_flags
+    _push_le16(out, 64);               // e_ehsize
+    _push_le16(out, 56);               // e_phentsize
+    _push_le16(out, 2);                // e_phnum = 2 (Split RX + RW)
+    _push_le16(out, 64);               // e_shentsize
+    _push_le16(out, 4);                // e_shnum = 4 (NULL, .text, .data, .shstrtab)
+    _push_le16(out, 3);                // e_shstrndx = 3
+
+    // Program Header 0: PT_LOAD RX (PF_R | PF_X = 5)
+    _push_le32(out, 1);                // p_type = PT_LOAD
+    _push_le32(out, 5);                // p_flags = PF_R | PF_X (strict W^X!)
+    _push_le64(out, 0);                // p_offset
+    _push_le64(out, ELF_VBASE);        // p_vaddr
+    _push_le64(out, ELF_VBASE);        // p_paddr
+    _push_le64(out, rx_filesz);        // p_filesz
+    _push_le64(out, rx_filesz);        // p_memsz
+    _push_le64(out, page_size);        // p_align
+
+    // Program Header 1: PT_LOAD RW (PF_R | PF_W = 6)
+    _push_le32(out, 1);                // p_type = PT_LOAD
+    _push_le32(out, 6);                // p_flags = PF_R | PF_W (non-executable!)
+    _push_le64(out, rw_file_off);      // p_offset
+    _push_le64(out, rw_vaddr);         // p_vaddr
+    _push_le64(out, rw_vaddr);         // p_paddr
+    _push_le64(out, rw_filesz);        // p_filesz
+    _push_le64(out, rw_memsz);         // p_memsz
+    _push_le64(out, page_size);        // p_align
+
+    // Pad to ELF_CODE_OFF (256)
+    while len(out) < ELF_CODE_OFF { push(out, 0); }
+    _push_bytes(out, code_bytes);
+
+    // Pad to rw_file_off (page-aligned separation of RX and RW)
+    while len(out) < rw_file_off { push(out, 0); }
+    _push_bytes(out, rw_data_bytes);
+
+    // .shstrtab + pad to shoff
+    _push_bytes(out, shstr);
+    while len(out) < shoff { push(out, 0); }
+
+    // Section 0: NULL (64 zero bytes)
+    let zi = 0;
+    while zi < 64 { push(out, 0); zi = zi + 1; }
+
+    // Section 1: .text
+    _push_le32(out, 11);               // sh_name = ".text"
+    _push_le32(out, 1);                // sh_type = SHT_PROGBITS
+    _push_le64(out, 6);                // sh_flags = SHF_ALLOC | SHF_EXECINSTR
+    _push_le64(out, entry_vaddr);      // sh_addr
+    _push_le64(out, ELF_CODE_OFF);     // sh_offset
+    _push_le64(out, len(code_bytes));  // sh_size
+    _push_le32(out, 0); _push_le32(out, 0);
+    _push_le64(out, code_align);       // sh_addralign
+    _push_le64(out, 0);
+
+    // Section 2: .data
+    _push_le32(out, 17);               // sh_name = ".data"
+    _push_le32(out, 1);                // sh_type = SHT_PROGBITS
+    _push_le64(out, 3);                // sh_flags = SHF_ALLOC | SHF_WRITE
+    _push_le64(out, rw_vaddr);         // sh_addr
+    _push_le64(out, rw_file_off);      // sh_offset
+    _push_le64(out, rw_filesz);        // sh_size
+    _push_le32(out, 0); _push_le32(out, 0);
+    _push_le64(out, 32);               // sh_addralign (256-bit AVX2 aligned)
+    _push_le64(out, 0);
+
+    // Section 3: .shstrtab
+    _push_le32(out, 1);                // sh_name = ".shstrtab"
+    _push_le32(out, 3);                // sh_type = SHT_STRTAB
+    _push_le64(out, 0);                // sh_flags = 0
+    _push_le64(out, 0);                // sh_addr = 0
+    _push_le64(out, shstr_off);        // sh_offset
+    _push_le64(out, len(shstr));       // sh_size
+    _push_le32(out, 0); _push_le32(out, 0);
+    _push_le64(out, 1);                // sh_addralign
+    _push_le64(out, 0);
+
+    return map{
+        elf_bytes: out,
+        e_machine: e_machine,
+        entry_vaddr: entry_vaddr,
+        code_off: ELF_CODE_OFF,
+        code_size: len(code_bytes),
+        rw_vaddr: rw_vaddr,
+        rw_file_off: rw_file_off,
+        rx_filesz: rx_filesz,
+        rw_filesz: rw_filesz,
+        rw_memsz: rw_memsz,
+        rwx_segments: 0,
+        wx_strict: true
+    };
+}
+
+// ============================================================================
+// SECTION 6: DETERMINISTIC BITNET b1.58 (TERNARY {-1,0,+1}) DATASET & VM REF
+// ============================================================================
+
+fn generate_bitnet_dataset(rows, cols, seed = 17) {
+    if rows <= 0 or (rows % 8) != 0 { throw "bitnet: rows must be a positive multiple of 8"; }
+    if cols <= 0 or (cols % 16) != 0 { throw "bitnet: cols must be a positive multiple of 16"; }
+    let weights = [];
+    let r = 0;
+    while r < rows {
+        let base = (r * 131) + seed;
+        let c = 0;
+        while c < cols {
+            let t = (base + (c * 37) + ((r * c) % 17)) % 3;
+            push(weights, t - 1); // exact {-1, 0, +1}, non-periodic across rows & cols
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    let x = [];
+    let c2 = 0;
+    while c2 < cols {
+        let v = (((c2 * 29) + (seed * 7)) % 128) - 64; // [-64, +63]
+        push(x, v);
+        c2 = c2 + 1;
+    }
+    return map{ rows: rows, cols: cols, seed: seed, weights: weights, x: x };
+}
+
+// Pure-PBLang VM Reference BitNet b1.58 (mul=0, ternary {-1, 0, +1}) MatVec/GEMV
+// Computes Y[r] += sum_c (w[r,c] == +1 ? x[c] : (w[r,c] == -1 ? -x[c] : 0)) across `repeats` passes.
+fn bitnet_gemv_vm_reference(weights, x, rows, cols, repeats) {
+    let y = [];
+    let ri = 0;
+    while ri < rows { push(y, 0); ri = ri + 1; }
+
+    let t0 = time_ms();
+    let rep = 0;
+    while rep < repeats {
+        let r = 0;
+        let row_off = 0;
+        while r < rows {
+            let acc = 0;
+            let c = 0;
+            while c < cols {
+                let w = weights[row_off + c];
+                if w == 1 {
+                    acc = acc + x[c];
+                } elif w == -1 {
+                    acc = acc - x[c];
+                }
+                c = c + 1;
+            }
+            y[r] = y[r] + acc;
+            row_off = row_off + cols;
+            r = r + 1;
+        }
+        rep = rep + 1;
+    }
+    let t1 = time_ms();
+
+    let sum_y = 0;
+    let weighted_y = 0;
+    let r2 = 0;
+    while r2 < rows {
+        sum_y = sum_y + y[r2];
+        weighted_y = weighted_y + sum_y;
+        r2 = r2 + 1;
+    }
+    let first8 = [];
+    let k = 0;
+    while k < 8 and k < rows { push(first8, y[k]); k = k + 1; }
+    let macs = rows * cols * repeats;
+    return map{
+        engine: "pblang_vm",
+        rows: rows,
+        cols: cols,
+        repeats: repeats,
+        total_macs: macs,
+        elapsed_ms: t1 - t0,
+        sum_y: sum_y,
+        weighted_y: weighted_y,
+        first8: first8,
+        y: y
+    };
+}
+
+// ============================================================================
+// SECTION 7: SHARED RW DATA LAYOUT & HEX STDOUT EPILOGUE FOR x86_64 BINARIES
+// ============================================================================
+// RW .data segment layout (all 32-byte aligned):
+//   +0   (32 B): CONST_ONE  = [1,1,1,1,1,1,1,1] (i32)
+//   +32  (32 B): CONST_NEG1 = [-1,-1,-1,-1,-1,-1,-1,-1] (i32)
+//   +64  (32 B): HEX_LUT    = "0123456789abcdef" + 16 pad
+//   +96  (32 B): TS_START (16 B) + TS_END (16 B) for clock_gettime(CLOCK_MONOTONIC)
+//   +128 (32 B): SIMD_SCRATCH (256-bit VMOVDQU store buffer)
+//   +160 (256 B): STDOUT_BUF (14 lines x 17 chars = 238 bytes)
+//   +416 (cols*4 B): X_VEC (i32)
+//   +416 + cols*4 (rows*4 B): Y_VEC (i32, zero-initialized)
+//   +416 + cols*4 + rows*4 (rows*cols B): W_MAT (signed i8 in {-1, 0, +1})
+
+fn _build_x64_bitnet_rw_data(weights, x, rows, cols) {
+    let rw = [];
+    // +0: CONST_ONE (8 x i32 = 1)
+    let i = 0;
+    while i < 8 { _push_le32(rw, 1); i = i + 1; }
+    // +32: CONST_NEG1 (8 x i32 = -1)
+    i = 0;
+    while i < 8 { _push_le32(rw, -1); i = i + 1; }
+    // +64: HEX_LUT (16 bytes + 16 zero pad)
+    _push_ascii(rw, "0123456789abcdef");
+    i = 0; while i < 16 { push(rw, 0); i = i + 1; }
+    // +96: TS_START (16) + TS_END (16) + SIMD_SCRATCH (32) + STDOUT_BUF (256) = 320 zero bytes
+    i = 0; while i < 320 { push(rw, 0); i = i + 1; }
+    // +416: X_VEC (cols * 4 bytes)
+    let off_x = len(rw);
+    i = 0;
+    while i < cols { _push_le32(rw, x[i]); i = i + 1; }
+    // Y_VEC (rows * 4 zero bytes)
+    let off_y = len(rw);
+    i = 0;
+    while i < (rows * 4) { push(rw, 0); i = i + 1; }
+    // W_MAT (rows * cols signed i8 bytes)
+    let off_w = len(rw);
+    i = 0;
+    let total_w = rows * cols;
+    while i < total_w {
+        let wv = weights[i];
+        push(rw, if wv < 0 { wv + 256 } else { wv });
+        i = i + 1;
+    }
+    return map{ rw_bytes: rw, off_x: off_x, off_y: off_y, off_w: off_w };
+}
+
+// Emit inline x86_64 code that writes a 64-bit value in `val_reg` as 16 lowercase hex chars + '\n'
+// to `[r11]` and advances `r11` by 17. Uses `rcx`, `rdx`, `rsi`, `rdi` as scratch; `r12` = rw_vaddr.
+fn _x64_emit_append_hex64_line(code, val_reg) {
+    // rdx = val_reg, rcx = 16, rdi = r11 + 15 (write backward from low nibble to high nibble)
+    _x64_mov_r64_r64(code, RDX, val_reg);
+    _x64_mov_r32_imm32(code, RCX, 16);
+    _x64_mov_r64_r64(code, RDI, R11);
+    _x64_add_r64_imm(code, RDI, 15);
+
+    let loop_pos = len(code);
+    _x64_mov_r64_r64(code, RSI, RDX);
+    _x64_and_r64_imm8(code, RSI, 15);              // rsi = low nibble 0..15
+    _x64_add_r64_r64(code, RSI, R12);              // rsi = rw_vaddr + nibble
+    _x64_movzx_r32_mem8(code, RAX, RSI, 64);       // eax = HEX_LUT[nibble]
+    _x64_mov_mem8_r8(code, RDI, 0, RAX);           // *rdi = al
+    _x64_shr_r64_imm8(code, RDX, 4);               // rdx >>= 4
+    _x64_sub_r64_imm(code, RDI, 1);                // rdi--
+    _x64_sub_r64_imm(code, RCX, 1);                // rcx--
+    let back_rel = loop_pos - (len(code) + 6);
+    _x64_jcc_rel32(code, 133, back_rel);           // jnz loop_pos
+
+    // Write '\n' at [r11 + 16] and advance r11 += 17
+    _x64_mov_mem8_imm8(code, R11, 16, 10);
+    _x64_add_r64_imm(code, R11, 17);
+}
+
+// Emit clock_gettime(CLOCK_MONOTONIC=1, rw_vaddr + ts_off)
+fn _x64_emit_clock_gettime(code, ts_off) {
+    _x64_mov_r32_imm32(code, RAX, 228);            // __NR_clock_gettime = 228
+    _x64_mov_r32_imm32(code, RDI, 1);              // CLOCK_MONOTONIC = 1
+    _x64_mov_r64_r64(code, RSI, R12);
+    _x64_add_r64_imm(code, RSI, ts_off);
+    _x64_syscall(code);
+}
+
+// Emit post-kernel checksum + 14-line hex stdout report + sys_exit(0)
+// Prints 14 lines (each 16 hex digits + '\n' = 238 bytes):
+//   0: sum_y (signed i64)
+//   1: weighted_y (signed i64 = sum_{r} prefix_sum(y[0..r]))
+//   2..9: y[0]..y[7] (sign-extended i64)
+//   10: T0_SEC, 11: T0_NSEC, 12: T1_SEC, 13: T1_NSEC
+fn _x64_emit_report_and_exit(code, rows) {
+    // Compute sum_y (r8) and weighted_y (r9) across Y_VEC (r15) with ZERO multiplications
+    _x64_xor_r32_r32(code, R8, R8);                // r8 = sum_y = 0
+    _x64_xor_r32_r32(code, R9, R9);                // r9 = weighted_y = 0
+    _x64_mov_r64_r64(code, R10, R15);              // r10 = &Y_VEC[0]
+    _x64_mov_r32_imm32(code, RBX, rows);           // rbx = rows
+
+    let chk_loop = len(code);
+    _x64_movsxd_r64_mem32(code, RAX, R10, 0);      // rax = (i64)Y_VEC[r]
+    _x64_add_r64_r64(code, R8, RAX);               // sum_y += y[r]
+    _x64_add_r64_r64(code, R9, R8);                // weighted_y += sum_y
+    _x64_add_r64_imm(code, R10, 4);
+    _x64_sub_r64_imm(code, RBX, 1);
+    _x64_jcc_rel32(code, 133, chk_loop - (len(code) + 6)); // jnz chk_loop
+
+    // r11 = rw_vaddr + 160 (STDOUT_BUF)
+    _x64_mov_r64_r64(code, R11, R12);
+    _x64_add_r64_imm(code, R11, 160);
+
+    _x64_emit_append_hex64_line(code, R8);         // line 0: sum_y
+    _x64_emit_append_hex64_line(code, R9);         // line 1: weighted_y
+
+    // lines 2..9: y[0]..y[7]
+    let k = 0;
+    while k < 8 {
+        _x64_movsxd_r64_mem32(code, R10, R15, k * 4);
+        _x64_emit_append_hex64_line(code, R10);
+        k = k + 1;
+    }
+
+    // lines 10..13: TS_START.sec, TS_START.nsec, TS_END.sec, TS_END.nsec
+    _x64_mov_r64_mem64(code, R10, R12, 96);
+    _x64_emit_append_hex64_line(code, R10);
+    _x64_mov_r64_mem64(code, R10, R12, 104);
+    _x64_emit_append_hex64_line(code, R10);
+    _x64_mov_r64_mem64(code, R10, R12, 112);
+    _x64_emit_append_hex64_line(code, R10);
+    _x64_mov_r64_mem64(code, R10, R12, 120);
+    _x64_emit_append_hex64_line(code, R10);
+
+    // sys_write(1, rw_vaddr + 160, 238)
+    _x64_mov_r32_imm32(code, RAX, 1);              // __NR_write
+    _x64_mov_r32_imm32(code, RDI, 1);              // stdout
+    _x64_mov_r64_r64(code, RSI, R12);
+    _x64_add_r64_imm(code, RSI, 160);
+    _x64_mov_r32_imm32(code, RDX, 238);            // 14 * 17 bytes
+    _x64_syscall(code);
+
+    // sys_exit(0)
+    _x64_mov_r32_imm32(code, RAX, 60);             // __NR_exit
+    _x64_xor_r32_r32(code, RDI, RDI);              // status = 0
+    _x64_syscall(code);
+}
+
+// ============================================================================
+// SECTION 8: HARDWARE 256-BIT AVX2 BITNET b1.58 (mul=0) ELF64 CODE GENERATOR
+// ============================================================================
+// Emits a complete runnable Split-RX/RW W^X (rwx_segments == 0) x86_64 ELF64 binary
+// executing 2x-unrolled 256-bit AVX2 (16x i32 parallel lanes per loop iteration!)
+// ternary BitNet b1.58 MatVec/GEMV with ZERO multiplications (`mul=0`):
+//   - VPMOVSXBD (load 8x i8 ternary weights -> 8x i32)
+//   - VMOVDQU   (load 8x i32 activations & store 8x i32 accumulators)
+//   - VPCMPEQD  (derive +1 / -1 256-bit lane masks)
+//   - VPAND     (branchless ternary gating, mul=0)
+//   - VPOR      (active lane union accumulator)
+//   - VPADDD    (8-lane parallel add for w == +1)
+//   - VPSUBD    (8-lane parallel sub for w == -1)
+//   - VPXOR     (zero 256-bit YMM accumulators)
+//   - VEXTRACTI128 + VPSHUFD + VMOVD (horizontal 8-lane reduction)
+//   - VZEROUPPER (clean AVX->SSE exit before syscall)
+
+fn _emit_x64_avx2_bitnet_code(rw_vaddr, off_x, off_y, off_w, rows, cols, repeats) {
+    let code = [];
+
+    // Load base pointers into callee/persistent regs
+    _x64_movabs_r64_imm64(code, R12, rw_vaddr);
+    _x64_movabs_r64_imm64(code, R13, rw_vaddr + off_w);
+    _x64_movabs_r64_imm64(code, R14, rw_vaddr + off_x);
+    _x64_movabs_r64_imm64(code, R15, rw_vaddr + off_y);
+
+    // Start monotonic timer
+    _x64_emit_clock_gettime(code, 96);
+
+    // Load constant ternary masks into ymm6 (+1 x8) and ymm7 (-1 x8), zero ymm5 (active union)
+    avx2_vmovdqu_load(code, 6, R12, 0);
+    avx2_vmovdqu_load(code, 7, R12, 32);
+    avx2_vpxor(code, 5, 5, 5);
+
+    // Outer repeats loop: rbp = repeats .. 1
+    _x64_mov_r32_imm32(code, RBP, repeats);
+    let rep_loop = len(code);
+
+    _x64_mov_r64_r64(code, R8, R13);               // r8  = &W_MAT[0]
+    _x64_mov_r64_r64(code, R10, R15);              // r10 = &Y_VEC[0]
+    _x64_mov_r32_imm32(code, RBX, rows);           // rbx = rows counter
+
+    let row_loop = len(code);
+    avx2_vpxor(code, 0, 0, 0);                     // ymm0 = acc_even = 0
+    avx2_vpxor(code, 8, 8, 8);                     // ymm8 = acc_odd  = 0 (VEX3 upper YMM!)
+    _x64_mov_r64_r64(code, R9, R14);               // r9  = &X_VEC[0]
+    _x64_mov_r32_imm32(code, RCX, cols);           // rcx = cols remaining (multiple of 16)
+
+    let col_loop = len(code);
+    // ── Unrolled Lane Block 0 (lanes 0..7, 8x i32 via YMM0..4) ──
+    avx2_vpmovsxbd_load(code, 1, R8, 0);           // ymm1 = sign_ext_i8_to_i32([r8 + 0])
+    avx2_vmovdqu_load(code, 2, R9, 0);             // ymm2 = x[c .. c+7]
+    avx2_vpcmpeqd(code, 3, 1, 6);                  // ymm3 = (w == +1) mask
+    avx2_vpcmpeqd(code, 4, 1, 7);                  // ymm4 = (w == -1) mask
+    avx2_vpand(code, 3, 2, 3);                     // ymm3 = x & mask_pos
+    avx2_vpand(code, 4, 2, 4);                     // ymm4 = x & mask_neg
+    avx2_vpaddd(code, 0, 0, 3);                    // ymm0 += pos_x
+    avx2_vpsubd(code, 0, 0, 4);                    // ymm0 -= neg_x
+
+    // ── Unrolled Lane Block 1 (lanes 8..15, 8x i32 via YMM8..12, exercises VEX3!) ──
+    avx2_vpmovsxbd_load(code, 9, R8, 8);           // ymm9 = sign_ext_i8_to_i32([r8 + 8])
+    avx2_vmovdqu_load(code, 10, R9, 32);           // ymm10 = x[c+8 .. c+15]
+    avx2_vpcmpeqd(code, 11, 9, 6);                 // ymm11 = (w == +1) mask
+    avx2_vpcmpeqd(code, 12, 9, 7);                 // ymm12 = (w == -1) mask
+    avx2_vpand(code, 11, 10, 11);                  // ymm11 = x & mask_pos
+    avx2_vpand(code, 12, 10, 12);                  // ymm12 = x & mask_neg
+    avx2_vpaddd(code, 8, 8, 11);                   // ymm8 += pos_x
+    avx2_vpsubd(code, 8, 8, 12);                   // ymm8 -= neg_x
+
+    _x64_add_r64_imm(code, R8, 16);                // advance W ptr by 16 i8 weights
+    _x64_add_r64_imm(code, R9, 64);                // advance X ptr by 16 i32 activations
+    _x64_sub_r64_imm(code, RCX, 16);
+    _x64_jcc_rel32(code, 133, col_loop - (len(code) + 6)); // jnz col_loop
+
+    // Merge both 8-lane accumulators -> ymm0, record active union via VPOR & store 256-bit vector
+    avx2_vpaddd(code, 0, 0, 8);                    // ymm0 = ymm0 + ymm8
+    avx2_vpor(code, 5, 5, 0);                      // ymm5 |= ymm0 (active non-zero lane trace)
+    avx2_vmovdqu_store(code, R12, 128, 0);         // [rw + 128] = ymm0 (256-bit store)
+
+    // Horizontal reduction: 8x i32 in ymm0 -> 1x i32 in eax
+    avx2_vextracti128(code, 1, 0, 1);              // xmm1 = upper 128 bits of ymm0
+    avx2_vpaddd_xmm(code, 0, 0, 1);                // xmm0 = [a0+a4, a1+a5, a2+a6, a3+a7]
+    avx2_vpshufd_xmm(code, 1, 0, 78);              // 0x4E: [s2, s3, s0, s1]
+    avx2_vpaddd_xmm(code, 0, 0, 1);                // xmm0 = [s0+s2, s1+s3, ...]
+    avx2_vpshufd_xmm(code, 1, 0, 177);             // 0xB1: [s1+s3, s0+s2, ...]
+    avx2_vpaddd_xmm(code, 0, 0, 1);                // xmm0[0] = total row dot product
+    avx2_vmovd_to_r32(code, RAX, 0);               // eax = xmm0[0]
+
+    _x64_add_mem32_r32(code, R10, 0, RAX);         // Y_VEC[row] += eax
+    _x64_add_r64_imm(code, R10, 4);
+    _x64_sub_r64_imm(code, RBX, 1);
+    _x64_jcc_rel32(code, 133, row_loop - (len(code) + 6)); // jnz row_loop
+
+    _x64_sub_r64_imm(code, RBP, 1);
+    _x64_jcc_rel32(code, 133, rep_loop - (len(code) + 6)); // jnz rep_loop
+
+    // Finalize active mask store & clean AVX-to-SSE state transition before syscalls
+    avx2_vmovdqu_store(code, R12, 128, 5);
+    avx2_vzeroupper(code);
+
+    // Stop monotonic timer & print verified hex results
+    _x64_emit_clock_gettime(code, 112);
+    _x64_emit_report_and_exit(code, rows);
+    return code;
+}
+
+fn build_x64_avx2_bitnet_elf64(weights, x, rows, cols, repeats) {
+    let rw_info = _build_x64_bitnet_rw_data(weights, x, rows, cols);
+    // Two-pass layout: pass 1 probes exact code length to obtain page-aligned rw_vaddr
+    let probe = _emit_x64_avx2_bitnet_code(ELF_VBASE + 4096, rw_info["off_x"], rw_info["off_y"], rw_info["off_w"], rows, cols, repeats);
+    let rx_filesz = ELF_CODE_OFF + len(probe);
+    let rw_vaddr = ELF_VBASE + _align_up(rx_filesz, 4096);
+    let code = _emit_x64_avx2_bitnet_code(rw_vaddr, rw_info["off_x"], rw_info["off_y"], rw_info["off_w"], rows, cols, repeats);
+    let elf = build_split_rx_rw_elf64(ELF_EM_X86_64, code, rw_info["rw_bytes"], 0);
+    elf["kernel"] = "x86_64_avx2_bitnet_b158";
+    elf["rows"] = rows;
+    elf["cols"] = cols;
+    elf["repeats"] = repeats;
+    elf["total_macs"] = rows * cols * repeats;
+    return elf;
+}
+
+// ============================================================================
+// SECTION 9: SCALAR x86_64 AOT REFERENCE BITNET b1.58 (mul=0) ELF64 GENERATOR
+// ============================================================================
+// Same Split-RX/RW W^X ELF64 container, same clock_gettime & stdout report,
+// pure scalar x86_64 instructions (NO SIMD/AVX2) for apples-to-apples speedup proof.
+
+fn _emit_x64_scalar_bitnet_code(rw_vaddr, off_x, off_y, off_w, rows, cols, repeats) {
+    let code = [];
+
+    _x64_movabs_r64_imm64(code, R12, rw_vaddr);
+    _x64_movabs_r64_imm64(code, R13, rw_vaddr + off_w);
+    _x64_movabs_r64_imm64(code, R14, rw_vaddr + off_x);
+    _x64_movabs_r64_imm64(code, R15, rw_vaddr + off_y);
+
+    _x64_emit_clock_gettime(code, 96);
+
+    _x64_mov_r32_imm32(code, RBP, repeats);
+    let rep_loop = len(code);
+
+    _x64_mov_r64_r64(code, R8, R13);               // r8  = &W_MAT[0]
+    _x64_mov_r64_r64(code, R10, R15);              // r10 = &Y_VEC[0]
+    _x64_mov_r32_imm32(code, RBX, rows);           // rbx = rows counter
+
+    let row_loop = len(code);
+    _x64_xor_r32_r32(code, RAX, RAX);              // eax = row acc = 0
+    _x64_mov_r64_r64(code, R9, R14);               // r9  = &X_VEC[0]
+    _x64_mov_r32_imm32(code, RCX, cols);           // rcx = cols remaining
+
+    let col_loop = len(code);
+    _x64_movsx_r32_mem8(code, RDX, R8, 0);         // edx = (i32)(i8)w[r,c] in {-1,0,+1}
+    _x64_mov_r32_mem32(code, RSI, R9, 0);          // esi = x[c]
+    _x64_cmp_r32_imm8(code, RDX, 0);
+    let jz_skip_at = len(code);
+    _x64_jcc_rel32(code, 132, 0);                  // jz .next
+    let jl_sub_at = len(code);
+    _x64_jcc_rel32(code, 140, 0);                  // jl .do_sub
+    // .do_add:
+    _x64_add_r32_r32(code, RAX, RSI);
+    let jmp_next_at = len(code);
+    _x64_jmp_rel32(code, 0);                       // jmp .next
+    // .do_sub:
+    let do_sub_pos = len(code);
+    _x64_sub_r32_r32(code, RAX, RSI);
+    // .next:
+    let next_pos = len(code);
+
+    _patch_le32(code, jz_skip_at + 2, next_pos - (jz_skip_at + 6));
+    _patch_le32(code, jl_sub_at + 2, do_sub_pos - (jl_sub_at + 6));
+    _patch_le32(code, jmp_next_at + 1, next_pos - (jmp_next_at + 5));
+
+    _x64_add_r64_imm(code, R8, 1);
+    _x64_add_r64_imm(code, R9, 4);
+    _x64_sub_r64_imm(code, RCX, 1);
+    _x64_jcc_rel32(code, 133, col_loop - (len(code) + 6)); // jnz col_loop
+
+    _x64_add_mem32_r32(code, R10, 0, RAX);         // Y_VEC[row] += eax
+    _x64_add_r64_imm(code, R10, 4);
+    _x64_sub_r64_imm(code, RBX, 1);
+    _x64_jcc_rel32(code, 133, row_loop - (len(code) + 6)); // jnz row_loop
+
+    _x64_sub_r64_imm(code, RBP, 1);
+    _x64_jcc_rel32(code, 133, rep_loop - (len(code) + 6)); // jnz rep_loop
+
+    _x64_emit_clock_gettime(code, 112);
+    _x64_emit_report_and_exit(code, rows);
+    return code;
+}
+
+fn build_x64_scalar_bitnet_elf64(weights, x, rows, cols, repeats) {
+    let rw_info = _build_x64_bitnet_rw_data(weights, x, rows, cols);
+    let probe = _emit_x64_scalar_bitnet_code(ELF_VBASE + 4096, rw_info["off_x"], rw_info["off_y"], rw_info["off_w"], rows, cols, repeats);
+    let rx_filesz = ELF_CODE_OFF + len(probe);
+    let rw_vaddr = ELF_VBASE + _align_up(rx_filesz, 4096);
+    let code = _emit_x64_scalar_bitnet_code(rw_vaddr, rw_info["off_x"], rw_info["off_y"], rw_info["off_w"], rows, cols, repeats);
+    let elf = build_split_rx_rw_elf64(ELF_EM_X86_64, code, rw_info["rw_bytes"], 0);
+    elf["kernel"] = "x86_64_scalar_bitnet_b158";
+    elf["rows"] = rows;
+    elf["cols"] = cols;
+    elf["repeats"] = repeats;
+    elf["total_macs"] = rows * cols * repeats;
+    return elf;
+}
+
+// ============================================================================
+// SECTION 10: HARDWARE 128-BIT ARM64 NEON BITNET b1.58 (mul=0) ELF64 GENERATOR
+// ============================================================================
+// Emits a complete Split-RX/RW W^X (rwx_segments == 0) AArch64 ELF64 binary (e_machine=183)
+// executing genuine 128-bit ARM64 NEON (4x i32 parallel lanes per instruction, mul=0):
+//   LD1 {v.4s}, ST1 {v.4s}, ADD v.4s, SUB v.4s, AND v.16b, ORR v.16b,
+//   EOR v.16b, CMEQ v.4s, ADDV s, v.4s, UMOV w, v.s[0], DUP v.4s, w.
+
+fn _build_arm64_bitnet_rw_data(weights, x, rows, cols) {
+    let rw = [];
+    // +0 (16 B): CONST_ONE (4 x i32 = +1)
+    let i = 0; while i < 4 { _push_le32(rw, 1); i = i + 1; }
+    // +16 (16 B): CONST_NEG1 (4 x i32 = -1)
+    i = 0; while i < 4 { _push_le32(rw, -1); i = i + 1; }
+    // +32 (16 B): NEON_SCRATCH (128-bit ST1 target)
+    i = 0; while i < 16 { push(rw, 0); i = i + 1; }
+    // +48: X_VEC (cols * 4 bytes)
+    let off_x = len(rw);
+    i = 0; while i < cols { _push_le32(rw, x[i]); i = i + 1; }
+    // Y_VEC (rows * 4 zero bytes)
+    let off_y = len(rw);
+    i = 0; while i < (rows * 4) { push(rw, 0); i = i + 1; }
+    // W_MAT_I32 (rows * cols * 4 bytes, signed i32 in {-1, 0, +1} for direct LD1 {v.4s})
+    let off_w = len(rw);
+    i = 0;
+    let total_w = rows * cols;
+    while i < total_w { _push_le32(rw, weights[i]); i = i + 1; }
+    return map{ rw_bytes: rw, off_x: off_x, off_y: off_y, off_w: off_w };
+}
+
+fn _emit_arm64_neon_bitnet_code(rw_vaddr, off_x, off_y, off_w, rows, cols, repeats) {
+    let code = [];
+
+    // Load RW base pointers into x19..x22
+    _a64_mov_u64(code, 19, rw_vaddr);              // x19 = rw_vaddr (+0: +1x4, +16: -1x4, +32: scratch)
+    _a64_mov_u64(code, 20, rw_vaddr + off_w);      // x20 = &W_MAT_I32[0]
+    _a64_mov_u64(code, 21, rw_vaddr + off_x);      // x21 = &X_VEC[0]
+    _a64_mov_u64(code, 22, rw_vaddr + off_y);      // x22 = &Y_VEC[0]
+
+    // Load constant masks into v6 (+1 x4) and v7 (-1 x4) using LD1 {v.4s}
+    _a64_mov_rr(code, 9, 19);
+    neon_ld1_4s(code, 6, 9);                       // ld1 {v6.4s}, [x9]  (+1)
+    _a64_add_imm(code, 9, 19, 16);
+    neon_ld1_4s(code, 7, 9);                       // ld1 {v7.4s}, [x9]  (-1)
+    _a64_add_imm(code, 23, 19, 32);                // x23 = &NEON_SCRATCH
+
+    // Zero active union v5 via EOR v5.16b, v5.16b, v5.16b
+    neon_eor_16b(code, 5, 5, 5);
+
+    // Outer repeats loop: x10 = repeats .. 1
+    _a64_mov_u64(code, 10, repeats);
+    let rep_loop_off = len(code);
+
+    _a64_mov_rr(code, 11, 20);                     // x11 = w_ptr
+    _a64_mov_rr(code, 12, 22);                     // x12 = y_ptr
+    _a64_mov_u64(code, 13, rows);                  // x13 = row counter
+
+    let row_loop_off = len(code);
+    neon_eor_16b(code, 0, 0, 0);                   // v0 = 0 (4x i32 accumulator)
+    _a64_mov_rr(code, 14, 21);                     // x14 = x_ptr
+    _a64_mov_u64(code, 15, cols);                  // x15 = cols remaining (multiple of 4)
+
+    let col_loop_off = len(code);
+    neon_ld1_4s_post16(code, 1, 11);               // ld1 {v1.4s}, [x11], #16  (4 ternary weights)
+    neon_ld1_4s_post16(code, 2, 14);               // ld1 {v2.4s}, [x14], #16  (4 i32 activations)
+    neon_cmeq_4s(code, 3, 1, 6);                   // v3 = (w == +1) mask
+    neon_cmeq_4s(code, 4, 1, 7);                   // v4 = (w == -1) mask
+    neon_and_16b(code, 3, 2, 3);                   // v3 = x & mask_pos (mul=0)
+    neon_and_16b(code, 4, 2, 4);                   // v4 = x & mask_neg (mul=0)
+    neon_add_4s(code, 0, 0, 3);                    // v0 += pos_x (4x i32)
+    neon_sub_4s(code, 0, 0, 4);                    // v0 -= neg_x (4x i32)
+    _a64_sub_imm(code, 15, 15, 4);
+    let col_back = num_floor((col_loop_off - len(code)) / 4);
+    _a64_cbnz_x(code, 15, col_back);
+
+    // Record active lane union via ORR, store 128-bit vector via ST1, horizontal sum via ADDV
+    neon_orr_16b(code, 5, 5, 0);                   // orr v5.16b, v5.16b, v0.16b
+    neon_st1_4s(code, 0, 23);                      // st1 {v0.4s}, [x23]
+    neon_addv_4s(code, 0, 0);                      // addv s0, v0.4s (horizontal sum of 4x i32!)
+    neon_umov_w_s0(code, 1, 0);                    // umov w1, v0.s[0]
+
+    // Y_VEC[row] += w1
+    _a64_ldr_w(code, 2, 12, 0);
+    _a64_add_w(code, 2, 2, 1);
+    _a64_str_w(code, 2, 12, 0);
+    _a64_add_imm(code, 12, 12, 4);
+
+    _a64_sub_imm(code, 13, 13, 1);
+    let row_back = num_floor((row_loop_off - len(code)) / 4);
+    _a64_cbnz_x(code, 13, row_back);
+
+    _a64_sub_imm(code, 10, 10, 1);
+    let rep_back = num_floor((rep_loop_off - len(code)) / 4);
+    _a64_cbnz_x(code, 10, rep_back);
+
+    // Final ST1 of active union v5 to RW scratch
+    neon_st1_4s(code, 5, 23);
+
+    // Linux AArch64 sys_exit(0): x0 = 0, x8 = 93, svc #0
+    _a64_movz(code, 0, 0, 0);
+    _a64_movz(code, 8, 93, 0);
+    _a64_svc0(code);
+    return code;
+}
+
+fn build_arm64_neon_bitnet_elf64(weights, x, rows, cols, repeats) {
+    let rw_info = _build_arm64_bitnet_rw_data(weights, x, rows, cols);
+    // Two-pass layout (AArch64 page size = 65536)
+    let probe = _emit_arm64_neon_bitnet_code(ELF_VBASE + 65536, rw_info["off_x"], rw_info["off_y"], rw_info["off_w"], rows, cols, repeats);
+    let rx_filesz = ELF_CODE_OFF + len(probe);
+    let rw_vaddr = ELF_VBASE + _align_up(rx_filesz, 65536);
+    let code = _emit_arm64_neon_bitnet_code(rw_vaddr, rw_info["off_x"], rw_info["off_y"], rw_info["off_w"], rows, cols, repeats);
+    let elf = build_split_rx_rw_elf64(ELF_EM_AARCH64, code, rw_info["rw_bytes"], 0);
+    elf["kernel"] = "arm64_neon_bitnet_b158";
+    elf["rows"] = rows;
+    elf["cols"] = cols;
+    elf["repeats"] = repeats;
+    elf["total_macs"] = rows * cols * repeats;
+    return elf;
+}
+
+// ============================================================================
+// SECTION 11: HEX OUTPUT PARSER & LIVE BENCHMARK / VERIFICATION DRIVER
+// ============================================================================
+
+fn _hex_val(ch_code) {
+    if ch_code >= 48 and ch_code <= 57 { return ch_code - 48; }
+    if ch_code >= 97 and ch_code <= 102 { return 10 + (ch_code - 97); }
+    if ch_code >= 65 and ch_code <= 70 { return 10 + (ch_code - 65); }
+    return 0;
+}
+
+// Parse 16-char hex string representing a signed 64-bit integer (exact up to +-2^52)
+fn parse_hex64_signed(hex_s) {
+    let s = str_trim(hex_s);
+    if len(s) != 16 { throw "parse_hex64_signed: expected 16 hex chars, got " + str(len(s)); }
+    let first = _hex_val(strcharcodeat(s, 0));
+    let neg = first >= 8;
+    // Parse hi32 and lo32
+    let hi = 0;
+    let i = 0;
+    while i < 8 { hi = (hi * 16) + _hex_val(strcharcodeat(s, i)); i = i + 1; }
+    let lo = 0;
+    while i < 16 { lo = (lo * 16) + _hex_val(strcharcodeat(s, i)); i = i + 1; }
+    if not neg {
+        return (hi * 4294967296) + lo;
+    }
+    // Two's complement negate: ~hi, ~lo + 1
+    let inv_lo = (4294967295 - lo) + 1;
+    let carry = if inv_lo >= 4294967296 { 1 } else { 0 };
+    inv_lo = inv_lo % 4294967296;
+    let inv_hi = (4294967295 - hi) + carry;
+    return 0 - ((inv_hi * 4294967296) + inv_lo);
+}
+
+fn parse_bitnet_elf_stdout(stdout_str) {
+    let lines = str_split(str_trim(stdout_str), "\n");
+    if len(lines) < 14 {
+        throw "parse_bitnet_elf_stdout: expected 14 hex lines, got " + str(len(lines));
+    }
+    let sum_y = parse_hex64_signed(lines[0]);
+    let weighted_y = parse_hex64_signed(lines[1]);
+    let first8 = [];
+    let k = 0;
+    while k < 8 { push(first8, parse_hex64_signed(lines[2 + k])); k = k + 1; }
+    let t0_sec = parse_hex64_signed(lines[10]);
+    let t0_nsec = parse_hex64_signed(lines[11]);
+    let t1_sec = parse_hex64_signed(lines[12]);
+    let t1_nsec = parse_hex64_signed(lines[13]);
+    let kernel_ns = ((t1_sec - t0_sec) * 1000000000) + (t1_nsec - t0_nsec);
+    if kernel_ns < 1 { kernel_ns = 1; }
+    return map{
+        sum_y: sum_y,
+        weighted_y: weighted_y,
+        first8: first8,
+        kernel_ns: kernel_ns,
+        kernel_ms: kernel_ns / 1000000.0
+    };
+}
+
+// High-level compiler entry point used by tools/pbc.sapp (--target simd-avx2 | simd-neon)
+fn compile_simd_bitnet_target(target, opts = nil) {
+    let o = if is_map(opts) { opts } else { map{} };
+    let rows = map_get(o, "rows", 256);
+    let cols = map_get(o, "cols", 256);
+    let repeats = map_get(o, "repeats", 256);
+    let seed = map_get(o, "seed", 17);
+    let ds = generate_bitnet_dataset(rows, cols, seed);
+    if target == "simd-neon" or target == "arm64-neon" {
+        return build_arm64_neon_bitnet_elf64(ds["weights"], ds["x"], rows, cols, repeats);
+    }
+    if target == "simd-scalar" or target == "x64-scalar" {
+        return build_x64_scalar_bitnet_elf64(ds["weights"], ds["x"], rows, cols, repeats);
+    }
+    return build_x64_avx2_bitnet_elf64(ds["weights"], ds["x"], rows, cols, repeats);
+}
+
+export SIMD_CODEGEN_VERSION;
+export RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15;
+export ELF_VBASE, ELF_EM_X86_64, ELF_EM_AARCH64, ELF_CODE_OFF;
+export x64_emit_vex2, x64_emit_vex3, x64_emit_vex;
+export avx2_vmovdqu_load, avx2_vmovdqu_store, avx2_vpaddd, avx2_vpaddd_xmm;
+export avx2_vpsubd, avx2_vpxor, avx2_vpand, avx2_vpor, avx2_vpcmpeqd;
+export avx2_vpmovsxbd_load, avx2_vextracti128, avx2_vpshufd_xmm, avx2_vmovd_to_r32, avx2_vzeroupper;
+export neon_ld1_4s, neon_ld1_4s_post16, neon_st1_4s, neon_st1_4s_post16, neon_ld1_16b, neon_st1_16b;
+export neon_add_4s, neon_sub_4s, neon_and_16b, neon_orr_16b, neon_eor_16b, neon_cmeq_4s;
+export neon_addv_4s, neon_umov_w_s0, neon_dup_4s_w;
+export build_split_rx_rw_elf64;
+export generate_bitnet_dataset, bitnet_gemv_vm_reference;
+export build_x64_avx2_bitnet_elf64, build_x64_scalar_bitnet_elf64, build_arm64_neon_bitnet_elf64;
+export parse_hex64_signed, parse_bitnet_elf_stdout, compile_simd_bitnet_target;
