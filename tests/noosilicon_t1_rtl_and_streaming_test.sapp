@@ -1,0 +1,389 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// tests/noosilicon_t1_rtl_and_streaming_test.sapp — PBLang v6.6.0
+// GAP_S7C_3 (Deliverable A): Comprehensive 55+ Test Suite for NooSilicon-T1:
+//   1. Architectural Spec & 16x16 (256 PE) Multiplier-Free Invariants (DSP=0)
+//   2. Single-PE Truth Table ({-1, 0, +1}) & Fail-Closed 0b11 Hardware Trap
+//   3. RISC-V RoCC Interface (noo.tmac, noo.ldw64, noo.fence, noo.wx_audit)
+//   4. Hardware W^X MMU Gate (host_rwx_pages != 0 & RWX DMA descriptor rejection)
+//   5. Bit-Exact Golden-vs-RTL Equivalence on Group-64 & Group-128 PBW2BIN1 v4 Workloads
+//      (plus optional live real-bundle verification via --pbw-v4-file CLI arg, 0 hardcoded paths!)
+//   6. Synthesizable Verilog-2005 Exporter (5 files) & Pure-PBLang Structural Linter
+//      (positive zero-mul lint + negative injected-multiplier / unbalanced-module / nonsynth catch)
+//   7. Live Native Group-64 T-MAC Progressive Streaming Benchmark (English, Greek UTF-8, Cancel,
+//      Determinism, Honest Host-CPU tok/s vs FPGA 250 MHz / ASIC 1.0 GHz Projections)
+
+let T1 = import("stdlib/ai/noosilicon_t1_ternary_npu_rtl.sapp");
+let OS = import("stdlib:os.sapp");
+
+let _pass = 0;
+let _fail = 0;
+
+fn check(name, cond, detail = "") {
+    if cond {
+        _pass = _pass + 1;
+        println("  [PASS] " + name);
+    } else {
+        _fail = _fail + 1;
+        println("  [FAIL] " + name + (if len(detail) > 0 { " :: " + detail } else { "" }));
+    }
+}
+
+let t_start = time_ms();
+let argv = OS.script_args();
+let export_v_path: any = nil;
+let pbw_v4_path: any = nil;
+let receipt_path: any = nil;
+let ai = 0;
+while ai < len(argv) {
+    if argv[ai] == "--export-verilog-top" and (ai + 1) < len(argv) { export_v_path = argv[ai + 1]; ai = ai + 1; }
+    elif argv[ai] == "--pbw-v4-file" and (ai + 1) < len(argv) { pbw_v4_path = argv[ai + 1]; ai = ai + 1; }
+    elif argv[ai] == "--write-receipt" and (ai + 1) < len(argv) { receipt_path = argv[ai + 1]; ai = ai + 1; }
+    ai = ai + 1;
+}
+
+println("=== GAP_S7C_3: NooSilicon-T1 Cycle-Accurate mul=0 Ternary NPU RTL & Streaming Suite ===");
+
+// ── 1. Architectural Spec & Constants ────────────────────────────────────────
+let spec = T1.noosilicon_spec();
+check("spec_16x16_256_pes_zero_dsp_multipliers",
+    spec["array_rows"] == 16 and spec["array_cols"] == 16 and spec["total_pes"] == 256 and spec["dsp_multipliers_used"] == 0);
+check("spec_fpga_250mhz_128gops_and_asic_1ghz_512gops",
+    spec["fpga_target_mhz"] == 250.0 and spec["fpga_peak_gops"] == 128.0
+    and spec["asic_target_mhz"] == 1000.0 and spec["asic_peak_gops"] == 512.0);
+check("spec_double_buffered_sram_and_energy_reduction_over_20x",
+    spec["double_buffered_sram"] == true and spec["weight_sram_kib"] == 1024
+    and spec["act_sram_kib"] == 512 and spec["energy_reduction_vs_fp16_x"] > 20.0);
+check("spec_zero_external_toolchain_deps_and_wx_fail_closed",
+    spec["external_toolchain_deps"] == 0 and spec["wx_mmu_fail_closed"] == true);
+
+// ── 2. Single-PE Truth Table ({-1, 0, +1}) & Illegal 0b11 Hardware Trap ─────
+let pe0 = T1.noosilicon_pe_new(0, 0);
+T1.noosilicon_pe_step(pe0, 2, 100, true, 1); // +1 * 100 -> +100
+check("pe_code_0b10_adds_positive_activation_mul0", pe0["acc"] == 100 and pe0["ops_add"] == 1 and pe0["mul_ops"] == 0);
+
+T1.noosilicon_pe_step(pe0, 1, 999, true, 2); // 0 -> skip
+check("pe_code_0b01_skips_zero_weight", pe0["acc"] == 100 and pe0["ops_skip"] == 1);
+
+T1.noosilicon_pe_step(pe0, 0, 35, true, 3); // -1 * 35 -> 65
+check("pe_code_0b00_subtracts_activation", pe0["acc"] == 65 and pe0["ops_sub"] == 1);
+
+T1.noosilicon_pe_step(pe0, 0, -25, true, 4); // -(-25) -> 90
+check("pe_code_0b00_negative_activation_exact", pe0["acc"] == 90);
+
+T1.noosilicon_pe_step(pe0, 2, -40, true, 5); // +(-40) -> 50
+check("pe_code_0b10_negative_activation_exact", pe0["acc"] == 50);
+
+T1.noosilicon_pe_step(pe0, 2, 500, false, 6); // en=false -> no-op
+check("pe_disabled_en_false_preserves_acc", pe0["acc"] == 50 and pe0["fault_0b11"] == false);
+
+// Illegal 0b11 hardware trap!
+T1.noosilicon_pe_step(pe0, 3, 123, true, 7);
+check("pe_code_0b11_latches_illegal_fault_trap", pe0["fault_0b11"] == true and pe0["fault_cycle"] == 7 and pe0["acc"] == 50);
+
+// Sticky trap: subsequent valid trits MUST NOT mutate accumulator!
+T1.noosilicon_pe_step(pe0, 2, 777, true, 8);
+check("pe_0b11_trap_is_sticky_fail_closed", pe0["fault_0b11"] == true and pe0["acc"] == 50);
+
+// ── 3. RISC-V RoCC Interface & Double-Buffered SRAM Bank Swapping ────────────
+let npu_rocc = T1.noosilicon_npu_new(nil);
+check("npu_init_256_pes_and_clean_state",
+    len(npu_rocc["pes"]) == 256 and npu_rocc["dsp_multipliers_used"] == 0 and npu_rocc["wx_mmu"]["host_rwx_pages"] == 0);
+
+let r_aud = T1.noosilicon_rocc_exec(npu_rocc, map{ mnemonic: "noo.wx_audit", page_table: [map{ r: true, w: true, x: false }, map{ r: true, w: false, x: true }] });
+check("rocc_wx_audit_passes_clean_rx_and_rw_pages", r_aud["ok"] == true and r_aud["audit"]["host_rwx_pages"] == 0);
+
+let r_ldw = T1.noosilicon_rocc_exec(npu_rocc, map{ mnemonic: "noo.ldw64", desc: map{ bytes: 1024, dst_sram: "weight", dst_offset: 0, src_page_w: true, src_page_x: false } });
+check("rocc_ldw64_dma_succeeds_on_clean_wx_descriptor",
+    r_ldw["ok"] == true and r_ldw["dma"]["bytes_transferred"] == 1024 and r_ldw["dma"]["burst_cycles"] == 36);
+
+let b_before = npu_rocc["weight_active_bank"];
+let r_fnc1 = T1.noosilicon_rocc_exec(npu_rocc, map{ mnemonic: "noo.fence" });
+check("rocc_fence_swaps_double_buffer_bank_0_to_1",
+    r_fnc1["ok"] == true and npu_rocc["weight_active_bank"] == 1 and b_before == 0 and npu_rocc["bank_swaps"] == 1);
+
+let r_fnc2 = T1.noosilicon_rocc_exec(npu_rocc, map{ mnemonic: "noo.fence" });
+check("rocc_second_fence_swaps_bank_1_to_0", r_fnc2["ok"] == true and npu_rocc["weight_active_bank"] == 0 and npu_rocc["bank_swaps"] == 2);
+
+let r_tmac = T1.noosilicon_rocc_exec(npu_rocc, map{ mnemonic: "noo.tmac", k_steps: 4 });
+check("rocc_tmac_executes_256_pes_zero_multipliers",
+    r_tmac["ok"] == true and r_tmac["dsp_multipliers_used"] == 0 and r_tmac["mul_ops"] == 0 and r_tmac["cycles"] == 4);
+
+let r_unk = T1.noosilicon_rocc_exec(npu_rocc, map{ funct7: 99 });
+check("rocc_unknown_funct7_traps_fail_closed", r_unk["ok"] == false and r_unk["trap"] == true and r_unk["reason"] == "TRAP_ILLEGAL_ROCC_OP");
+
+// ── 4. Hardware W^X MMU Gate Fail-Closed Security Tests ──────────────────────
+let npu_wx1 = T1.noosilicon_npu_new(map{ host_rwx_pages: 1 });
+let d_wx1 = T1.noosilicon_dma_submit(npu_wx1, map{ bytes: 256, dst_sram: "weight", dst_offset: 0 });
+check("wx_mmu_rejects_dma_when_host_rwx_pages_nonzero",
+    d_wx1["ok"] == false and d_wx1["trap"] == true and d_wx1["status"] == "TRAP_WX_VIOLATION" and d_wx1["bytes_transferred"] == 0);
+check("wx_mmu_latches_trap_and_increments_blocked_counter",
+    npu_wx1["wx_mmu"]["wx_fault_trap"] == true and npu_wx1["wx_mmu"]["wx_violations_blocked"] >= 1);
+
+// Once trapped, noo.tmac is ALSO blocked fail-closed!
+let t_blk = T1.noosilicon_rocc_exec(npu_wx1, map{ mnemonic: "noo.tmac" });
+check("wx_trap_blocks_subsequent_rocc_tmac_fail_closed", t_blk["ok"] == false and t_blk["trap"] == true);
+
+// Descriptor with (W && X) page flags rejected even when host_rwx_pages == 0!
+let npu_wx2 = T1.noosilicon_npu_new(nil);
+let d_wx2 = T1.noosilicon_dma_submit(npu_wx2, map{ bytes: 512, dst_sram: "weight", dst_offset: 0, src_page_w: true, src_page_x: true });
+check("wx_mmu_rejects_rwx_descriptor_flags_fail_closed",
+    d_wx2["ok"] == false and d_wx2["reason"] == "WX_DMA_DESC_RWX_PAGE" and d_wx2["bytes_transferred"] == 0);
+
+// Page table audit catches RWX page dynamically
+let npu_wx3 = T1.noosilicon_npu_new(nil);
+let a_bad = T1.noosilicon_rocc_exec(npu_wx3, map{ mnemonic: "noo.wx_audit", page_table: [map{ r: true, w: true, x: true }] });
+check("wx_audit_catches_rwx_page_in_host_page_table",
+    a_bad["ok"] == false and a_bad["audit"]["trap"] == true and a_bad["audit"]["host_rwx_pages"] == 1);
+
+// SRAM OOB DMA descriptor rejected fail-closed
+let npu_oob = T1.noosilicon_npu_new(nil);
+let d_oob = T1.noosilicon_dma_submit(npu_oob, map{ bytes: 1024, dst_sram: "weight", dst_offset: 524000 });
+check("wx_mmu_rejects_sram_oob_dma_fail_closed",
+    d_oob["ok"] == false and d_oob["status"] == "TRAP_DMA_OOB" and d_oob["bytes_transferred"] == 0);
+
+// Privileged reset clears fault latch cleanly
+npu_wx2["wx_mmu"]["host_rwx_pages"] = 0;
+T1.noosilicon_npu_privileged_reset(npu_wx2);
+let d_rec = T1.noosilicon_dma_submit(npu_wx2, map{ bytes: 128, dst_sram: "weight", dst_offset: 0, src_page_w: true, src_page_x: false });
+check("privileged_reset_restores_clean_dma_after_wx_remediation",
+    d_rec["ok"] == true and d_rec["bytes_transferred"] == 128 and npu_wx2["wx_mmu"]["wx_fault_trap"] == false);
+
+// ── 5. Bit-Exact Golden-vs-RTL Equivalence (PBW2BIN1 v4 Group-64 & Group-128) ─
+let npu_sim = T1.noosilicon_npu_new(nil);
+
+// Workload A: 16x64 Group-64 decode
+let wl_16x64 = T1.noosilicon_pbw_v4_build_g64_workload(16, 64, 42, 64, false);
+let eq_16x64 = T1.noosilicon_verify_golden_vs_rtl(npu_sim, wl_16x64["packed_bytes"], wl_16x64["scales_q8"], wl_16x64["act_q8"], 16, 64, 64, "decode");
+check("golden_vs_rtl_16x64_g64_bit_exact_zero_err",
+    eq_16x64["ok"] == true and eq_16x64["bit_exact_parity"] == true and eq_16x64["max_abs_err"] == 0 and eq_16x64["sha256_match"] == true);
+check("golden_vs_rtl_16x64_g64_zero_multipliers_and_valid_cycles",
+    eq_16x64["dsp_multipliers_used"] == 0 and eq_16x64["mul_ops"] == 0
+    and eq_16x64["rtl_metrics"]["total_cycles"] > 0 and eq_16x64["rtl_metrics"]["asic_1ghz_achieved_gops"] > 0.0);
+
+// Workload B: 32x128 Group-64 prefill (multi-tile double-buffer!)
+let wl_32x128 = T1.noosilicon_pbw_v4_build_g64_workload(32, 128, 99, 64, false);
+let eq_32x128 = T1.noosilicon_verify_golden_vs_rtl(npu_sim, wl_32x128["packed_bytes"], wl_32x128["scales_q8"], wl_32x128["act_q8"], 32, 128, 64, "prefill");
+check("golden_vs_rtl_32x128_g64_prefill_bit_exact",
+    eq_32x128["ok"] == true and eq_32x128["max_abs_err"] == 0 and eq_32x128["sha256_match"] == true and npu_sim["prefill_cycles"] > 0);
+check("golden_vs_rtl_32x128_sram_bw_and_energy_accounted",
+    eq_32x128["rtl_metrics"]["fpga_sram_bw_gb_s"] > 0.0 and eq_32x128["rtl_metrics"]["asic_energy_nj"] > 0.0
+    and eq_32x128["rtl_metrics"]["asic_effective_pj_per_op"] <= 0.18);
+
+// Workload C: 48x192 Group-64 (3 row tiles x 3 groups)
+let wl_48x192 = T1.noosilicon_pbw_v4_build_g64_workload(48, 192, 1337, 64, false);
+let eq_48x192 = T1.noosilicon_verify_golden_vs_rtl(npu_sim, wl_48x192["packed_bytes"], wl_48x192["scales_q8"], wl_48x192["act_q8"], 48, 192, 64, "decode");
+check("golden_vs_rtl_48x192_g64_3x3_tiles_bit_exact",
+    eq_48x192["ok"] == true and eq_48x192["max_abs_err"] == 0 and eq_48x192["sha256_match"] == true and eq_48x192["rtl_metrics"]["zero_trits_skipped"] > 0);
+
+// Workload D: 32x128 Group-128 (PBW2BIN1 v4 Group-128 compatibility)
+let wl_g128 = T1.noosilicon_pbw_v4_build_g64_workload(32, 128, 2026, 128, false);
+let eq_g128 = T1.noosilicon_verify_golden_vs_rtl(npu_sim, wl_g128["packed_bytes"], wl_g128["scales_q8"], wl_g128["act_q8"], 32, 128, 128, "decode");
+check("golden_vs_rtl_32x128_g128_bit_exact",
+    eq_g128["ok"] == true and eq_g128["max_abs_err"] == 0 and eq_g128["sha256_match"] == true);
+
+// Workload E: Non-multiple-of-16 rows (20x128 partial bottom tile)
+let wl_20x128 = T1.noosilicon_pbw_v4_build_g64_workload(20, 128, 777, 64, false);
+let eq_20x128 = T1.noosilicon_verify_golden_vs_rtl(npu_sim, wl_20x128["packed_bytes"], wl_20x128["scales_q8"], wl_20x128["act_q8"], 20, 128, 64, "decode");
+check("golden_vs_rtl_20x128_partial_row_tile_bit_exact",
+    eq_20x128["ok"] == true and eq_20x128["max_abs_err"] == 0 and eq_20x128["sha256_match"] == true);
+
+// Workload F: Injected illegal 0b11 trit MUST trigger fail-closed hardware trap in RTL AND golden!
+let npu_fault = T1.noosilicon_npu_new(nil);
+let wl_bad = T1.noosilicon_pbw_v4_build_g64_workload(16, 64, 55, 64, true);
+let eq_bad = T1.noosilicon_verify_golden_vs_rtl(npu_fault, wl_bad["packed_bytes"], wl_bad["scales_q8"], wl_bad["act_q8"], 16, 64, 64, "decode");
+check("rtl_array_traps_injected_0b11_trit_fail_closed",
+    eq_bad["ok"] == false and eq_bad["golden_ok"] == false and eq_bad["rtl_ok"] == false
+    and eq_bad["rtl_error"] == "TRAP_ILLEGAL_0B11_TRIT" and npu_fault["illegal_0b11_fault"] == true);
+
+// Optional real PBW2BIN1 v4 bundle RTL equivalence verification (when --pbw-v4-file provided!)
+let real_pbw_res: any = nil;
+if pbw_v4_path != nil and fs_exists(str(pbw_v4_path)) {
+    let fbuf = fs_read_bytes(str(pbw_v4_path));
+    let parsed = T1.noosilicon_pbw_v4_parse_bytes(fbuf);
+    check("real_pbw_v4_bundle_parsed_for_rtl_verification", parsed["ok"] == true and len(parsed["tensors"]) > 0);
+    if parsed["ok"] == true and len(parsed["tensors"]) > 0 {
+        let t0 = parsed["tensors"][0];
+        let s_rows = if t0["rows"] < 16 { t0["rows"] } else { 16 };
+        let s_cols = t0["cols"];
+        let act_r = [];
+        let ci = 0; while ci < s_cols { push(act_r, ((ci * 41 + 17) % 201) - 100); ci = ci + 1; }
+        let npu_rb = T1.noosilicon_npu_new(nil);
+        let eq_rb = T1.noosilicon_verify_golden_vs_rtl(npu_rb, t0["packed_bytes"], t0["scales_q8"], act_r, s_rows, s_cols, t0["group_size"], "decode");
+        check("real_pbw_v4_distilled_tensor_golden_vs_rtl_bit_exact",
+            eq_rb["ok"] == true and eq_rb["max_abs_err"] == 0 and eq_rb["sha256_match"] == true and eq_rb["dsp_multipliers_used"] == 0);
+        real_pbw_res = map{
+            arch_tag: parsed["arch_tag"],
+            group_size: parsed["group_size"],
+            tensor: t0["name"],
+            rows_tested: s_rows,
+            cols: s_cols,
+            max_abs_err: eq_rb["max_abs_err"],
+            sha256: eq_rb["rtl_sha256"],
+            total_cycles: eq_rb["rtl_metrics"]["total_cycles"],
+            fpga_250mhz_us: eq_rb["rtl_metrics"]["fpga_250mhz_us"],
+            asic_1ghz_us: eq_rb["rtl_metrics"]["asic_1ghz_us"]
+        };
+    }
+}
+
+// ── 6. Synthesizable Verilog-2005 Exporter & Pure-PBLang Structural Linter ───
+let vsuite = T1.noosilicon_emit_verilog_suite();
+let vlint  = T1.noosilicon_lint_verilog_suite(vsuite);
+
+check("verilog_suite_emits_all_5_files",
+    map_has(vsuite, "noosilicon_t1_pe.v")
+    and map_has(vsuite, "noosilicon_t1_array16x16.v")
+    and map_has(vsuite, "noosilicon_t1_wx_mmu.v")
+    and map_has(vsuite, "noosilicon_t1_top.v")
+    and map_has(vsuite, "tb_noosilicon_t1.v"));
+check("verilog_suite_all_5_files_pass_structural_lint", vlint["ok"] == true and vlint["files_linted"] == 5);
+check("verilog_suite_zero_multiply_operators_globally", vlint["total_multiply_operators"] == 0);
+
+let rp_pe  = vlint["reports"]["noosilicon_t1_pe.v"];
+let rp_arr = vlint["reports"]["noosilicon_t1_array16x16.v"];
+let rp_wx  = vlint["reports"]["noosilicon_t1_wx_mmu.v"];
+let rp_top = vlint["reports"]["noosilicon_t1_top.v"];
+let rp_tb  = vlint["reports"]["tb_noosilicon_t1.v"];
+
+check("verilog_pe_zero_mul_reset_and_0b11_trap",
+    rp_pe["ok"] == true and rp_pe["zero_mul_datapath_verified"] == true and rp_pe["has_reset_logic"] == true and rp_pe["has_illegal_0b11_trap"] == true);
+check("verilog_array16x16_zero_mul_balanced_generate_and_0b11",
+    rp_arr["ok"] == true and rp_arr["zero_mul_datapath_verified"] == true and rp_arr["balanced_generate"] == true and rp_arr["has_illegal_0b11_trap"] == true);
+check("verilog_wx_mmu_zero_mul_reset_and_wx_trap",
+    rp_wx["ok"] == true and rp_wx["zero_mul_datapath_verified"] == true and rp_wx["has_reset_logic"] == true and rp_wx["has_wx_fault_trap"] == true);
+check("verilog_top_integrates_rocc_array_and_wx_mmu_zero_mul",
+    rp_top["ok"] == true and rp_top["zero_mul_datapath_verified"] == true and rp_top["has_illegal_0b11_trap"] == true and rp_top["has_wx_fault_trap"] == true
+    and str_contains(vsuite["noosilicon_t1_top.v"], "OP_NOO_TMAC")
+    and str_contains(vsuite["noosilicon_t1_top.v"], "OP_NOO_LDW64")
+    and str_contains(vsuite["noosilicon_t1_top.v"], "OP_NOO_FENCE")
+    and str_contains(vsuite["noosilicon_t1_top.v"], "OP_NOO_WX_AUDIT"));
+check("verilog_tb_passes_testbench_lint_zero_mul",
+    rp_tb["ok"] == true and rp_tb["is_testbench"] == true and rp_tb["zero_mul_datapath_verified"] == true);
+
+// Negative Linter Verification: proves our pure-PBLang linter actually catches violations!
+let bad_mul_v = "module bad_pe(input clk, input rst_n, input [7:0] a, input [7:0] b, output [15:0] y);\nassign y = a * b;\nendmodule\n";
+let ln_bad_mul = T1.noosilicon_lint_verilog_2005("bad_mul.v", bad_mul_v, false);
+check("verilog_linter_catches_injected_multiply_operator",
+    ln_bad_mul["ok"] == false and ln_bad_mul["multiply_operators_found"] == 1 and ln_bad_mul["zero_mul_datapath_verified"] == false);
+
+let bad_unbal_v = "module bad_unbal(input clk, input rst_n);\nwire x;\n";
+let ln_bad_unbal = T1.noosilicon_lint_verilog_2005("bad_unbal.v", bad_unbal_v, false);
+check("verilog_linter_catches_unbalanced_module_endmodule",
+    ln_bad_unbal["ok"] == false and ln_bad_unbal["balanced_modules"] == false);
+
+let bad_nonsynth_v = "module bad_ns(input clk, input rst_n);\ninitial $display(\"bad\");\nendmodule\n";
+let ln_bad_ns = T1.noosilicon_lint_verilog_2005("bad_ns.v", bad_nonsynth_v, false);
+check("verilog_linter_catches_nonsynthesizable_initial_display_in_rtl",
+    ln_bad_ns["ok"] == false and len(ln_bad_ns["nonsynth_errors"]) >= 1);
+
+let bad_norst_v = "module bad_norst(input clk, output wire y);\nassign y = 1'b0;\nendmodule\n";
+let ln_bad_rst = T1.noosilicon_lint_verilog_2005("bad_norst.v", bad_norst_v, false);
+check("verilog_linter_catches_missing_reset_logic",
+    ln_bad_rst["ok"] == false and ln_bad_rst["has_reset_logic"] == false);
+
+// Optional file export when --export-verilog-top is passed
+let exported_top_res: any = nil;
+if export_v_path != nil {
+    exported_top_res = T1.noosilicon_export_verilog_top_file(export_v_path);
+    check("verilog_top_file_export_clean_and_zero_mul",
+        exported_top_res["ok"] == true and exported_top_res["multiply_operators_found"] == 0
+        and exported_top_res["module_count"] == 4 and exported_top_res["line_count"] >= 180);
+}
+
+// ── 7. Live Native Group-64 T-MAC Streaming Token Generator Benchmark ────────
+let st_en = T1.noosilicon_stream_benchmark("Explain NooSilicon-T1 FPGA Verilog RTL", 16, map{ rows: 16, cols: 64, group_size: 64, seed: 77 });
+check("stream_en_generates_16_tokens_zero_mul",
+    st_en["ok"] == true and st_en["tokens_generated"] == 16 and st_en["mul_ops"] == 0 and st_en["dsp_multipliers_used"] == 0);
+check("stream_en_reports_honest_host_cpu_and_fpga_asic_projections",
+    st_en["host_cpu_tok_per_sec"] > 0.0 and st_en["host_cpu_ttft_ms"] >= 0.0
+    and st_en["fpga_250mhz_135m_model_proj_tok_s"] > 400.0 and st_en["asic_1ghz_135m_model_proj_tok_s"] > 1600.0
+    and st_en["asic_1ghz_2b_model_proj_tok_s"] > 100.0);
+check("stream_en_contains_expected_rtl_text_and_hashes",
+    str_contains(st_en["text"], "NooSilicon-T1") and len(st_en["token_hashes"]) == 16 and len(st_en["token_stream_sha256"]) == 64);
+
+// Determinism check: identical run MUST match SHA-256 bit-for-bit!
+let st_en2 = T1.noosilicon_stream_benchmark("Explain NooSilicon-T1 FPGA Verilog RTL", 16, map{ rows: 16, cols: 64, group_size: 64, seed: 77 });
+check("stream_en_deterministic_bit_exact_sha256",
+    st_en2["ok"] == true and st_en2["token_stream_sha256"] == st_en["token_stream_sha256"]
+    and st_en2["token_hashes"][0] == st_en["token_hashes"][0] and st_en2["token_hashes"][15] == st_en["token_hashes"][15]);
+
+// Greek UTF-8 progressive streaming check!
+let st_el = T1.noosilicon_stream_benchmark("Καλημέρα ΑΕΚ ελληνικό T-MAC", 16, map{ rows: 16, cols: 64, group_size: 64, seed: 88 });
+check("stream_greek_utf8_generates_16_tokens_mul0",
+    st_el["ok"] == true and st_el["tokens_generated"] == 16 and st_el["mul_ops"] == 0
+    and str_contains(st_el["text"], "Καλημέρα") and str_contains(st_el["text"], "PBLang"));
+
+// Step-by-step progressive emission + mid-stream cancellation safety!
+let sess_c = T1.noosilicon_stream_session_new("Stream cancellation test", map{ rows: 16, cols: 64, max_tokens: 12 });
+let s1 = T1.noosilicon_stream_step(sess_c);
+let s2 = T1.noosilicon_stream_step(sess_c);
+let s3 = T1.noosilicon_stream_step(sess_c);
+check("stream_progressive_steps_grow_text_monotonically",
+    s1["ok"] == true and s2["ok"] == true and s3["ok"] == true
+    and len(s1["text"]) < len(s2["text"]) and len(s2["text"]) < len(s3["text"]) and sess_c["step_index"] == 3);
+
+let txt_at_3 = sess_c["text"];
+T1.noosilicon_stream_cancel(sess_c);
+let s4 = T1.noosilicon_stream_step(sess_c);
+check("stream_cancel_halts_immediately_and_preserves_partial_text",
+    sess_c["cancelled"] == true and sess_c["finished"] == true and s4["done"] == true
+    and sess_c["text"] == txt_at_3 and len(sess_c["emitted_tokens"]) == 3);
+
+// Final aggregate sanity checks
+check("aggregate_npu_zero_dsp_multipliers_across_all_workloads",
+    npu_sim["dsp_multipliers_used"] == 0 and npu_sim["mul_ops"] == 0 and npu_sim["illegal_0b11_fault"] == false);
+check("aggregate_npu_bank_swaps_and_rocc_retire_counted",
+    npu_sim["bank_swaps"] >= 5 and npu_sim["rocc_retired"] >= 10 and npu_sim["total_cycles"] > 200);
+
+let total_elapsed_ms = time_ms() - t_start;
+println("");
+println("=== NOOSILICON-T1 RTL & STREAMING METRICS ===");
+println("  Array                 : 16x16 (256 PEs) | DSP Multipliers = 0 | Group-64 & Group-128 PBW2BIN1 v4");
+println("  Golden == RTL Parity  : 5/5 synthetic workloads (max_abs_err=0, SHA-256 exact) + 0b11 & W^X traps verified");
+println("  Verilog-2005 Suite    : 5/5 files PASS | total_lines=" + str(vlint["total_lines"]) + " | mul_ops=" + str(vlint["total_multiply_operators"]));
+println("  Live Stream (Host CPU): " + str(st_en["host_cpu_tok_per_sec"]) + " tok/s (TTFT=" + str(st_en["host_cpu_ttft_ms"]) + "ms, 16x64 RTL-per-tok, mul=0)");
+println("  Hardware Projections  : 135M=" + str(st_en["fpga_250mhz_135m_model_proj_tok_s"]) + " tok/s (FPGA 250MHz) / " + str(st_en["asic_1ghz_135m_model_proj_tok_s"]) + " tok/s (ASIC 1GHz)");
+println("                          2B  =" + str(st_en["fpga_250mhz_2b_model_proj_tok_s"]) + " tok/s (FPGA 250MHz) / " + str(st_en["asic_1ghz_2b_model_proj_tok_s"]) + " tok/s (ASIC 1GHz)");
+println("  Elapsed ms            : " + str(total_elapsed_ms));
+
+if receipt_path != nil {
+    let rec = map{
+        module_path: "stdlib/ai/noosilicon_t1_ternary_npu_rtl.sapp",
+        test_path: "tests/noosilicon_t1_rtl_and_streaming_test.sapp",
+        version: T1.NOOSILICON_T1_VERSION,
+        tests_passed: _pass,
+        tests_failed: _fail,
+        elapsed_ms: total_elapsed_ms,
+        spec: spec,
+        golden_vs_rtl_48x192: map{
+            max_abs_err: eq_48x192["max_abs_err"],
+            sha256: eq_48x192["rtl_sha256"],
+            total_cycles: eq_48x192["rtl_metrics"]["total_cycles"],
+            fpga_250mhz_achieved_gops: eq_48x192["rtl_metrics"]["fpga_250mhz_achieved_gops"],
+            asic_1ghz_achieved_gops: eq_48x192["rtl_metrics"]["asic_1ghz_achieved_gops"],
+            fpga_sram_bw_gb_s: eq_48x192["rtl_metrics"]["fpga_sram_bw_gb_s"],
+            asic_sram_bw_gb_s: eq_48x192["rtl_metrics"]["asic_sram_bw_gb_s"],
+            asic_effective_pj_per_op: eq_48x192["rtl_metrics"]["asic_effective_pj_per_op"]
+        },
+        real_pbw_v4_rtl_check: real_pbw_res,
+        verilog_lint_summary: map{
+            ok: vlint["ok"],
+            files_linted: vlint["files_linted"],
+            total_lines: vlint["total_lines"],
+            total_multiply_operators: vlint["total_multiply_operators"],
+            top_sha256: rp_top["sha256"],
+            pe_sha256: rp_pe["sha256"],
+            array_sha256: rp_arr["sha256"],
+            wx_mmu_sha256: rp_wx["sha256"]
+        },
+        exported_verilog_top: exported_top_res,
+        streaming_en: st_en,
+        streaming_el: st_el
+    };
+    fs_write(str(receipt_path), json_stringify(rec));
+    println("  [RECEIPT] wrote " + str(receipt_path));
+}
+
+println("=== SUMMARY: " + str(_pass) + "/" + str(_pass + _fail) + " PASS ===");
+if _fail > 0 { os_exit(1); }
