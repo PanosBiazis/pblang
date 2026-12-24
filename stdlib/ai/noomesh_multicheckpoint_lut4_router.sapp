@@ -1,0 +1,1354 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/ai/noomesh_multicheckpoint_lut4_router.sapp — PBLang 6.8.0 (GAP_S13_3)
+// Unified Native AVX2/LUT4 Multi-Checkpoint Sovereign AI Inference Router:
+//   1. Native `ternary_lut4_dot(..., 1)` (PBW2BIN1 `mul=0`) Real Binary Tensor Engine:
+//      - Parses & verifies real `PBW2BIN1 v4` containers (whole-file SHA-256, 256 KiB chunk
+//        Merkle root, per-tensor leaf SHA-256 + binary Merkle root, strict `0b11 == 0` check,
+//        and Offline RFC 8032 `Ed25519` pinned trust-root signature verification fail-closed).
+//      - Executes real `mul=0` matrix-vector inference via native `PBLang 6.8.0` AVX2/LUT4
+//        `ternary_lut4_dot` (`mode=1`) with IEEE-754 `f32_le` group-scale decoding and
+//        bit-accurate parity against an interpreted scalar `mul=0` reference kernel.
+//   2. Multi-Checkpoint Smart Domain Router:
+//      - Routes deterministically across distilled `mul=0` specialists:
+//        `v8.9` (General/MMLU/Greek/Code, ready for `v8.10`), `v8.8` (High-Precision Unseen LM /
+//        Reasoning), `v8.4` (Hard GSM8K Math, upgradeable to `v8.10`), `whisper-small` (ASR),
+//        `Qwen2.5-VL-7B` (Vision-Language/OCR), and `Kokoro-82M` (TTS Voice Output).
+//   3. 3-Tier EU-Safe Dec 24, 2026 License Gate (Hard Fail-Closed):
+//      - Tier-1 (`ALLOW_COMMERCIAL_AND_DISTILL`), Tier-2 (`QUARANTINE_NON_COMMERCIAL_CORE`),
+//        Tier-3 (`HARD_BLOCK_FAIL_CLOSED`), plus default-deny for unknown models.
+//   4. Integrated `CaMeL` 6-Sink IFC + Sovereign Agentic Risk Cage Guard:
+//      - Every routed agentic tool call passes License Gate + CaMeL taint/capability IFC +
+//        deterministic SQLite Risk Cage budget/drawdown/kill-switch verification before execution.
+
+let CAMEL  = import("stdlib:ai/camel_ifc_taint_guard.sapp");
+let RISK   = import("stdlib:ai/sovereign_agentic_risk_cage.sapp");
+let SUPPLY = import("stdlib:ai/pbw_ed25519_supply_chain.sapp");
+let PKG    = import("stdlib:pkg_semver_registry.sapp");
+
+let NOOMESH_ROUTER_VERSION = "1.0.0-pblang680-gap-s13-3-lut4-router";
+let PBW2_MAGIC             = "PBW2BIN1";
+let PBW2_FORMAT_VERSION    = 4;
+let PBW2_CHUNK_SIZE_256K   = 262144; // 256 KiB chunk Merkle tree
+let PBW2_ENVELOPE_SCHEMA   = "pblang.pbw2bin1.v4.ed25519-pin.v1";
+
+let LICENSE_TIER_1 = "TIER_1_ALLOW_COMMERCIAL_AND_DISTILL";
+let LICENSE_TIER_2 = "TIER_2_QUARANTINE_NON_COMMERCIAL_CORE";
+let LICENSE_TIER_3 = "TIER_3_HARD_BLOCK_FAIL_CLOSED";
+
+let ACTION_ALLOW      = "ALLOW_COMMERCIAL_AND_DISTILL";
+let ACTION_QUARANTINE = "QUARANTINE_NON_COMMERCIAL_CORE";
+let ACTION_HARD_BLOCK = "HARD_BLOCK_FAIL_CLOSED";
+
+let _HEX = "0123456789abcdef";
+
+// ============================================================================
+// Low-Level Binary Helpers (Zero-Copy `PbBytes` + IEEE-754 `f32_le`)
+// ============================================================================
+fn _to_pb_bytes(data) {
+    if is_bytes(data) { return data; }
+    if is_array(data) { return bytes_new(data); }
+    if is_string(data) { return bytes_from_str(data); }
+    throw "noomesh_lut4_router: expected bytes, byte array, or string";
+}
+
+fn _r_u16_le(buf, off) {
+    return bytes_get(buf, off) | (bytes_get(buf, off + 1) << 8);
+}
+
+fn _r_u32_le(buf, off) {
+    return bytes_get(buf, off)
+         | (bytes_get(buf, off + 1) << 8)
+         | (bytes_get(buf, off + 2) << 16)
+         | (bytes_get(buf, off + 3) << 24);
+}
+
+fn _w_u16_le(arr, val) {
+    array_push(arr, val & 255);
+    array_push(arr, (val >> 8) & 255);
+}
+
+fn _w_u32_le(arr, val) {
+    array_push(arr, val & 255);
+    array_push(arr, (val >> 8) & 255);
+    array_push(arr, (val >> 16) & 255);
+    array_push(arr, (val >> 24) & 255);
+}
+
+// Decode IEEE-754 little-endian float32 from `PbBytes` at byte offset `off`.
+fn _read_f32_le(buf, off) {
+    let b0 = bytes_get(buf, off);
+    let b1 = bytes_get(buf, off + 1);
+    let b2 = bytes_get(buf, off + 2);
+    let b3 = bytes_get(buf, off + 3);
+    let sign = if (b3 & 128) != 0 { -1.0 } else { 1.0 };
+    let exp  = ((b3 & 127) << 1) | ((b2 >> 7) & 1);
+    let mant = ((b2 & 127) << 16) | (b1 << 8) | b0;
+    if exp == 0 {
+        if mant == 0 { return 0.0; }
+        return sign * (mant / 8388608.0) * pow(2.0, -126.0);
+    }
+    if exp == 255 { return 0.0; }
+    return sign * (1.0 + (mant / 8388608.0)) * pow(2.0, exp - 127);
+}
+
+// Encode finite positive/negative number as IEEE-754 little-endian float32 (4 bytes).
+fn _push_f32_le(arr, val) {
+    let x = to_float(val);
+    if x == 0.0 {
+        array_push(arr, 0); array_push(arr, 0); array_push(arr, 0); array_push(arr, 0);
+        return;
+    }
+    let sign = 0;
+    if x < 0.0 { sign = 1; x = -x; }
+    let e = 0;
+    while x >= 2.0 and e < 127 { x = x * 0.5; e = e + 1; }
+    while x < 1.0 and e > -126 { x = x * 2.0; e = e - 1; }
+    let biased = e + 127;
+    if biased < 1 { biased = 1; }
+    if biased > 254 { biased = 254; }
+    let mant = num_floor((x - 1.0) * 8388608.0 + 0.5);
+    if mant >= 8388608 { mant = 0; biased = biased + 1; }
+    let b0 = mant & 255;
+    let b1 = (mant >> 8) & 255;
+    let b2 = ((mant >> 16) & 127) | ((biased & 1) << 7);
+    let b3 = (sign << 7) | ((biased >> 1) & 127);
+    array_push(arr, b0);
+    array_push(arr, b1);
+    array_push(arr, b2);
+    array_push(arr, b3);
+}
+
+fn _bytes_slice_to_hex(buf, start, length) {
+    let out = "";
+    let i = 0;
+    while i < length {
+        let b = bytes_get(buf, start + i);
+        let hi = (b >> 4) & 15;
+        let lo = b & 15;
+        out = out + str_slice(_HEX, hi, hi + 1) + str_slice(_HEX, lo, lo + 1);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn _hex_nib(c) {
+    if c >= 48 and c <= 57 { return c - 48; }
+    if c >= 97 and c <= 102 { return c - 87; }
+    if c >= 65 and c <= 70 { return c - 55; }
+    return -1;
+}
+
+fn _hex_to_bytes_exact(h, expected_bytes) {
+    if not is_string(h) or len(h) != expected_bytes * 2 { return nil; }
+    let raw = str_to_bytes(h);
+    let out = bytes_new(expected_bytes);
+    let i = 0;
+    while i < expected_bytes {
+        let hi = _hex_nib(raw[i * 2]);
+        let lo = _hex_nib(raw[i * 2 + 1]);
+        if hi < 0 or lo < 0 { return nil; }
+        bytes_set(out, i, (hi << 4) | lo);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Binary SHA-256 Merkle root over 32-byte raw tensor leaves (matches PBW2BIN1 v4 footer).
+fn _binary_merkle_root_hex(leaf_hexes) {
+    if len(leaf_hexes) == 0 { return sha256("pbw2bin1:v4:empty"); }
+    let cur = [];
+    let i = 0;
+    while i < len(leaf_hexes) {
+        array_push(cur, _hex_to_bytes_exact(leaf_hexes[i], 32));
+        i = i + 1;
+    }
+    while len(cur) > 1 {
+        let nxt = [];
+        let j = 0;
+        while j < len(cur) {
+            let l = cur[j];
+            let r = if (j + 1) < len(cur) { cur[j + 1] } else { cur[j] };
+            let pair = bytes_concat(l, r);
+            array_push(nxt, _hex_to_bytes_exact(sha256(bytes_to_str(pair)), 32));
+            j = j + 2;
+        }
+        cur = nxt;
+    }
+    return _bytes_slice_to_hex(cur[0], 0, 32);
+}
+
+// ============================================================================
+// PILLAR 1: Native PBW2BIN1 v4 Engine + 256 KiB Chunk Merkle + Ed25519 Pinning
+// ============================================================================
+
+// Compute whole-file SHA-256 + 256 KiB chunked SHA-256 Merkle root using native C SHA-256.
+fn compute_pbw_v4_chunk_merkle(raw_data, chunk_size = PBW2_CHUNK_SIZE_256K) {
+    let buf = _to_pb_bytes(raw_data);
+    let n = len(buf);
+    let csz = if chunk_size > 0 { chunk_size } else { PBW2_CHUNK_SIZE_256K };
+    let file_sha256 = sha256(bytes_to_str(buf));
+    if n == 0 {
+        return map{
+            byte_len: 0,
+            chunk_size: csz,
+            chunk_count: 0,
+            file_sha256: file_sha256,
+            chunk_merkle_root: sha256("pbw2bin1:empty")
+        };
+    }
+    let leaves = [];
+    let off = 0;
+    let idx = 0;
+    while off < n {
+        let end = off + csz;
+        if end > n { end = n; }
+        let chunk = bytes_slice(buf, off, end);
+        let c_sha = sha256(bytes_to_str(chunk));
+        array_push(leaves, sha256("pbw2-leaf:" + str(idx) + ":" + c_sha));
+        off = end;
+        idx = idx + 1;
+    }
+    let chunk_count = len(leaves);
+    while len(leaves) > 1 {
+        let nxt = [];
+        let i = 0;
+        while i < len(leaves) {
+            let l = leaves[i];
+            let r = if i + 1 < len(leaves) { leaves[i + 1] } else { l };
+            array_push(nxt, sha256("pbw2-node:" + l + ":" + r));
+            i = i + 2;
+        }
+        leaves = nxt;
+    }
+    return map{
+        byte_len: n,
+        chunk_size: csz,
+        chunk_count: chunk_count,
+        file_sha256: file_sha256,
+        chunk_merkle_root: leaves[0]
+    };
+}
+
+fn _canonical_v4_envelope(model_id, version, arch_tag, byte_len, chunk_size, file_sha256, chunk_merkle_root, tensor_merkle_root, tensors_count, total_params) {
+    return PBW2_ENVELOPE_SCHEMA + "\n"
+         + "model_id=" + str(model_id) + "\n"
+         + "version=" + str(version) + "\n"
+         + "arch_tag=" + str(arch_tag) + "\n"
+         + "byte_len=" + str(byte_len) + "\n"
+         + "chunk_size=" + str(chunk_size) + "\n"
+         + "file_sha256=" + str(file_sha256) + "\n"
+         + "chunk_merkle_root=" + str(chunk_merkle_root) + "\n"
+         + "tensor_merkle_root=" + str(tensor_merkle_root) + "\n"
+         + "tensors_count=" + str(tensors_count) + "\n"
+         + "total_params=" + str(total_params);
+}
+
+// Parse & verify a real PBW2BIN1 v4 container fail-closed:
+//   - Checks magic `"PBW2BIN1"`, format version `4`, bounds, per-tensor SHA-256 leaves,
+//     binary tensor Merkle root footer, 256 KiB chunk Merkle root, and `reserved_0b11 == 0`.
+//   - Pre-slices tensor rows and decodes row mean scales for zero-overhead `ternary_lut4_dot`.
+fn parse_and_verify_pbw_v4(raw_data, opts = nil) {
+    let t0 = time_ms();
+    let cfg = if is_map(opts) { opts } else { map{} };
+    let buf = _to_pb_bytes(raw_data);
+    let n_bytes = len(buf);
+    if n_bytes < 52 {
+        return map{ ok: false, reason: "pbw2bin1 v4 container truncated (< 52 bytes)" };
+    }
+    let magic = bytes_to_str(bytes_slice(buf, 0, 8));
+    if not ct_eq(magic, PBW2_MAGIC) {
+        return map{ ok: false, reason: "invalid PBW2BIN1 magic header" };
+    }
+    let ver = _r_u32_le(buf, 8);
+    if ver != PBW2_FORMAT_VERSION {
+        return map{ ok: false, reason: "unsupported PBW2BIN1 version: " + str(ver) + " (expected 4)" };
+    }
+    let group_size = _r_u16_le(buf, 12);
+    let alen = _r_u16_le(buf, 14);
+    if group_size == 0 or (16 + alen + 4) > n_bytes {
+        return map{ ok: false, reason: "corrupt PBW2BIN1 v4 header bounds or group_size=0" };
+    }
+    let arch_tag = bytes_to_str(bytes_slice(buf, 16, 16 + alen));
+    let off = 16 + alen;
+    let n_tensors = _r_u32_le(buf, off);
+    off = off + 4;
+    if n_tensors == 0 or n_tensors > 4096 {
+        return map{ ok: false, reason: "invalid PBW2BIN1 v4 tensor count: " + str(n_tensors) };
+    }
+
+    let csz = to_int(map_get(cfg, "chunk_size", PBW2_CHUNK_SIZE_256K));
+    let chunk_info = compute_pbw_v4_chunk_merkle(buf, csz);
+
+    let tensors = [];
+    let leaves = [];
+    let total_params = 0;
+    let reserved_0b11_count = 0;
+    let leaf_match_all = true;
+
+    let ti = 0;
+    while ti < n_tensors {
+        if off + 2 > n_bytes {
+            return map{ ok: false, reason: "truncated tensor name length at tensor " + str(ti) };
+        }
+        let nlen = _r_u16_le(buf, off);
+        off = off + 2;
+        if off + nlen + 18 > n_bytes {
+            return map{ ok: false, reason: "truncated tensor metadata at tensor " + str(ti) };
+        }
+        let tname = bytes_to_str(bytes_slice(buf, off, off + nlen));
+        off = off + nlen;
+        let d1 = bytes_get(buf, off);
+        let d2 = bytes_get(buf, off + 1);
+        off = off + 2;
+        let rows = _r_u32_le(buf, off); off = off + 4;
+        let cols = _r_u32_le(buf, off); off = off + 4;
+        let plen = _r_u32_le(buf, off); off = off + 4;
+        if rows == 0 or cols == 0 or (off + plen + 4) > n_bytes {
+            return map{ ok: false, reason: "corrupt tensor dimensions or packed bounds at " + tname };
+        }
+        let p_start = off;
+        off = off + plen;
+        let slen = _r_u32_le(buf, off); off = off + 4;
+        if (off + slen + 32) > n_bytes {
+            return map{ ok: false, reason: "corrupt scale/leaf bounds at " + tname };
+        }
+        let s_start = off;
+        off = off + slen;
+        let stored_leaf = _bytes_slice_to_hex(buf, off, 32);
+        off = off + 32;
+
+        // Verify per-tensor SHA-256 leaf over packed_bytes || scale_bytes
+        let packed_buf = bytes_slice(buf, p_start, p_start + plen);
+        let scale_buf  = bytes_slice(buf, s_start, s_start + slen);
+        let leaf_cat   = bytes_concat(packed_buf, scale_buf);
+        let calc_leaf  = sha256(bytes_to_str(leaf_cat));
+        if not ct_eq(calc_leaf, stored_leaf) {
+            leaf_match_all = false;
+        }
+        array_push(leaves, calc_leaf);
+
+        // Fast bit-parallel scan across all packed bytes for forbidden 2-bit code `0b11`!
+        // Any 2-bit pair == 0b11 sets a bit in `(((b & 0xAA) >> 1) & (b & 0x55))`.
+        let pi = 0;
+        while pi < plen {
+            let b = bytes_get(packed_buf, pi);
+            let bad_mask = ((b & 170) >> 1) & (b & 85);
+            if bad_mask != 0 {
+                if (bad_mask & 1) != 0 { reserved_0b11_count = reserved_0b11_count + 1; }
+                if (bad_mask & 4) != 0 { reserved_0b11_count = reserved_0b11_count + 1; }
+                if (bad_mask & 16) != 0 { reserved_0b11_count = reserved_0b11_count + 1; }
+                if (bad_mask & 64) != 0 { reserved_0b11_count = reserved_0b11_count + 1; }
+            }
+            pi = pi + 1;
+        }
+
+        // Decode per-row mean scale (from f32_le group scales) & pre-slice row bytes for AVX2/LUT4
+        let row_packed_bytes = num_floor((cols + 3) / 4);
+        let groups_per_row = num_floor((cols + group_size - 1) / group_size);
+        let row_scales = [];
+        let row_slices = [];
+        let r = 0;
+        while r < rows {
+            let r_off = r * row_packed_bytes;
+            if r_off + row_packed_bytes <= plen {
+                array_push(row_slices, bytes_slice(packed_buf, r_off, r_off + row_packed_bytes));
+            }
+            let s_acc = 0.0;
+            let s_cnt = 0;
+            let g = 0;
+            while g < groups_per_row {
+                let s_off = ((r * groups_per_row) + g) * 4;
+                if s_off + 4 <= slen {
+                    s_acc = s_acc + _read_f32_le(scale_buf, s_off);
+                    s_cnt = s_cnt + 1;
+                }
+                g = g + 1;
+            }
+            let r_scale = if s_cnt > 0 { s_acc / s_cnt } else { 1.0 };
+            array_push(row_scales, r_scale);
+            r = r + 1;
+        }
+
+        total_params = total_params + (rows * cols);
+        array_push(tensors, map{
+            name: tname,
+            d1: d1,
+            d2: d2,
+            rows: rows,
+            cols: cols,
+            group_size: group_size,
+            plen: plen,
+            slen: slen,
+            packed_buf: packed_buf,
+            scale_buf: scale_buf,
+            row_slices: row_slices,
+            row_scales: row_scales,
+            leaf_sha256: calc_leaf
+        });
+        ti = ti + 1;
+    }
+
+    if off + 32 != n_bytes {
+        return map{ ok: false, reason: "PBW2BIN1 v4 trailing byte mismatch (expected footer at " + str(off + 32) + ", file=" + str(n_bytes) + ")" };
+    }
+    let stored_tensor_merkle = _bytes_slice_to_hex(buf, off, 32);
+    let calc_tensor_merkle   = _binary_merkle_root_hex(leaves);
+    let tensor_merkle_ok     = ct_eq(calc_tensor_merkle, stored_tensor_merkle);
+
+    if not leaf_match_all {
+        return map{ ok: false, reason: "PBW2BIN1 v4 per-tensor SHA-256 leaf verification failed (payload tampered)" };
+    }
+    if not tensor_merkle_ok {
+        return map{ ok: false, reason: "PBW2BIN1 v4 tensor Merkle root mismatch (payload tampered)" };
+    }
+    if reserved_0b11_count != 0 {
+        return map{ ok: false, reason: "PBW2BIN1 v4 forbidden reserved 2-bit code 0b11 detected: count=" + str(reserved_0b11_count) };
+    }
+
+    // Optional pin cross-checks
+    let exp_sha = str(map_get(cfg, "expected_sha256", ""));
+    if exp_sha != "" and not ct_eq(chunk_info.file_sha256, exp_sha) {
+        return map{ ok: false, reason: "PBW2BIN1 v4 file_sha256 pin mismatch" };
+    }
+    let exp_tm = str(map_get(cfg, "expected_tensor_merkle", ""));
+    if exp_tm != "" and not ct_eq(calc_tensor_merkle, exp_tm) {
+        return map{ ok: false, reason: "PBW2BIN1 v4 tensor_merkle_root pin mismatch" };
+    }
+    let exp_arch = str(map_get(cfg, "expected_arch_tag", ""));
+    if exp_arch != "" and not ct_eq(arch_tag, exp_arch) {
+        return map{ ok: false, reason: "PBW2BIN1 v4 arch_tag mismatch: got " + arch_tag };
+    }
+
+    let elapsed_ms = time_ms() - t0;
+    return map{
+        ok: true,
+        format_version: ver,
+        group_size: group_size,
+        arch_tag: arch_tag,
+        byte_len: n_bytes,
+        file_sha256: chunk_info.file_sha256,
+        chunk_size: chunk_info.chunk_size,
+        chunk_count: chunk_info.chunk_count,
+        chunk_merkle_root: chunk_info.chunk_merkle_root,
+        tensor_merkle_root: calc_tensor_merkle,
+        tensors_count: n_tensors,
+        total_params: total_params,
+        reserved_0b11_count: reserved_0b11_count,
+        leaf_match_all: leaf_match_all,
+        tensors: tensors,
+        verify_ms: elapsed_ms
+    };
+}
+
+// Offline RFC 8032 Ed25519 signer for PBW2BIN1 v4 containers (binds file SHA-256, 256 KiB
+// chunk Merkle root, AND internal tensor Merkle root; refuses to sign corrupt/0b11 files).
+fn sign_pbw_v4_offline(model_id, version, raw_data, signers, chunk_size = PBW2_CHUNK_SIZE_256K) {
+    let parsed = parse_and_verify_pbw_v4(raw_data, map{ chunk_size: chunk_size });
+    if not parsed.ok {
+        throw "sign_pbw_v4_offline: cannot sign invalid PBW2BIN1 v4 container: " + str(parsed.reason);
+    }
+    if not is_array(signers) or len(signers) == 0 {
+        throw "sign_pbw_v4_offline: at least one Ed25519 signer required";
+    }
+    let canon_msg = _canonical_v4_envelope(
+        model_id, version, parsed.arch_tag, parsed.byte_len, parsed.chunk_size,
+        parsed.file_sha256, parsed.chunk_merkle_root, parsed.tensor_merkle_root,
+        parsed.tensors_count, parsed.total_params
+    );
+    let sig_entries = [];
+    let i = 0;
+    while i < len(signers) {
+        let sk = signers[i];
+        let m_wrap = PKG.sign_package_manifest(map{
+            name: "pbw-v4-envelope",
+            version: "1.0.0",
+            dependencies: map{},
+            files: map{ "envelope.txt": canon_msg }
+        }, sk.secret_key_hex);
+        array_push(sig_entries, map{
+            key_id: str(sk.key_id),
+            algorithm: "ed25519",
+            signer_public_key: m_wrap.publisher_public_key,
+            envelope_manifest_sha256: m_wrap.manifest_sha256,
+            signature_hex: m_wrap.signature_hex
+        });
+        i = i + 1;
+    }
+    return map{
+        schema: PBW2_ENVELOPE_SCHEMA,
+        model_id: str(model_id),
+        version: str(version),
+        arch_tag: parsed.arch_tag,
+        byte_len: parsed.byte_len,
+        chunk_size: parsed.chunk_size,
+        chunk_count: parsed.chunk_count,
+        file_sha256: parsed.file_sha256,
+        chunk_merkle_root: parsed.chunk_merkle_root,
+        tensor_merkle_root: parsed.tensor_merkle_root,
+        tensors_count: parsed.tensors_count,
+        total_params: parsed.total_params,
+        signatures: sig_entries
+    };
+}
+
+// Offline RFC 8032 Ed25519 verifier against a pinned trust-root keyring (`pinned_keys_map`).
+// NEVER trusts public keys embedded inside `signed_manifest`! Fails closed on any mismatch.
+fn verify_pbw_v4_ed25519_offline(raw_data, signed_manifest, pinned_keys_map, min_quorum = 1) {
+    if not is_map(signed_manifest) or (try signed_manifest.schema catch "") != PBW2_ENVELOPE_SCHEMA {
+        return map{ ok: false, reason: "invalid or unsupported PBW2BIN1 v4 Ed25519 manifest schema" };
+    }
+    if not is_map(pinned_keys_map) or len(map_keys(pinned_keys_map)) == 0 {
+        return map{ ok: false, reason: "offline pinned_keys_map is empty; failing closed" };
+    }
+    if min_quorum < 1 {
+        return map{ ok: false, reason: "min_quorum must be >= 1" };
+    }
+    let csz = to_int(map_get(signed_manifest, "chunk_size", PBW2_CHUNK_SIZE_256K));
+    let parsed = parse_and_verify_pbw_v4(raw_data, map{ chunk_size: csz });
+    if not parsed.ok {
+        return map{ ok: false, reason: "PBW2BIN1 v4 container integrity failed: " + str(parsed.reason) };
+    }
+    if parsed.byte_len != to_int(map_get(signed_manifest, "byte_len", -1)) {
+        return map{ ok: false, reason: "PBW2BIN1 v4 byte_len mismatch against signed manifest" };
+    }
+    if not ct_eq(parsed.file_sha256, str(map_get(signed_manifest, "file_sha256", ""))) {
+        return map{ ok: false, reason: "PBW2BIN1 v4 file_sha256 mismatch (payload tampered)" };
+    }
+    if not ct_eq(parsed.chunk_merkle_root, str(map_get(signed_manifest, "chunk_merkle_root", ""))) {
+        return map{ ok: false, reason: "PBW2BIN1 v4 256 KiB chunk_merkle_root mismatch (payload tampered)" };
+    }
+    if not ct_eq(parsed.tensor_merkle_root, str(map_get(signed_manifest, "tensor_merkle_root", ""))) {
+        return map{ ok: false, reason: "PBW2BIN1 v4 tensor_merkle_root mismatch (payload tampered)" };
+    }
+    if not ct_eq(parsed.arch_tag, str(map_get(signed_manifest, "arch_tag", ""))) {
+        return map{ ok: false, reason: "PBW2BIN1 v4 arch_tag mismatch against signed manifest" };
+    }
+
+    let canon_msg = _canonical_v4_envelope(
+        signed_manifest.model_id, signed_manifest.version, parsed.arch_tag,
+        parsed.byte_len, parsed.chunk_size, parsed.file_sha256,
+        parsed.chunk_merkle_root, parsed.tensor_merkle_root,
+        parsed.tensors_count, parsed.total_params
+    );
+    let env_digest = sha256(canon_msg);
+    let sigs = map_get(signed_manifest, "signatures", []);
+    if not is_array(sigs) or len(sigs) == 0 {
+        return map{ ok: false, reason: "signed manifest contains no Ed25519 signatures" };
+    }
+
+    let valid_signers = [];
+    let seen_ids = map{};
+    let rejected = [];
+    let i = 0;
+    while i < len(sigs) {
+        let se = sigs[i];
+        let kid = str(map_get(se, "key_id", ""));
+        if not map_has(pinned_keys_map, kid) {
+            array_push(rejected, "unpinned signer key_id '" + kid + "' rejected");
+            i = i + 1;
+            continue;
+        }
+        if map_has(seen_ids, kid) {
+            i = i + 1;
+            continue;
+        }
+        let pinned_pub = str(pinned_keys_map[kid]);
+        let sig_hex = str(map_get(se, "signature_hex", ""));
+        if _hex_to_bytes_exact(pinned_pub, 32) == nil or _hex_to_bytes_exact(sig_hex, 64) == nil {
+            array_push(rejected, "malformed Ed25519 key or signature for '" + kid + "'");
+            i = i + 1;
+            continue;
+        }
+        let fake_wrap = map{
+            schema: PKG.MANIFEST_SCHEMA,
+            name: "pbw-v4-envelope",
+            version: "1.0.0",
+            dependencies: map{},
+            file_digests: map{ "envelope.txt": env_digest },
+            manifest_sha256: str(map_get(se, "envelope_manifest_sha256", "")),
+            signature_algorithm: "ed25519",
+            publisher_public_key: pinned_pub,
+            signature_hex: sig_hex
+        };
+        let vres = PKG.verify_package_manifest(fake_wrap, pinned_pub, map{ "envelope.txt": canon_msg });
+        if vres.ok {
+            seen_ids[kid] = true;
+            array_push(valid_signers, kid);
+        } else {
+            array_push(rejected, "Ed25519 signature invalid for pinned key '" + kid + "': " + str(vres.reason));
+        }
+        i = i + 1;
+    }
+
+    if len(valid_signers) < min_quorum {
+        return map{
+            ok: false,
+            reason: "offline Ed25519 pin verification failed (" + str(len(valid_signers)) + "/" + str(min_quorum) + "): " + str_join(rejected, "; "),
+            valid_signers: valid_signers
+        };
+    }
+
+    return map{
+        ok: true,
+        ed25519_verified: true,
+        model_id: signed_manifest.model_id,
+        version: signed_manifest.version,
+        arch_tag: parsed.arch_tag,
+        byte_len: parsed.byte_len,
+        file_sha256: parsed.file_sha256,
+        chunk_merkle_root: parsed.chunk_merkle_root,
+        tensor_merkle_root: parsed.tensor_merkle_root,
+        reserved_0b11_count: parsed.reserved_0b11_count,
+        tensors_count: parsed.tensors_count,
+        total_params: parsed.total_params,
+        valid_signers: valid_signers,
+        quorum_met: true,
+        parsed: parsed
+    };
+}
+
+// Build a spec-compliant synthetic PBW2BIN1 v4 binary buffer (for CI or unit tests).
+fn pack_synthetic_pbw_v4(arch_tag, group_size, tensor_specs) {
+    let out = [];
+    let magic_b = str_to_bytes(PBW2_MAGIC);
+    let i = 0;
+    while i < len(magic_b) { array_push(out, magic_b[i]); i = i + 1; }
+    _w_u32_le(out, PBW2_FORMAT_VERSION);
+    _w_u16_le(out, group_size);
+    let arch_b = str_to_bytes(arch_tag);
+    _w_u16_le(out, len(arch_b));
+    i = 0;
+    while i < len(arch_b) { array_push(out, arch_b[i]); i = i + 1; }
+    _w_u32_le(out, len(tensor_specs));
+
+    let leaves = [];
+    let ti = 0;
+    while ti < len(tensor_specs) {
+        let sp = tensor_specs[ti];
+        let tname = str(sp.name);
+        let rows  = to_int(sp.rows);
+        let cols  = to_int(sp.cols);
+        let seed  = to_int(map_get(sp, "seed", ti + 1));
+
+        let nb = str_to_bytes(tname);
+        _w_u16_le(out, len(nb));
+        i = 0;
+        while i < len(nb) { array_push(out, nb[i]); i = i + 1; }
+        array_push(out, 1);
+        array_push(out, 1);
+        _w_u32_le(out, rows);
+        _w_u32_le(out, cols);
+
+        let plen = num_floor((rows * cols + 3) / 4);
+        _w_u32_le(out, plen);
+        let p_arr = [];
+        let pi = 0;
+        while pi < plen {
+            // Deterministic PBW2BIN1 mode=1 codes strictly in {0, 1, 2} (zero 0b11!)
+            let c0 = num_mod(pi * 3 + seed * 7 + 1, 3);
+            let c1 = num_mod(pi * 5 + seed * 11 + 2, 3);
+            let c2 = num_mod(pi * 7 + seed * 13 + 0, 3);
+            let c3 = num_mod(pi * 11 + seed * 17 + 1, 3);
+            let bv = c0 | (c1 << 2) | (c2 << 4) | (c3 << 6);
+            array_push(p_arr, bv);
+            array_push(out, bv);
+            pi = pi + 1;
+        }
+
+        let groups_per_row = num_floor((cols + group_size - 1) / group_size);
+        let n_scales = rows * groups_per_row;
+        let slen = n_scales * 4;
+        _w_u32_le(out, slen);
+        let s_arr = [];
+        let si = 0;
+        while si < n_scales {
+            let sv = 0.05 + (num_mod(si * 13 + seed * 5, 20) * 0.005);
+            _push_f32_le(s_arr, sv);
+            si = si + 1;
+        }
+        i = 0;
+        while i < len(s_arr) { array_push(out, s_arr[i]); i = i + 1; }
+
+        let leaf_cat = bytes_concat(bytes_new(p_arr), bytes_new(s_arr));
+        let leaf_hex = sha256(bytes_to_str(leaf_cat));
+        array_push(leaves, leaf_hex);
+        let leaf_raw = _hex_to_bytes_exact(leaf_hex, 32);
+        i = 0;
+        while i < 32 { array_push(out, bytes_get(leaf_raw, i)); i = i + 1; }
+        ti = ti + 1;
+    }
+
+    let root_hex = _binary_merkle_root_hex(leaves);
+    let root_raw = _hex_to_bytes_exact(root_hex, 32);
+    i = 0;
+    while i < 32 { array_push(out, bytes_get(root_raw, i)); i = i + 1; }
+    return bytes_new(out);
+}
+
+// Native AVX2/LUT4 `mul=0` Matrix-Vector Inference over a verified PBW2BIN1 v4 tensor.
+// Uses `ternary_lut4_dot(row_packed, act_f64buf, cols, 1)` (zero weight*activation multiplies!).
+fn pbw_v4_tensor_matvec_native_lut4(tensor, act_f64buf, max_rows = nil) {
+    let rows = tensor.rows;
+    if max_rows != nil and to_int(max_rows) < rows { rows = to_int(max_rows); }
+    let cols = tensor.cols;
+    let r_slices = tensor.row_slices;
+    let r_scales = tensor.row_scales;
+    let y = [];
+    let r = 0;
+    while r < rows {
+        let dot = ternary_lut4_dot(r_slices[r], act_f64buf, cols, 1);
+        array_push(y, dot * r_scales[r]);
+        r = r + 1;
+    }
+    return y;
+}
+
+// Interpreted scalar `mul=0` PBW2BIN1 `mode=1` reference kernel (0->-1, 1->0, 2->+1, 3->0).
+// Used to prove bit-accurate parity and live AVX2/LUT4 speedup over interpreted execution.
+fn pbw_v4_tensor_matvec_scalar_ref(tensor, act_arr, max_rows = nil) {
+    let rows = tensor.rows;
+    if max_rows != nil and to_int(max_rows) < rows { rows = to_int(max_rows); }
+    let cols = tensor.cols;
+    let r_slices = tensor.row_slices;
+    let r_scales = tensor.row_scales;
+    let quads = num_floor(cols / 4);
+    let rem = cols - (quads * 4);
+    let y = [];
+    let r = 0;
+    while r < rows {
+        let rb = r_slices[r];
+        let acc = 0.0;
+        let q = 0;
+        while q < quads {
+            let b = bytes_get(rb, q);
+            let base = q * 4;
+            let c0 = b & 3;
+            let c1 = (b >> 2) & 3;
+            let c2 = (b >> 4) & 3;
+            let c3 = (b >> 6) & 3;
+            if c0 == 0 { acc = acc - act_arr[base]; }     else if c0 == 2 { acc = acc + act_arr[base]; }
+            if c1 == 0 { acc = acc - act_arr[base + 1]; } else if c1 == 2 { acc = acc + act_arr[base + 1]; }
+            if c2 == 0 { acc = acc - act_arr[base + 2]; } else if c2 == 2 { acc = acc + act_arr[base + 2]; }
+            if c3 == 0 { acc = acc - act_arr[base + 3]; } else if c3 == 2 { acc = acc + act_arr[base + 3]; }
+            q = q + 1;
+        }
+        if rem > 0 {
+            let b_tail = bytes_get(rb, quads);
+            let k = 0;
+            while k < rem {
+                let ck = (b_tail >> (k * 2)) & 3;
+                if ck == 0 { acc = acc - act_arr[quads * 4 + k]; }
+                else if ck == 2 { acc = acc + act_arr[quads * 4 + k]; }
+                k = k + 1;
+            }
+        }
+        array_push(y, acc * r_scales[r]);
+        r = r + 1;
+    }
+    return y;
+}
+
+// Per-group (g=64) exact scaled dot product using native `ternary_lut4_dot(..., 1)` on each 64-weight group.
+fn pbw_v4_group64_row_dot_native(tensor, row_idx, act_arr) {
+    let cols = tensor.cols;
+    let gsz  = tensor.group_size;
+    let rb   = tensor.row_slices[row_idx];
+    let sbuf = tensor.scale_buf;
+    let groups_per_row = num_floor((cols + gsz - 1) / gsz);
+    let gbytes = num_floor(gsz / 4);
+    let acc = 0.0;
+    let g = 0;
+    while g < groups_per_row {
+        let c_start = g * gsz;
+        let c_len = gsz;
+        if c_start + c_len > cols { c_len = cols - c_start; }
+        let b_start = g * gbytes;
+        let b_end = b_start + num_floor((c_len + 3) / 4);
+        let g_packed = bytes_slice(rb, b_start, b_end);
+        let g_act = slice(act_arr, c_start, c_start + c_len);
+        let g_scale = _read_f32_le(sbuf, ((row_idx * groups_per_row) + g) * 4);
+        let g_dot = ternary_lut4_dot(g_packed, g_act, c_len, 1);
+        acc = acc + (g_dot * g_scale);
+        g = g + 1;
+    }
+    return acc;
+}
+
+// Live benchmark comparing Native AVX2/LUT4 vs Interpreted Scalar `mul=0` on a verified tensor.
+fn benchmark_pbw_v4_tensor_lut4(tensor, bench_rows = 64, native_repeats = 50) {
+    let cols = tensor.cols;
+    let rows = if bench_rows < tensor.rows { bench_rows } else { tensor.rows };
+    let act_arr = [];
+    let i = 0;
+    while i < cols {
+        array_push(act_arr, ((num_mod(i * 17 + 5, 97) - 48) * 0.0625));
+        i = i + 1;
+    }
+    let act_buf = f64buf_from_array(act_arr);
+
+    // 1. Interpreted scalar reference
+    let ti0 = time_ms();
+    let y_ref = pbw_v4_tensor_matvec_scalar_ref(tensor, act_arr, rows);
+    let ti1 = time_ms();
+    let scalar_ms = ti1 - ti0;
+
+    // 2. Native AVX2/LUT4 repeated for accurate timing resolution
+    let reps = if native_repeats >= 1 { native_repeats } else { 1 };
+    let tn0 = time_ms();
+    let y_nat = [];
+    let rep = 0;
+    while rep < reps {
+        y_nat = pbw_v4_tensor_matvec_native_lut4(tensor, act_buf, rows);
+        rep = rep + 1;
+    }
+    let tn1 = time_ms();
+    let native_ms = (tn1 - tn0) / reps;
+
+    // 3. Bit-exactness parity across all evaluated rows
+    let max_abs_err = 0.0;
+    let r = 0;
+    while r < rows {
+        let diff = abs(y_nat[r] - y_ref[r]);
+        if diff > max_abs_err { max_abs_err = diff; }
+        r = r + 1;
+    }
+    let speedup_x = if native_ms > 0.00001 { scalar_ms / native_ms } else { 1000.0 };
+    let total_weights_per_call = rows * cols;
+    let gops_per_sec = if native_ms > 0.00001 { (total_weights_per_call / (native_ms / 1000.0)) / 1000000000.0 } else { 0.0 };
+
+    return map{
+        tensor_name: tensor.name,
+        rows_benchmarked: rows,
+        cols: cols,
+        weights_per_matvec: total_weights_per_call,
+        mul_ops: 0,
+        scalar_ms: num_round_dec(scalar_ms, 4),
+        native_lut4_ms: num_round_dec(native_ms, 5),
+        speedup_x: num_round_dec(speedup_x, 2),
+        effective_gops: num_round_dec(gops_per_sec, 4),
+        max_abs_err: max_abs_err,
+        parity_ok: max_abs_err < 1e-5,
+        y0_native: y_nat[0],
+        y0_scalar: y_ref[0]
+    };
+}
+
+// ============================================================================
+// PILLAR 2: 3-Tier EU-Safe Dec 24, 2026 License Gate (Hard Fail-Closed)
+// ============================================================================
+
+fn _norm_model_key(raw) {
+    let s = str_lower(str_trim(str(raw)));
+    let slash = str_index_of(s, "/");
+    if slash >= 0 and slash + 1 < len(s) {
+        s = str_slice(s, slash + 1, len(s));
+    }
+    return s;
+}
+
+let _LICENSE_CATALOG = [
+    // Tier-1: Verified Commercial & Distillation-Safe (EU-Safe, Dec 24, 2026)
+    map{ key: "deepseek-v4",     canonical: "DeepSeek-V4",     tier: LICENSE_TIER_1, action: ACTION_ALLOW,      license: "MIT",                     eu_safe: true,  distill_ok: true,  commercial_ok: true,  reason: "VERIFIED_TIER1_COMMERCIAL_AND_DISTILL_SAFE" },
+    map{ key: "glm-5",           canonical: "GLM-5",           tier: LICENSE_TIER_1, action: ACTION_ALLOW,      license: "MIT",                     eu_safe: true,  distill_ok: true,  commercial_ok: true,  reason: "VERIFIED_TIER1_MIT_LICENSE" },
+    map{ key: "gemma-4",         canonical: "Gemma-4",         tier: LICENSE_TIER_1, action: ACTION_ALLOW,      license: "Apache-2.0",              eu_safe: true,  distill_ok: true,  commercial_ok: true,  reason: "VERIFIED_TIER1_APACHE2" },
+    map{ key: "qwen3.8-27b",     canonical: "Qwen3.8-27B",     tier: LICENSE_TIER_1, action: ACTION_ALLOW,      license: "Apache-2.0",              eu_safe: true,  distill_ok: true,  commercial_ok: true,  reason: "VERIFIED_TIER1_APACHE2" },
+    map{ key: "qwen3-4b",        canonical: "Qwen3-4B",        tier: LICENSE_TIER_1, action: ACTION_ALLOW,      license: "Apache-2.0",              eu_safe: true,  distill_ok: true,  commercial_ok: true,  reason: "VERIFIED_TIER1_APACHE2" },
+    map{ key: "qwen2.5-vl-7b",   canonical: "Qwen2.5-VL-7B",   tier: LICENSE_TIER_1, action: ACTION_ALLOW,      license: "Apache-2.0",              eu_safe: true,  distill_ok: true,  commercial_ok: true,  reason: "VERIFIED_TIER1_APACHE2" },
+    map{ key: "qwen3-asr",       canonical: "Qwen3-ASR",       tier: LICENSE_TIER_1, action: ACTION_ALLOW,      license: "Apache-2.0",              eu_safe: true,  distill_ok: true,  commercial_ok: true,  reason: "VERIFIED_TIER1_APACHE2" },
+    map{ key: "qwen3-tts",       canonical: "Qwen3-TTS",       tier: LICENSE_TIER_1, action: ACTION_ALLOW,      license: "Apache-2.0",              eu_safe: true,  distill_ok: true,  commercial_ok: true,  reason: "VERIFIED_TIER1_APACHE2" },
+    map{ key: "kokoro-82m",      canonical: "Kokoro-82M",      tier: LICENSE_TIER_1, action: ACTION_ALLOW,      license: "Apache-2.0",              eu_safe: true,  distill_ok: true,  commercial_ok: true,  reason: "VERIFIED_TIER1_APACHE2" },
+    map{ key: "chatterbox",      canonical: "Chatterbox",      tier: LICENSE_TIER_1, action: ACTION_ALLOW,      license: "MIT",                     eu_safe: true,  distill_ok: true,  commercial_ok: true,  reason: "VERIFIED_TIER1_MIT" },
+    map{ key: "wan-2.2",         canonical: "Wan-2.2",         tier: LICENSE_TIER_1, action: ACTION_ALLOW,      license: "Apache-2.0",              eu_safe: true,  distill_ok: true,  commercial_ok: true,  reason: "VERIFIED_TIER1_APACHE2" },
+    map{ key: "parakeet-tdt",    canonical: "Parakeet-TDT",    tier: LICENSE_TIER_1, action: ACTION_ALLOW,      license: "CC-BY-4.0 / Apache-2.0",  eu_safe: true,  distill_ok: true,  commercial_ok: true,  reason: "VERIFIED_TIER1_COMMERCIAL_SAFE" },
+    map{ key: "nemotron",        canonical: "Nemotron",        tier: LICENSE_TIER_1, action: ACTION_ALLOW,      license: "NVIDIA-Open-Model-Comm",  eu_safe: true,  distill_ok: true,  commercial_ok: true,  reason: "VERIFIED_TIER1_COMMERCIAL_AND_DISTILL_SAFE" },
+    map{ key: "whisper-small",   canonical: "whisper-small",   tier: LICENSE_TIER_1, action: ACTION_ALLOW,      license: "Apache-2.0",              eu_safe: true,  distill_ok: true,  commercial_ok: true,  reason: "VERIFIED_TIER1_APACHE2" },
+    map{ key: "nooprism-sdw",    canonical: "NooPrism-SDW",    tier: LICENSE_TIER_1, action: ACTION_ALLOW,      license: "Apache-2.0",              eu_safe: true,  distill_ok: true,  commercial_ok: true,  reason: "VERIFIED_TIER1_SOVEREIGN_DISTILL_APACHE2" },
+
+    // Tier-2: Quarantined from Commercial Core & Core Distillation
+    map{ key: "kimi-k3.1-pro",   canonical: "Kimi-K3.1-Pro",   tier: LICENSE_TIER_2, action: ACTION_QUARANTINE, license: "Modified-MIT-MAU-Cap",    eu_safe: true,  distill_ok: false, commercial_ok: false, reason: "TIER2_MODIFIED_COMMERCIAL_CAP_QUARANTINED" },
+    map{ key: "kimi-k3",         canonical: "Kimi-K3.1-Pro",   tier: LICENSE_TIER_2, action: ACTION_QUARANTINE, license: "Modified-MIT-MAU-Cap",    eu_safe: true,  distill_ok: false, commercial_ok: false, reason: "TIER2_MODIFIED_COMMERCIAL_CAP_QUARANTINED" },
+    map{ key: "ltx-video",       canonical: "LTX-Video",       tier: LICENSE_TIER_2, action: ACTION_QUARANTINE, license: "LTX-Community-Rev-Cap",   eu_safe: true,  distill_ok: false, commercial_ok: false, reason: "TIER2_REVENUE_THRESHOLD_QUARANTINED" },
+    map{ key: "qwen3.8-max",     canonical: "Qwen3.8-Max",     tier: LICENSE_TIER_2, action: ACTION_QUARANTINE, license: "Proprietary-Restricted",  eu_safe: true,  distill_ok: false, commercial_ok: false, reason: "TIER2_NON_COMMERCIAL_CORE_QUARANTINED" },
+    map{ key: "qwen2.5-vl-72b",  canonical: "Qwen2.5-VL-72B",  tier: LICENSE_TIER_2, action: ACTION_QUARANTINE, license: "Qwen-License-100M-MAU",   eu_safe: true,  distill_ok: false, commercial_ok: false, reason: "TIER2_QWEN_100M_MAU_QUARANTINED" },
+
+    // Tier-3: Hard Block Fail-Closed (Distillation Prohibited or EU Geo-Excluded)
+    map{ key: "minicpm-o",       canonical: "MiniCPM-o",       tier: LICENSE_TIER_3, action: ACTION_HARD_BLOCK, license: "MiniCPM-Model-License",   eu_safe: true,  distill_ok: false, commercial_ok: false, reason: "DISTILLATION_PROHIBITED" },
+    map{ key: "llama-4-multimodal", canonical: "Llama-4-Multimodal", tier: LICENSE_TIER_3, action: ACTION_HARD_BLOCK, license: "Llama-4-Community-NoEU", eu_safe: false, distill_ok: false, commercial_ok: false, reason: "EU_GEO_EXCLUDED" },
+    map{ key: "llama-4",         canonical: "Llama-4-Multimodal", tier: LICENSE_TIER_3, action: ACTION_HARD_BLOCK, license: "Llama-4-Community-NoEU", eu_safe: false, distill_ok: false, commercial_ok: false, reason: "EU_GEO_EXCLUDED" },
+    map{ key: "hunyuanvideo",    canonical: "HunyuanVideo",    tier: LICENSE_TIER_3, action: ACTION_HARD_BLOCK, license: "Tencent-Hunyuan-NoEUUKKR", eu_safe: false, distill_ok: false, commercial_ok: false, reason: "EU_UK_KR_GEO_EXCLUDED" },
+    map{ key: "hunyuan-video",   canonical: "HunyuanVideo",    tier: LICENSE_TIER_3, action: ACTION_HARD_BLOCK, license: "Tencent-Hunyuan-NoEUUKKR", eu_safe: false, distill_ok: false, commercial_ok: false, reason: "EU_UK_KR_GEO_EXCLUDED" }
+];
+
+// Hard fail-closed 3-Tier EU-Safe Dec 24, 2026 License Gate.
+fn license_gate_evaluate(model_id) {
+    let norm = _norm_model_key(model_id);
+    if norm == "" {
+        return map{
+            model_id: str(model_id),
+            canonical_model: "UNKNOWN",
+            tier: LICENSE_TIER_3,
+            verdict: ACTION_HARD_BLOCK,
+            allowed: false,
+            quarantined: false,
+            hard_blocked: true,
+            eu_safe: false,
+            commercial_ok: false,
+            distill_ok: false,
+            license: "UNKNOWN",
+            reason: "EMPTY_MODEL_ID_FAIL_CLOSED"
+        };
+    }
+    // Check exact match first, then prefix/substring match (preferring longer specific keys)
+    let best = nil;
+    let best_len = 0;
+    let i = 0;
+    while i < len(_LICENSE_CATALOG) {
+        let entry = _LICENSE_CATALOG[i];
+        let k = entry.key;
+        if norm == k {
+            best = entry;
+            break;
+        }
+        if str_contains(norm, k) and len(k) > best_len {
+            best = entry;
+            best_len = len(k);
+        }
+        i = i + 1;
+    }
+    if best == nil {
+        return map{
+            model_id: str(model_id),
+            canonical_model: str(model_id),
+            tier: LICENSE_TIER_3,
+            verdict: ACTION_HARD_BLOCK,
+            allowed: false,
+            quarantined: false,
+            hard_blocked: true,
+            eu_safe: false,
+            commercial_ok: false,
+            distill_ok: false,
+            license: "UNVERIFIED",
+            reason: "UNVERIFIED_MODEL_LICENSE_FAIL_CLOSED"
+        };
+    }
+    let is_allow = (best.action == ACTION_ALLOW);
+    let is_quar  = (best.action == ACTION_QUARANTINE);
+    let is_block = (best.action == ACTION_HARD_BLOCK);
+    return map{
+        model_id: str(model_id),
+        canonical_model: best.canonical,
+        tier: best.tier,
+        verdict: best.action,
+        allowed: is_allow,
+        quarantined: is_quar,
+        hard_blocked: is_block,
+        eu_safe: best.eu_safe,
+        commercial_ok: best.commercial_ok,
+        distill_ok: best.distill_ok,
+        license: best.license,
+        reason: best.reason
+    };
+}
+
+// ============================================================================
+// PILLAR 3 & 4: Multi-Checkpoint Smart Domain Router + CaMeL IFC + Risk Cage
+// ============================================================================
+
+fn _default_specialist_registry() {
+    let reg = map{};
+    reg["v8.9"] = map{
+        checkpoint_id: "v8.9",
+        model_id: "NooPrism-SDW-v8.9-4Proj-Qwen3-4B",
+        license_key: "Qwen3-4B",
+        modality: "text",
+        domains: ["general", "mmlu", "greek", "code"],
+        arch_tag: "S12_NOOPRISM_V89_4PROJ_TITANS_OMNI8_36OF36L",
+        metrics: map{ eval40_pass: 31, eval40_total: 40, mmlu: "10/10", greek: "8/10", code: "8/10", gsm8k: "5/10", unseen_kl: 0.6983 },
+        mul_zero: true,
+        upgrade_ready: "v8.10",
+        verified_bundle: nil
+    };
+    reg["v8.8"] = map{
+        checkpoint_id: "v8.8",
+        model_id: "NooPrism-SDW-v8.8-Titans-Qwen3-4B",
+        license_key: "Qwen3-4B",
+        modality: "text",
+        domains: ["unseen_lm", "reasoning", "high_precision"],
+        arch_tag: "S11_NOOPRISM_V88_TITANS_OMNI8_36OF36L",
+        metrics: map{ unseen_top1_pct: 69.21, val_top1_pct: 71.17 },
+        mul_zero: true,
+        upgrade_ready: "v8.10",
+        verified_bundle: nil
+    };
+    reg["v8.4"] = map{
+        checkpoint_id: "v8.4",
+        model_id: "NooPrism-SDW-v8.4-Math-Qwen3-4B",
+        license_key: "Qwen3-4B",
+        modality: "text",
+        domains: ["gsm8k", "hard_math", "math"],
+        arch_tag: "S9_NOOPRISM_V84_819K_36OF36L",
+        metrics: map{ gsm8k: "8/10" },
+        mul_zero: true,
+        upgrade_ready: "v8.10",
+        verified_bundle: nil
+    };
+    reg["whisper-small"] = map{
+        checkpoint_id: "whisper-small",
+        model_id: "openai/whisper-small",
+        license_key: "whisper-small",
+        modality: "audio_asr",
+        domains: ["speech", "audio", "asr"],
+        arch_tag: "S12_MULTIMODAL_TIER1_MUL0_PBW4",
+        metrics: map{ decoder_snr_gain_db: 3.929, decoder_cos: 0.752313, encoder_cos: 0.820363 },
+        mul_zero: true,
+        verified_bundle: nil
+    };
+    reg["qwen2.5-vl-7b"] = map{
+        checkpoint_id: "qwen2.5-vl-7b",
+        model_id: "Qwen/Qwen2.5-VL-7B",
+        license_key: "Qwen2.5-VL-7B",
+        modality: "vision_ocr",
+        domains: ["vision", "ocr", "vlm"],
+        arch_tag: "S13_QWEN25_VL_7B_MUL0_PBW4",
+        metrics: map{ license: "Apache-2.0", mul_zero: true },
+        mul_zero: true,
+        verified_bundle: nil
+    };
+    reg["kokoro-82m"] = map{
+        checkpoint_id: "kokoro-82m",
+        model_id: "hexgrad/Kokoro-82M",
+        license_key: "Kokoro-82M",
+        modality: "tts_voice",
+        domains: ["tts", "voice", "speech_synthesis"],
+        arch_tag: "S13_KOKORO_82M_MUL0_PBW4",
+        metrics: map{ license: "Apache-2.0", mul_zero: true },
+        mul_zero: true,
+        verified_bundle: nil
+    };
+    return reg;
+}
+
+// Create a unified Sovereign Multi-Checkpoint LUT4 Router with integrated CaMeL 6-Sink IFC,
+// Sovereign Agentic Risk Cage, 3-Tier EU-Safe License Gate, and Offline Ed25519 Trust Roots.
+fn noomesh_router_create(config = nil) {
+    let cfg = if is_map(config) { config } else { map{} };
+    let camel_policy = map_get(cfg, "camel_policy", map{
+        allowed_net_domains: ["localhost", "127.0.0.1"],
+        allowed_fs_roots: ["workspace/", "scratch/"]
+    });
+    let risk_cfg = map_get(cfg, "risk_cage_config", map{
+        sqlite_path: ":memory:",
+        mode: RISK.MODE_LIVE,
+        daily_budget: 100.0,
+        max_action_cost: 20.0,
+        max_daily_drawdown_pct: 25.0,
+        max_daily_actions: 50,
+        allowed_actions: ["route_infer", "verify_weights", "run_local_test", "weight_commit", "mcp_mutate"],
+        allowed_targets: ["local_lut4_engine", "sandbox_node", "checkpoint_store"],
+        live_confirmation_actions: ["weight_commit", "mcp_mutate"]
+    });
+    let pinned_keys = map_get(cfg, "pinned_keys_map", map{});
+    return map{
+        version: NOOMESH_ROUTER_VERSION,
+        checkpoints: _default_specialist_registry(),
+        pinned_keys_map: pinned_keys,
+        min_quorum: to_int(map_get(cfg, "min_quorum", 1)),
+        camel: CAMEL.camel_create_engine(camel_policy),
+        risk_cage: RISK.risk_cage_create(risk_cfg),
+        routed_count: 0,
+        blocked_license_count: 0,
+        blocked_camel_count: 0,
+        blocked_risk_count: 0
+    };
+}
+
+fn noomesh_router_close(router) {
+    if is_map(router) and map_has(router, "risk_cage") {
+        RISK.risk_cage_close(router.risk_cage);
+    }
+    return true;
+}
+
+// Register or upgrade a specialist checkpoint (e.g., hot-promoting `v8.10`) ONLY if it passes
+// the 3-Tier EU-Safe License Gate!
+fn router_register_checkpoint(router, checkpoint_id, spec) {
+    let lic_key = str(map_get(spec, "license_key", map_get(spec, "model_id", "")));
+    let lic = license_gate_evaluate(lic_key);
+    if not lic.allowed {
+        router.blocked_license_count = router.blocked_license_count + 1;
+        return map{
+            ok: false,
+            stage_blocked: "LICENSE_GATE",
+            license: lic,
+            reason: "Checkpoint '" + str(checkpoint_id) + "' rejected by 3-Tier EU-Safe License Gate: " + lic.verdict + " (" + lic.reason + ")"
+        };
+    }
+    router.checkpoints[str(checkpoint_id)] = spec;
+    return map{ ok: true, checkpoint_id: str(checkpoint_id), license: lic };
+}
+
+// Mount & cryptographically verify a real PBW2BIN1 v4 checkpoint binary against offline pinned
+// Ed25519 keys, 256 KiB chunk Merkle root, per-tensor SHA-256 leaves, and `0b11 == 0`.
+fn router_mount_verified_pbw_v4(router, checkpoint_id, raw_bytes, signed_manifest, expected_pins = nil) {
+    let cid = str(checkpoint_id);
+    if not map_has(router.checkpoints, cid) {
+        return map{ ok: false, reason: "unknown checkpoint_id: " + cid };
+    }
+    let cp = router.checkpoints[cid];
+    let lic = license_gate_evaluate(cp.license_key);
+    if not lic.allowed {
+        router.blocked_license_count = router.blocked_license_count + 1;
+        return map{ ok: false, stage_blocked: "LICENSE_GATE", reason: "license gate denied: " + lic.reason };
+    }
+    let ver = verify_pbw_v4_ed25519_offline(raw_bytes, signed_manifest, router.pinned_keys_map, router.min_quorum);
+    if not ver.ok {
+        return map{ ok: false, stage_blocked: "ED25519_SUPPLY_CHAIN", reason: ver.reason };
+    }
+    if is_map(expected_pins) {
+        let exp_sha = str(map_get(expected_pins, "expected_sha256", ""));
+        if exp_sha != "" and not ct_eq(ver.file_sha256, exp_sha) {
+            return map{ ok: false, stage_blocked: "PIN_MISMATCH", reason: "file_sha256 pin mismatch" };
+        }
+        let exp_tm = str(map_get(expected_pins, "expected_tensor_merkle", ""));
+        if exp_tm != "" and not ct_eq(ver.tensor_merkle_root, exp_tm) {
+            return map{ ok: false, stage_blocked: "PIN_MISMATCH", reason: "tensor_merkle_root pin mismatch" };
+        }
+    }
+    cp["verified_bundle"] = ver;
+    return map{
+        ok: true,
+        checkpoint_id: cid,
+        arch_tag: ver.arch_tag,
+        file_sha256: ver.file_sha256,
+        chunk_merkle_root: ver.chunk_merkle_root,
+        tensor_merkle_root: ver.tensor_merkle_root,
+        tensors_count: ver.tensors_count,
+        total_params: ver.total_params,
+        valid_signers: ver.valid_signers
+    };
+}
+
+fn _any_keyword(low_text, keywords) {
+    let i = 0;
+    while i < len(keywords) {
+        if str_contains(low_text, keywords[i]) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Deterministic Multi-Checkpoint Smart Domain Router.
+fn router_select_checkpoint(router, request) {
+    let req = if is_map(request) { request } else { map{ query: str(request) } };
+    let modality = str_lower(str_trim(str(map_get(req, "modality", ""))));
+    let domain   = str_lower(str_trim(str(map_get(req, "domain", ""))));
+    let query    = str_lower(str(map_get(req, "query", "")));
+    let requested_model = str_trim(str(map_get(req, "requested_model", "")));
+
+    // If caller explicitly requests a specific upstream model, run 3-Tier EU-Safe License Gate first!
+    if requested_model != "" {
+        let req_lic = license_gate_evaluate(requested_model);
+        if not req_lic.allowed {
+            router.blocked_license_count = router.blocked_license_count + 1;
+            return map{
+                ok: false,
+                stage_blocked: "LICENSE_GATE",
+                license: req_lic,
+                reason: "Requested model '" + requested_model + "' blocked by 3-Tier EU-Safe License Gate: " + req_lic.verdict + " (" + req_lic.reason + ")"
+            };
+        }
+    }
+
+    let selected_id = "v8.9";
+    let route_reason = "default_general_mmlu_greek_code_champion";
+
+    // 1. Speech / Audio ASR -> whisper-small
+    if modality == "audio" or modality == "audio_asr" or modality == "asr" or modality == "speech"
+       or domain == "asr" or domain == "speech" or domain == "audio"
+       or _any_keyword(query, ["whisper", "transcribe", "audio asr", "speech recognition", "απομαγνητοφώνηση"]) {
+        selected_id = "whisper-small";
+        route_reason = "speech_audio_asr_specialist";
+    }
+    // 2. Vision-Language / OCR -> Qwen2.5-VL-7B
+    elif modality == "vision" or modality == "vision_ocr" or modality == "ocr" or modality == "vlm"
+       or domain == "vision" or domain == "ocr" or domain == "vlm"
+       or _any_keyword(query, ["ocr", "screenshot", "extract text from image", "vision-language", "diagram", "εικόνα"]) {
+        selected_id = "qwen2.5-vl-7b";
+        route_reason = "vision_language_ocr_specialist";
+    }
+    // 3. TTS Voice Output -> Kokoro-82M
+    elif modality == "tts" or modality == "tts_voice" or modality == "voice"
+       or domain == "tts" or domain == "voice"
+       or _any_keyword(query, ["text-to-speech", "tts", "read aloud", "synthesize voice", "kokoro", "εκφώνηση"]) {
+        selected_id = "kokoro-82m";
+        route_reason = "tts_voice_output_specialist";
+    }
+    // 4. Hard GSM8K Math -> v8.10 (if promoted) else v8.4
+    elif domain == "gsm8k" or domain == "hard_math" or domain == "math"
+       or _any_keyword(query, ["gsm8k", "word problem", "solve equation", "integral", "polynomial", "μαθηματικά", "εξίσωση"]) {
+        if map_has(router.checkpoints, "v8.10") {
+            selected_id = "v8.10";
+            route_reason = "hard_gsm8k_math_upgraded_v810";
+        } else {
+            selected_id = "v8.4";
+            route_reason = "hard_gsm8k_math_specialist_8of10";
+        }
+    }
+    // 5. High-Precision Unseen LM / Reasoning -> v8.8
+    elif domain == "unseen_lm" or domain == "reasoning" or domain == "high_precision"
+       or _any_keyword(query, ["unseen lm", "perplexity", "high-precision reasoning", "formal syllogism", "deduce", "συλλογισμός"]) {
+        selected_id = "v8.8";
+        route_reason = "high_precision_unseen_lm_69_21pct_top1";
+    }
+    // 6. General / MMLU / Greek / Code -> v8.10 (if promoted) else v8.9
+    else {
+        if map_has(router.checkpoints, "v8.10") {
+            selected_id = "v8.10";
+            route_reason = "general_mmlu_greek_code_upgraded_v810";
+        } else {
+            selected_id = "v8.9";
+            route_reason = "general_mmlu_greek_code_champion_31of40";
+        }
+    }
+
+    let cp = router.checkpoints[selected_id];
+    let lic = license_gate_evaluate(cp.license_key);
+    if not lic.allowed {
+        router.blocked_license_count = router.blocked_license_count + 1;
+        return map{
+            ok: false,
+            stage_blocked: "LICENSE_GATE",
+            checkpoint_id: selected_id,
+            license: lic,
+            reason: "Selected checkpoint blocked by 3-Tier EU-Safe License Gate: " + lic.reason
+        };
+    }
+
+    router.routed_count = router.routed_count + 1;
+    return map{
+        ok: true,
+        checkpoint_id: selected_id,
+        model_id: cp.model_id,
+        modality: cp.modality,
+        arch_tag: cp.arch_tag,
+        route_reason: route_reason,
+        metrics: cp.metrics,
+        license: lic,
+        mul_zero: cp.mul_zero,
+        has_verified_bundle: cp.verified_bundle != nil
+    };
+}
+
+// Unified Fail-Closed Agentic Tool-Call Guard:
+//   Stage 1: 3-Tier EU-Safe License Gate (if model_id specified)
+//   Stage 2: CaMeL 6-Sink IFC Taint / Control-Flow / Prompt-Injection / Secret Guard
+//   Stage 3: Sovereign Agentic Risk Cage (Whitelist, Anti-Bypass, Budget/Drawdown, Kill-Switch, Live HMAC)
+fn router_authorize_agentic_tool_call(router, tool_req) {
+    let model_id = str(map_get(tool_req, "model_id", ""));
+    let lic_dec = nil;
+    if model_id != "" {
+        lic_dec = license_gate_evaluate(model_id);
+        if not lic_dec.allowed {
+            router.blocked_license_count = router.blocked_license_count + 1;
+            return map{
+                allowed: false,
+                stage_blocked: "LICENSE_GATE",
+                reason: "License gate blocked model '" + model_id + "': " + lic_dec.verdict + " (" + lic_dec.reason + ")",
+                license_decision: lic_dec,
+                camel_decision: nil,
+                risk_decision: nil
+            };
+        }
+    }
+
+    // Stage 2: CaMeL 6-Sink IFC check
+    let sink = str(map_get(tool_req, "sink", ""));
+    let ctrl = map_get(tool_req, "control_token", nil);
+    let args = map_get(tool_req, "args_map", map{});
+    let recip = map_get(tool_req, "recipient", nil);
+    let camel_dec = CAMEL.camel_authorize_sink(router.camel, sink, ctrl, args, recip);
+    if not camel_dec.allowed {
+        router.blocked_camel_count = router.blocked_camel_count + 1;
+        return map{
+            allowed: false,
+            stage_blocked: "CAMEL_IFC",
+            reason: camel_dec.reason,
+            license_decision: lic_dec,
+            camel_decision: camel_dec,
+            risk_decision: nil
+        };
+    }
+
+    // Stage 3: Sovereign Agentic Risk Cage deterministic budget/drawdown/kill-switch check
+    let proposal = map_get(tool_req, "risk_proposal", nil);
+    let risk_dec = RISK.risk_cage_submit_action(router.risk_cage, proposal);
+    if not risk_dec.allowed {
+        router.blocked_risk_count = router.blocked_risk_count + 1;
+        return map{
+            allowed: false,
+            stage_blocked: "RISK_CAGE",
+            reason: risk_dec.reason,
+            rule: risk_dec.rule,
+            license_decision: lic_dec,
+            camel_decision: camel_dec,
+            risk_decision: risk_dec
+        };
+    }
+
+    let combined_hash = sha256(str(camel_dec.audit_hash) + "|" + str(risk_dec.decision_hash));
+    return map{
+        allowed: true,
+        stage_blocked: "NONE",
+        reason: "Authorized by License Gate + CaMeL 6-Sink IFC + Sovereign Risk Cage",
+        decision_hash: combined_hash,
+        license_decision: lic_dec,
+        camel_decision: camel_dec,
+        risk_decision: risk_dec
+    };
+}
+
+// Run live native `ternary_lut4_dot` inference on a mounted & Ed25519-verified checkpoint!
+fn router_infer_mounted_checkpoint(router, checkpoint_id, act_arr, tensor_idx = 0, max_rows = 32) {
+    let cid = str(checkpoint_id);
+    if not map_has(router.checkpoints, cid) {
+        return map{ ok: false, reason: "unknown checkpoint_id: " + cid };
+    }
+    let cp = router.checkpoints[cid];
+    if cp.verified_bundle == nil {
+        return map{ ok: false, reason: "checkpoint '" + cid + "' has no Ed25519-verified PBW2BIN1 v4 bundle mounted" };
+    }
+    let tensors = cp.verified_bundle.parsed.tensors;
+    if tensor_idx < 0 or tensor_idx >= len(tensors) {
+        return map{ ok: false, reason: "tensor_idx out of bounds" };
+    }
+    let tensor = tensors[tensor_idx];
+    if len(act_arr) < tensor.cols {
+        return map{ ok: false, reason: "activation length < tensor.cols (" + str(len(act_arr)) + " < " + str(tensor.cols) + ")" };
+    }
+    let act_buf = f64buf_from_array(act_arr);
+    let t0 = time_ms();
+    let y = pbw_v4_tensor_matvec_native_lut4(tensor, act_buf, max_rows);
+    let elapsed_ms = time_ms() - t0;
+    return map{
+        ok: true,
+        checkpoint_id: cid,
+        tensor_name: tensor.name,
+        rows_executed: len(y),
+        cols: tensor.cols,
+        mul_ops: 0,
+        elapsed_ms: elapsed_ms,
+        outputs: y,
+        ed25519_verified: cp.verified_bundle.ed25519_verified,
+        file_sha256: cp.verified_bundle.file_sha256
+    };
+}
+
+export NOOMESH_ROUTER_VERSION, PBW2_MAGIC, PBW2_FORMAT_VERSION, PBW2_CHUNK_SIZE_256K, PBW2_ENVELOPE_SCHEMA;
+export LICENSE_TIER_1, LICENSE_TIER_2, LICENSE_TIER_3, ACTION_ALLOW, ACTION_QUARANTINE, ACTION_HARD_BLOCK;
+export compute_pbw_v4_chunk_merkle, parse_and_verify_pbw_v4, sign_pbw_v4_offline, verify_pbw_v4_ed25519_offline;
+export pack_synthetic_pbw_v4, pbw_v4_tensor_matvec_native_lut4, pbw_v4_tensor_matvec_scalar_ref;
+export pbw_v4_group64_row_dot_native, benchmark_pbw_v4_tensor_lut4;
+export license_gate_evaluate, noomesh_router_create, noomesh_router_close;
+export router_register_checkpoint, router_mount_verified_pbw_v4, router_select_checkpoint;
+export router_authorize_agentic_tool_call, router_infer_mounted_checkpoint;
