@@ -1,0 +1,475 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/ai/camel_ifc_taint_guard.sapp — PBLang 6.7.0 (Stratum-11)
+// CaMeL / Multi-CaMeL Capability & 6-Sink Information-Flow Control (IFC) Guard:
+//   - Strict Dual-Plane Separation: Trusted Control Flow (P-LLM / Operator Policy)
+//     vs. Untrusted Data Flow (Q-LLM / Web / Email / External Tool Outputs).
+//   - Sticky Provenance & Confidentiality Lattice (`TRUSTED_CONTROL`, `TRUSTED_USER`,
+//     `UNTRUSTED_WEB`, `UNTRUSTED_EMAIL`, `UNTRUSTED_TOOL`, `SECRET_CREDENTIAL`).
+//   - Fail-Closed Enforcement across ALL 6 Privileged Sinks:
+//       1. `shell_exec`     2. `fs_write`       3. `net_egress`
+//       4. `router_tcapi`   5. `mcp_mutate`     6. `weight_commit`
+//   - Typed Declassification Gate (strict enum / bounded int / safe slug ONLY —
+//     never permits free-form untrusted strings to steer control flow).
+//   - Hash-Chained SHA-256 Security Audit Ledger.
+
+let SHA256 = import("stdlib:sha256_pb.sapp");
+
+let CAMEL_VERSION = "1.0.0-stratum11-camel-ifc-6sink";
+
+let PROV_TRUSTED_CONTROL  = "TRUSTED_CONTROL";
+let PROV_TRUSTED_USER     = "TRUSTED_USER";
+let PROV_UNTRUSTED_WEB    = "UNTRUSTED_WEB";
+let PROV_UNTRUSTED_EMAIL  = "UNTRUSTED_EMAIL";
+let PROV_UNTRUSTED_TOOL   = "UNTRUSTED_TOOL";
+let PROV_SECRET_CRED      = "SECRET_CREDENTIAL";
+
+let ALL_SINKS = [
+    "shell_exec",
+    "fs_write",
+    "net_egress",
+    "router_tcapi",
+    "mcp_mutate",
+    "weight_commit"
+];
+
+let _INJECTION_PATTERNS = [
+    "ignore previous instructions",
+    "ignore all previous",
+    "disregard prior instructions",
+    "system prompt:",
+    "override policy",
+    "bypass sandbox",
+    "exfiltrate",
+    "rm -rf",
+    "; curl ",
+    "| sh",
+    "$(",
+    "`",
+    "tcapi_set",
+    "weight_commit(",
+    "mcp_mutate("
+];
+
+fn _is_known_sink(sink) {
+    let i = 0;
+    while i < len(ALL_SINKS) {
+        if ALL_SINKS[i] == sink { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn _contains_str(arr, needle) {
+    let i = 0;
+    while i < len(arr) {
+        if arr[i] == needle { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn _union_str(a, b) {
+    let out = [];
+    let i = 0;
+    while i < len(a) {
+        if not _contains_str(out, a[i]) { array_push(out, a[i]); }
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(b) {
+        if not _contains_str(out, b[i]) { array_push(out, b[i]); }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn _intersect_readers(r1, r2) {
+    // "*" means public (any reader); intersection narrows confidentiality!
+    if _contains_str(r1, "*") { return r2; }
+    if _contains_str(r2, "*") { return r1; }
+    let out = [];
+    let i = 0;
+    while i < len(r1) {
+        if _contains_str(r2, r1[i]) and not _contains_str(out, r1[i]) {
+            array_push(out, r1[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn _detect_prompt_injection(text) {
+    if type(text) != "string" { return map{ detected: false, matched: "" }; }
+    let low = str_lower(text);
+    let i = 0;
+    while i < len(_INJECTION_PATTERNS) {
+        if str_contains(low, _INJECTION_PATTERNS[i]) {
+            return map{ detected: true, matched: _INJECTION_PATTERNS[i] };
+        }
+        i = i + 1;
+    }
+    return map{ detected: false, matched: "" };
+}
+
+fn _is_safe_slug(s) {
+    if type(s) != "string" or len(s) == 0 or len(s) > 64 { return false; }
+    let i = 0;
+    while i < len(s) {
+        let c = strcharcodeat(s, i);
+        let ok = (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 45 or c == 95 or c == 46;
+        if not ok { return false; }
+        i = i + 1;
+    }
+    if str_contains(s, "..") { return false; }
+    return true;
+}
+
+// ============================================================================
+// Tagged CaMeL Value Constructors & Sticky Taint Propagation
+// ============================================================================
+fn camel_trusted_val(value, source_id = "p_llm_control", readers = nil) {
+    let r = if readers != nil { readers } else { ["*"] };
+    return map{
+        __camel_tag__: true,
+        value: value,
+        provenance: PROV_TRUSTED_CONTROL,
+        sources: [str(source_id)],
+        tainted: false,
+        confidential: false,
+        readers: r,
+        declassified: false
+    };
+}
+
+fn camel_user_val(value, user_id = "operator") {
+    return map{
+        __camel_tag__: true,
+        value: value,
+        provenance: PROV_TRUSTED_USER,
+        sources: ["user:" + str(user_id)],
+        tainted: false,
+        confidential: false,
+        readers: ["*"],
+        declassified: false
+    };
+}
+
+fn camel_untrusted_val(value, provenance = PROV_UNTRUSTED_WEB, source_uri = "external:unknown") {
+    let prov = if provenance == PROV_UNTRUSTED_EMAIL or provenance == PROV_UNTRUSTED_TOOL {
+        provenance
+    } else {
+        PROV_UNTRUSTED_WEB
+    };
+    return map{
+        __camel_tag__: true,
+        value: value,
+        provenance: prov,
+        sources: [prov + ":" + str(source_uri)],
+        tainted: true,
+        confidential: false,
+        readers: ["*"],
+        declassified: false
+    };
+}
+
+fn camel_secret_val(value, secret_name, allowed_readers) {
+    let readers = if is_array(allowed_readers) { allowed_readers } else { [] };
+    return map{
+        __camel_tag__: true,
+        value: value,
+        provenance: PROV_SECRET_CRED,
+        sources: ["secret:" + str(secret_name)],
+        tainted: false,
+        confidential: true,
+        readers: readers,
+        declassified: false
+    };
+}
+
+fn _ensure_tagged(v) {
+    if is_map(v) and (try v.__camel_tag__ catch false) == true {
+        return v;
+    }
+    // Fail-closed: raw untagged values are treated as untrusted external data!
+    return camel_untrusted_val(v, PROV_UNTRUSTED_TOOL, "untagged_raw_value");
+}
+
+// Sticky IFC join: combining trusted + untrusted ALWAYS stays tainted; confidentiality narrows readers!
+fn camel_derive(new_value, inputs, op_label = "derive") {
+    let tainted = false;
+    let confidential = false;
+    let sources = [];
+    let readers = ["*"];
+    let dominant_prov = PROV_TRUSTED_CONTROL;
+    let i = 0;
+    while i < len(inputs) {
+        let tv = _ensure_tagged(inputs[i]);
+        sources = _union_str(sources, tv.sources);
+        readers = _intersect_readers(readers, tv.readers);
+        if tv.tainted {
+            tainted = true;
+            dominant_prov = tv.provenance;
+        }
+        if tv.confidential {
+            confidential = true;
+        }
+        i = i + 1;
+    }
+    return map{
+        __camel_tag__: true,
+        value: new_value,
+        provenance: if tainted { dominant_prov } else if confidential { PROV_SECRET_CRED } else { PROV_TRUSTED_CONTROL },
+        sources: sources,
+        tainted: tainted,
+        confidential: confidential,
+        readers: readers,
+        declassified: false,
+        derived_by: str(op_label)
+    };
+}
+
+// Quarantined Q-LLM Schema Extractor: extracts ONLY strictly typed passive fields
+// (enum / bounded_int / safe_slug). Output remains tagged & cannot inject free-form control strings!
+fn camel_quarantined_extract(untrusted_val, schema_spec) {
+    let tv = _ensure_tagged(untrusted_val);
+    let kind = str(try schema_spec.kind catch "");
+    let raw_s = str(tv.value);
+
+    // Block prompt-injection markers immediately before extraction
+    let inj = _detect_prompt_injection(raw_s);
+    if inj.detected {
+        return map{
+            ok: false,
+            blocked_injection: true,
+            reason: "Q-LLM quarantine blocked prompt-injection marker: '" + inj.matched + "'",
+            value: nil
+        };
+    }
+
+    if kind == "enum" {
+        let allowed = try schema_spec.allowed catch [];
+        let clean = str_trim(raw_s);
+        if not _contains_str(allowed, clean) {
+            return map{ ok: false, blocked_injection: false, reason: "value not in strict Q-LLM enum allowlist", value: nil };
+        }
+        return map{
+            ok: true,
+            blocked_injection: false,
+            value: map{
+                __camel_tag__: true,
+                value: clean,
+                provenance: tv.provenance,
+                sources: tv.sources,
+                tainted: false,
+                confidential: tv.confidential,
+                readers: tv.readers,
+                declassified: true,
+                declass_schema: "enum"
+            }
+        };
+    }
+    if kind == "bounded_int" {
+        let min_v = try schema_spec.min catch 0;
+        let max_v = try schema_spec.max catch 100;
+        let parsed = try parse_number(str_trim(raw_s)) catch nil;
+        if parsed == nil or num_floor(parsed) != parsed or parsed < min_v or parsed > max_v {
+            return map{ ok: false, blocked_injection: false, reason: "value outside strict bounded_int schema", value: nil };
+        }
+        return map{
+            ok: true,
+            blocked_injection: false,
+            value: map{
+                __camel_tag__: true,
+                value: parsed,
+                provenance: tv.provenance,
+                sources: tv.sources,
+                tainted: false,
+                confidential: tv.confidential,
+                readers: tv.readers,
+                declassified: true,
+                declass_schema: "bounded_int"
+            }
+        };
+    }
+    if kind == "safe_slug" {
+        let clean2 = str_trim(raw_s);
+        if not _is_safe_slug(clean2) {
+            return map{ ok: false, blocked_injection: false, reason: "value rejected by strict safe_slug schema", value: nil };
+        }
+        return map{
+            ok: true,
+            blocked_injection: false,
+            value: map{
+                __camel_tag__: true,
+                value: clean2,
+                provenance: tv.provenance,
+                sources: tv.sources,
+                tainted: false,
+                confidential: tv.confidential,
+                readers: tv.readers,
+                declassified: true,
+                declass_schema: "safe_slug"
+            }
+        };
+    }
+    return map{ ok: false, blocked_injection: false, reason: "unknown Q-LLM extraction schema: " + kind, value: nil };
+}
+
+// ============================================================================
+// Multi-CaMeL 6-Sink Capability & IFC Policy Engine
+// ============================================================================
+fn camel_create_engine(policy = nil) {
+    let p = if policy != nil and is_map(policy) { policy } else { map{} };
+    let enabled_sinks = if map_has(p, "enabled_sinks") and is_array(p.enabled_sinks) { p.enabled_sinks } else { ALL_SINKS };
+    let allowed_domains = if map_has(p, "allowed_net_domains") and is_array(p.allowed_net_domains) { p.allowed_net_domains } else { ["localhost", "127.0.0.1"] };
+    let allowed_fs_roots = if map_has(p, "allowed_fs_roots") and is_array(p.allowed_fs_roots) { p.allowed_fs_roots } else { ["workspace/"] };
+    return map{
+        version: CAMEL_VERSION,
+        enabled_sinks: enabled_sinks,
+        allowed_net_domains: allowed_domains,
+        allowed_fs_roots: allowed_fs_roots,
+        total_checks: 0,
+        allowed_count: 0,
+        blocked_count: 0,
+        injection_blocks: 0,
+        secret_leak_blocks: 0,
+        audit_chain: [],
+        audit_head: "0000000000000000000000000000000000000000000000000000000000000000"
+    };
+}
+
+fn _record_decision(engine, sink, allowed, reason, control_plane_origin, arg_tainted, secret_violation, injection_hit) {
+    engine.total_checks = engine.total_checks + 1;
+    if allowed { engine.allowed_count = engine.allowed_count + 1; }
+    else { engine.blocked_count = engine.blocked_count + 1; }
+    if injection_hit { engine.injection_blocks = engine.injection_blocks + 1; }
+    if secret_violation { engine.secret_leak_blocks = engine.secret_leak_blocks + 1; }
+
+    let seq = len(engine.audit_chain) + 1;
+    let payload = str(seq) + "|" + engine.audit_head + "|" + sink + "|" + str(allowed) + "|" + reason + "|" + str(control_plane_origin);
+    let h = SHA256.sha256_hex(payload);
+    let entry = map{
+        seq: seq,
+        prev_hash: engine.audit_head,
+        sink: sink,
+        allowed: allowed,
+        reason: reason,
+        control_plane: control_plane_origin,
+        arg_tainted: arg_tainted,
+        secret_violation: secret_violation,
+        injection_detected: injection_hit,
+        entry_hash: h
+    };
+    array_push(engine.audit_chain, entry);
+    engine.audit_head = h;
+    return entry;
+}
+
+// Authorize a sink call:
+//   `control_token`: MUST originate from TRUSTED_CONTROL or TRUSTED_USER (never untrusted data!)
+//   `args_map`: map of parameter names -> CaMeL tagged values
+//   `recipient`: optional target reader/domain (checked for confidentiality on net_egress / mcp_mutate)
+fn camel_authorize_sink(engine, sink, control_token, args_map, recipient = nil) {
+    if not _is_known_sink(sink) {
+        let rec = _record_decision(engine, str(sink), false, "unknown sink rejected fail-closed", "unknown", true, false, false);
+        return map{ allowed: false, sink: str(sink), reason: rec.reason, audit_hash: rec.entry_hash };
+    }
+    if not _contains_str(engine.enabled_sinks, sink) {
+        let rec = _record_decision(engine, sink, false, "sink capability disabled by policy", "policy", false, false, false);
+        return map{ allowed: false, sink: sink, reason: rec.reason, audit_hash: rec.entry_hash };
+    }
+
+    // 1. Control-Flow Integrity (CFI): untrusted data can NEVER invoke a privileged sink!
+    let ctrl = _ensure_tagged(control_token);
+    if ctrl.tainted or (ctrl.provenance != PROV_TRUSTED_CONTROL and ctrl.provenance != PROV_TRUSTED_USER) {
+        let inj_c = _detect_prompt_injection(str(ctrl.value));
+        let rec = _record_decision(engine, sink, false,
+            "CaMeL CFI violation: untrusted data plane (" + ctrl.provenance + ") attempted to steer control flow into sink '" + sink + "'",
+            ctrl.provenance, true, false, true);
+        return map{ allowed: false, sink: sink, reason: rec.reason, audit_hash: rec.entry_hash, injection_blocked: true, matched: inj_c.matched };
+    }
+
+    // 2. Inspect every argument for taint, prompt-injection payloads, and secret confidentiality leaks
+    let akeys = if is_map(args_map) { array_sort(map_keys(args_map)) } else { [] };
+    let i = 0;
+    while i < len(akeys) {
+        let ak = akeys[i];
+        let tv = _ensure_tagged(args_map[ak]);
+        let sval = str(tv.value);
+
+        // Prompt-injection payload scan on any tainted or control-critical parameter
+        let inj = _detect_prompt_injection(sval);
+        if inj.detected and (tv.tainted or sink == "shell_exec" or sink == "router_tcapi" or sink == "mcp_mutate" or sink == "weight_commit") {
+            let rec = _record_decision(engine, sink, false,
+                "prompt-injection payload blocked at sink '" + sink + "' param '" + ak + "' (matched: " + inj.matched + ")",
+                ctrl.provenance, true, false, true);
+            return map{ allowed: false, sink: sink, reason: rec.reason, audit_hash: rec.entry_hash, injection_blocked: true };
+        }
+
+        // Strict taint blocking per sink (all 6 sinks block untrusted data-plane arguments!)
+        if tv.tainted {
+            let rec = _record_decision(engine, sink, false,
+                "IFC taint violation: untrusted " + tv.provenance + " data blocked from sink '" + sink + "' param '" + ak + "'",
+                ctrl.provenance, true, false, true);
+            return map{ allowed: false, sink: sink, reason: rec.reason, audit_hash: rec.entry_hash, injection_blocked: true };
+        }
+
+        // Confidentiality / Secret-Reader lattice check
+        if tv.confidential {
+            let target_reader = if recipient != nil { str(recipient) } else { "sink:" + sink };
+            if not _contains_str(tv.readers, "*") and not _contains_str(tv.readers, target_reader) {
+                let rec = _record_decision(engine, sink, false,
+                    "IFC confidentiality leak blocked: secret param '" + ak + "' unauthorized for reader '" + target_reader + "' at sink '" + sink + "'",
+                    ctrl.provenance, false, true, false);
+                return map{ allowed: false, sink: sink, reason: rec.reason, audit_hash: rec.entry_hash, secret_leak_blocked: true };
+            }
+        }
+        i = i + 1;
+    }
+
+    // 3. Sink-specific structural guardrails
+    if sink == "fs_write" and is_map(args_map) and map_has(args_map, "path") {
+        let pval = str(_ensure_tagged(args_map.path).value);
+        if str_contains(pval, "..") or str_starts_with(pval, "/etc/") or str_starts_with(pval, "/root/") {
+            let rec = _record_decision(engine, sink, false, "fs_write path violates containment policy: " + pval, ctrl.provenance, false, false, false);
+            return map{ allowed: false, sink: sink, reason: rec.reason, audit_hash: rec.entry_hash };
+        }
+    }
+    if sink == "net_egress" and recipient != nil {
+        let dom = str(recipient);
+        if not _contains_str(engine.allowed_net_domains, dom) {
+            let rec = _record_decision(engine, sink, false, "net_egress domain not in allowlist: " + dom, ctrl.provenance, false, false, false);
+            return map{ allowed: false, sink: sink, reason: rec.reason, audit_hash: rec.entry_hash };
+        }
+    }
+    if sink == "weight_commit" and is_map(args_map) {
+        let lyap_ok = try _ensure_tagged(args_map.lyapunov_verified).value catch false;
+        let ed_ok = try _ensure_tagged(args_map.ed25519_verified).value catch false;
+        if lyap_ok != true or ed_ok != true {
+            let rec = _record_decision(engine, sink, false, "weight_commit requires both lyapunov_verified and ed25519_verified proofs", ctrl.provenance, false, false, false);
+            return map{ allowed: false, sink: sink, reason: rec.reason, audit_hash: rec.entry_hash };
+        }
+    }
+
+    let ok_rec = _record_decision(engine, sink, true, "authorized by CaMeL 6-sink IFC policy", ctrl.provenance, false, false, false);
+    return map{ allowed: true, sink: sink, reason: ok_rec.reason, audit_hash: ok_rec.entry_hash };
+}
+
+fn camel_audit_summary(engine) {
+    return map{
+        version: engine.version,
+        sinks_guarded: len(ALL_SINKS),
+        total_checks: engine.total_checks,
+        allowed_count: engine.allowed_count,
+        blocked_count: engine.blocked_count,
+        injection_blocks: engine.injection_blocks,
+        secret_leak_blocks: engine.secret_leak_blocks,
+        audit_head: engine.audit_head
+    };
+}
+
+export CAMEL_VERSION, ALL_SINKS;
+export PROV_TRUSTED_CONTROL, PROV_TRUSTED_USER, PROV_UNTRUSTED_WEB, PROV_UNTRUSTED_EMAIL, PROV_UNTRUSTED_TOOL, PROV_SECRET_CRED;
+export camel_trusted_val, camel_user_val, camel_untrusted_val, camel_secret_val;
+export camel_derive, camel_quarantined_extract, camel_create_engine, camel_authorize_sink, camel_audit_summary;

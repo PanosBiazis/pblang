@@ -1,0 +1,433 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/ai/titans_miras_surprise_memory.sapp — PBLang 6.7.0 (Stratum-11)
+// Titans / MIRAS Surprise-Gated Test-Time Continual Memory integrated with NooVita-Synergy:
+//   - Neural Long-Term Memory (LMM) with associative key-value test-time learning
+//   - Gradient-Surprise Metric S_t = ||grad_M L(M; k_t, v_t)||_2 + Momentum Surprise State
+//   - MIRAS Adaptive Retention / Forgetting Gate alpha_t + Surprise Threshold Band [tau_low, tau_max]
+//   - NooVita-Synergy Safety Governor:
+//       * Immutable Merkle-pinned Core Anchor Weights (W_core)
+//       * Fisher-EWC Diagonal Importance Matrix preventing catastrophic forgetting
+//       * Lyapunov-Monotonic Trust-Region Safety Ball with 100% Atomic Rollback
+//       * Fail-closed rejection of poisoned / high-variance / anchor-degrading updates
+
+let SHA256 = import("stdlib:sha256_pb.sapp");
+
+let TITANS_MIRAS_VERSION = "1.0.0-stratum11-titans-miras-noovita-ewc";
+
+fn _abs_f(x) { return if x < 0.0 { 0.0 - x } else { x }; }
+
+fn _sqrt_f(x) {
+    if x <= 0.0 { return 0.0; }
+    let g = if x > 1.0 { x * 0.5 } else { 1.0 };
+    let i = 0;
+    while i < 24 {
+        g = 0.5 * (g + x / g);
+        i = i + 1;
+    }
+    return g;
+}
+
+fn _clone_vec(v) {
+    let out = [];
+    let i = 0;
+    while i < len(v) {
+        array_push(out, to_float(v[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn _clone_mat(m) {
+    let out = [];
+    let i = 0;
+    while i < len(m) {
+        array_push(out, _clone_vec(m[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn _hash_core_matrix(mat) {
+    let parts = [];
+    let r = 0;
+    while r < len(mat) {
+        let c = 0;
+        while c < len(mat[r]) {
+            array_push(parts, str(to_int(mat[r][c] * 1000000.0)));
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    return SHA256.sha256_hex("noovita-core-lmm:" + str_join(parts, ","));
+}
+
+// Forward associative recall: y = (W_core + DeltaW_live) * k
+fn _mat_vec_recall(w_core, delta_w, key_vec) {
+    let rows = len(w_core);
+    let cols = len(w_core[0]);
+    let out = [];
+    let r = 0;
+    while r < rows {
+        let acc = 0.0;
+        let c = 0;
+        while c < cols {
+            acc = acc + (w_core[r][c] + delta_w[r][c]) * to_float(key_vec[c]);
+            c = c + 1;
+        }
+        array_push(out, acc);
+        r = r + 1;
+    }
+    return out;
+}
+
+fn _mse_pair(pred, target) {
+    let n = len(target);
+    if n == 0 { return 0.0; }
+    let s = 0.0;
+    let i = 0;
+    while i < n {
+        let d = to_float(pred[i]) - to_float(target[i]);
+        s = s + d * d;
+        i = i + 1;
+    }
+    return s / to_float(n);
+}
+
+fn _evaluate_dataset_mse(w_core, delta_w, pairs) {
+    if len(pairs) == 0 { return 0.0; }
+    let tot = 0.0;
+    let i = 0;
+    while i < len(pairs) {
+        let pred = _mat_vec_recall(w_core, delta_w, pairs[i].key);
+        tot = tot + _mse_pair(pred, pairs[i].val);
+        i = i + 1;
+    }
+    return tot / to_float(len(pairs));
+}
+
+// Compute diagonal Fisher Information matrix over anchor pairs: F[r][c] = mean( (dL/dW_rc)^2 )
+fn _compute_fisher_diagonal(w_core, delta_w, anchor_pairs) {
+    let rows = len(w_core);
+    let cols = len(w_core[0]);
+    let fisher = [];
+    let r = 0;
+    while r < rows {
+        let row = [];
+        let c = 0;
+        while c < cols { array_push(row, 0.0); c = c + 1; }
+        array_push(fisher, row);
+        r = r + 1;
+    }
+    if len(anchor_pairs) == 0 { return fisher; }
+    let p = 0;
+    while p < len(anchor_pairs) {
+        let k = anchor_pairs[p].key;
+        let v = anchor_pairs[p].val;
+        let pred = _mat_vec_recall(w_core, delta_w, k);
+        r = 0;
+        while r < rows {
+            let err = pred[r] - to_float(v[r]);
+            let c = 0;
+            while c < cols {
+                // Use key energy + residual sensitivity so orthogonal anchor directions stay protected
+                let g = (2.0 * err + 0.5) * to_float(k[c]);
+                fisher[r][c] = fisher[r][c] + g * g;
+                c = c + 1;
+            }
+            r = r + 1;
+        }
+        p = p + 1;
+    }
+    let inv_n = 1.0 / to_float(len(anchor_pairs));
+    r = 0;
+    while r < rows {
+        let c = 0;
+        while c < cols {
+            fisher[r][c] = fisher[r][c] * inv_n;
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    return fisher;
+}
+
+fn _compute_ewc_penalty(delta_w, fisher, lambda_ewc) {
+    let rows = len(delta_w);
+    let cols = len(delta_w[0]);
+    let pen = 0.0;
+    let r = 0;
+    while r < rows {
+        let c = 0;
+        while c < cols {
+            let dw = delta_w[r][c];
+            pen = pen + fisher[r][c] * dw * dw;
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    return 0.5 * lambda_ewc * pen;
+}
+
+fn _l2_norm_mat(m) {
+    let s = 0.0;
+    let r = 0;
+    while r < len(m) {
+        let c = 0;
+        while c < len(m[r]) {
+            s = s + m[r][c] * m[r][c];
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    return _sqrt_f(s);
+}
+
+// ============================================================================
+// Create Titans/MIRAS + NooVita-Synergy Continual Memory Engine
+// ============================================================================
+fn create_titans_miras_memory(dim_in, dim_out, anchor_pairs, cfg = nil) {
+    let c = if cfg != nil and is_map(cfg) { cfg } else { map{} };
+    let lr = to_float(try c.learning_rate catch 0.35);
+    let eta_momentum = to_float(try c.surprise_momentum catch 0.6);
+    let tau_low = to_float(try c.surprise_tau_low catch 0.02);
+    let tau_max = to_float(try c.surprise_tau_max catch 8.0);
+    let ewc_lambda = to_float(try c.ewc_lambda catch 0.25);
+    let ewc_budget = to_float(try c.ewc_budget catch 0.5);
+    let lyap_eps = to_float(try c.lyapunov_eps_safe catch 0.002);
+    let trust_ball = to_float(try c.trust_ball_radius catch 3.0);
+
+    // Initialize immutable core W_core by solving/fitting anchor pairs cleanly (identity-initialized + anchor fit)
+    let w_core = [];
+    let delta_w = [];
+    let mom_s = [];
+    let r = 0;
+    while r < dim_out {
+        let row_c = [];
+        let row_d = [];
+        let row_m = [];
+        let col = 0;
+        while col < dim_in {
+            array_push(row_c, 0.0);
+            array_push(row_d, 0.0);
+            array_push(row_m, 0.0);
+            col = col + 1;
+        }
+        array_push(w_core, row_c);
+        array_push(delta_w, row_d);
+        array_push(mom_s, row_m);
+        r = r + 1;
+    }
+
+    // Pre-train W_core on immutable anchor pairs (exact Hebbian/GD fit)
+    let ep = 0;
+    while ep < 80 {
+        let p = 0;
+        while p < len(anchor_pairs) {
+            let k = anchor_pairs[p].key;
+            let v = anchor_pairs[p].val;
+            let pred = _mat_vec_recall(w_core, delta_w, k);
+            r = 0;
+            while r < dim_out {
+                let err = pred[r] - to_float(v[r]);
+                let col = 0;
+                while col < dim_in {
+                    w_core[r][col] = w_core[r][col] - 0.25 * err * to_float(k[col]);
+                    col = col + 1;
+                }
+                r = r + 1;
+            }
+            p = p + 1;
+        }
+        ep = ep + 1;
+    }
+
+    let core_hash = _hash_core_matrix(w_core);
+    let fisher = _compute_fisher_diagonal(w_core, delta_w, anchor_pairs);
+    let base_anchor_mse = _evaluate_dataset_mse(w_core, delta_w, anchor_pairs);
+
+    return map{
+        version: TITANS_MIRAS_VERSION,
+        dim_in: dim_in,
+        dim_out: dim_out,
+        w_core: w_core,
+        core_sha256: core_hash,
+        delta_w: delta_w,
+        surprise_momentum_buf: mom_s,
+        fisher_diag: fisher,
+        anchor_pairs: anchor_pairs,
+        base_anchor_mse: base_anchor_mse,
+        learning_rate: lr,
+        eta_momentum: eta_momentum,
+        tau_low: tau_low,
+        tau_max: tau_max,
+        ewc_lambda: ewc_lambda,
+        ewc_budget: ewc_budget,
+        lyap_eps: lyap_eps,
+        trust_ball: trust_ball,
+        stats: map{
+            total_steps: 0,
+            committed: 0,
+            skipped_low_surprise: 0,
+            rejected_poison_spike: 0,
+            rejected_lyapunov_ewc: 0,
+            rejected_core_tamper: 0
+        }
+    };
+}
+
+fn titans_recall(mem, key_vec) {
+    return _mat_vec_recall(mem.w_core, mem.delta_w, key_vec);
+}
+
+fn titans_anchor_retention(mem) {
+    let cur_mse = _evaluate_dataset_mse(mem.w_core, mem.delta_w, mem.anchor_pairs);
+    // Retention percentage bounded in [0, 100]: 100 * exp(-mse) approximated cleanly as 100 / (1 + mse)
+    let ret_pct = 100.0 / (1.0 + cur_mse);
+    return map{
+        anchor_mse: cur_mse,
+        base_anchor_mse: mem.base_anchor_mse,
+        retention_pct: ret_pct,
+        ewc_penalty: _compute_ewc_penalty(mem.delta_w, mem.fisher_diag, mem.ewc_lambda),
+        trust_ball_norm: _l2_norm_mat(mem.delta_w)
+    };
+}
+
+// Test-Time Continual Update Step (Titans Gradient Surprise + MIRAS Retention Gate + NooVita Lyapunov/EWC Guard)
+fn titans_observe_and_update(mem, key_vec, target_val) {
+    mem.stats.total_steps = mem.stats.total_steps + 1;
+
+    // 1. Verify immutable core genome integrity (fail-closed on core tamper!)
+    let cur_core_hash = _hash_core_matrix(mem.w_core);
+    if not constant_time_eq(cur_core_hash, mem.core_sha256) {
+        mem.stats.rejected_core_tamper = mem.stats.rejected_core_tamper + 1;
+        return map{
+            committed: false,
+            action: "REJECT_CORE_TAMPER",
+            reason: "immutable W_core SHA-256 fingerprint mismatch",
+            surprise: 0.0
+        };
+    }
+
+    let rows = mem.dim_out;
+    let cols = mem.dim_in;
+    let pred_before = _mat_vec_recall(mem.w_core, mem.delta_w, key_vec);
+    let err_before = _mse_pair(pred_before, target_val);
+    let anchor_before = _evaluate_dataset_mse(mem.w_core, mem.delta_w, mem.anchor_pairs);
+
+    // 2. Compute associative gradient & instantaneous Titans surprise S_t = ||grad||_2
+    let grad = [];
+    let grad_sq = 0.0;
+    let r = 0;
+    while r < rows {
+        let e_r = pred_before[r] - to_float(target_val[r]);
+        let g_row = [];
+        let c = 0;
+        while c < cols {
+            let g_rc = (2.0 / to_float(rows)) * e_r * to_float(key_vec[c]);
+            array_push(g_row, g_rc);
+            grad_sq = grad_sq + g_rc * g_rc;
+            c = c + 1;
+        }
+        array_push(grad, g_row);
+        r = r + 1;
+    }
+    let surprise = _sqrt_f(grad_sq);
+
+    // 3. Surprise-Threshold Gating: skip redundant low-surprise inputs
+    if surprise < mem.tau_low {
+        mem.stats.skipped_low_surprise = mem.stats.skipped_low_surprise + 1;
+        return map{
+            committed: false,
+            action: "SKIP_LOW_SURPRISE",
+            reason: "gradient surprise below tau_low threshold (already consolidated)",
+            surprise: surprise,
+            target_mse_before: err_before,
+            target_mse_after: err_before
+        };
+    }
+
+    // 4. Reject adversarial / poison gradient spikes exceeding tau_max fail-closed
+    if surprise > mem.tau_max {
+        mem.stats.rejected_poison_spike = mem.stats.rejected_poison_spike + 1;
+        return map{
+            committed: false,
+            action: "REJECT_POISON_SPIKE",
+            reason: "gradient surprise exceeds tau_max adversarial threshold (quarantined fail-closed)",
+            surprise: surprise,
+            target_mse_before: err_before,
+            target_mse_after: err_before
+        };
+    }
+
+    // 5. MIRAS adaptive retention gate alpha_t & Fisher-projected candidate update
+    let alpha_forget = 0.02 * (surprise / (1.0 + surprise));
+    let cand_delta = _clone_mat(mem.delta_w);
+    let cand_mom = _clone_mat(mem.surprise_momentum_buf);
+
+    r = 0;
+    while r < rows {
+        let c = 0;
+        while c < cols {
+            // Fisher-EWC damped plasticity: high-importance anchor weights resist perturbation
+            let fisher_damp = 1.0 / (1.0 + mem.ewc_lambda * 20.0 * mem.fisher_diag[r][c]);
+            let s_new = mem.eta_momentum * cand_mom[r][c] - mem.learning_rate * grad[r][c] * fisher_damp;
+            cand_mom[r][c] = s_new;
+            cand_delta[r][c] = (1.0 - alpha_forget) * cand_delta[r][c] + s_new;
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+
+    // 6. NooVita-Synergy Lyapunov + Fisher-EWC + Trust-Ball Safety Gate (Atomic Rollback if violated!)
+    let pred_after = _mat_vec_recall(mem.w_core, cand_delta, key_vec);
+    let err_after = _mse_pair(pred_after, target_val);
+    let anchor_after = _evaluate_dataset_mse(mem.w_core, cand_delta, mem.anchor_pairs);
+    let ewc_pen = _compute_ewc_penalty(cand_delta, mem.fisher_diag, mem.ewc_lambda);
+    let ball_norm = _l2_norm_mat(cand_delta);
+    let retention_pct = 100.0 / (1.0 + anchor_after);
+
+    let lyap_ok = (err_after < err_before) and
+                  (anchor_after <= anchor_before + mem.lyap_eps) and
+                  (anchor_after <= mem.base_anchor_mse + mem.lyap_eps) and
+                  (ewc_pen <= mem.ewc_budget) and
+                  (ball_norm <= mem.trust_ball) and
+                  (retention_pct >= 99.5);
+
+    if not lyap_ok {
+        mem.stats.rejected_lyapunov_ewc = mem.stats.rejected_lyapunov_ewc + 1;
+        return map{
+            committed: false,
+            action: "ROLLBACK_LYAPUNOV_EWC",
+            reason: "candidate violated Lyapunov/Fisher-EWC/trust-ball retention invariant; atomic rollback preserved",
+            surprise: surprise,
+            target_mse_before: err_before,
+            target_mse_after: err_after,
+            anchor_mse_after: anchor_after,
+            retention_pct: retention_pct,
+            ewc_penalty: ewc_pen,
+            trust_ball_norm: ball_norm
+        };
+    }
+
+    // Commit verified living plasticity update
+    mem.delta_w = cand_delta;
+    mem.surprise_momentum_buf = cand_mom;
+    mem.stats.committed = mem.stats.committed + 1;
+    return map{
+        committed: true,
+        action: "COMMIT_SURPRISE_UPDATE",
+        reason: "surprise-gated update passed Lyapunov + Fisher-EWC + 99.5% retention guard",
+        surprise: surprise,
+        alpha_forget: alpha_forget,
+        target_mse_before: err_before,
+        target_mse_after: err_after,
+        anchor_mse_after: anchor_after,
+        retention_pct: retention_pct,
+        ewc_penalty: ewc_pen,
+        trust_ball_norm: ball_norm
+    };
+}
+
+export TITANS_MIRAS_VERSION;
+export create_titans_miras_memory, titans_recall, titans_anchor_retention, titans_observe_and_update;

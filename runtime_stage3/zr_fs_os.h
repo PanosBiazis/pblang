@@ -69,11 +69,185 @@ static int zr_resolve_signal_num(const char *raw_name, char canon_out[32]) {
     return -1;
 }
 
+/* ---- Canonical Realpath Containment Jail (--allow-fs-dir=<prefix>) ---- */
+static bool zr_resolve_canonical_for_jail(const char *raw_path, char out[4096], char err_out[256]) {
+    if (!raw_path || !raw_path[0]) {
+        snprintf(err_out, 256, "empty filesystem path");
+        return false;
+    }
+#if defined(_WIN32)
+    char abs_buf[4096];
+    if (!_fullpath(abs_buf, raw_path, sizeof(abs_buf))) {
+        snprintf(err_out, 256, "cannot canonicalize path");
+        return false;
+    }
+    size_t alen = strlen(abs_buf);
+    while (alen > 3 && (abs_buf[alen - 1] == '\\' || abs_buf[alen - 1] == '/')) abs_buf[--alen] = '\0';
+    snprintf(out, 4096, "%s", abs_buf);
+    return true;
+#elif defined(__wasi__)
+    if (strstr(raw_path, "..") != NULL) {
+        snprintf(err_out, 256, "path traversal '..' rejected in WASI FS jail");
+        return false;
+    }
+    snprintf(out, 4096, "%s", raw_path);
+    return true;
+#else
+    /* Fast path: target exists (resolves all symlinks, ., .., and relative paths) */
+    char *rp = realpath(raw_path, NULL);
+    if (rp) {
+        snprintf(out, 4096, "%s", rp);
+        free(rp);
+        size_t olen = strlen(out);
+        while (olen > 1 && out[olen - 1] == '/') out[--olen] = '\0';
+        return true;
+    }
+
+    /* Non-existent target or dangling symlink: build absolute path first */
+    char abs_in[4096];
+    if (raw_path[0] == '/') {
+        if (strlen(raw_path) >= sizeof(abs_in)) {
+            snprintf(err_out, 256, "path too long");
+            return false;
+        }
+        snprintf(abs_in, sizeof(abs_in), "%s", raw_path);
+    } else {
+        char cwd[4096];
+        if (!getcwd(cwd, sizeof(cwd))) {
+            snprintf(err_out, 256, "getcwd failed");
+            return false;
+        }
+        int nw = snprintf(abs_in, sizeof(abs_in), "%s/%s", cwd, raw_path);
+        if (nw < 0 || (size_t)nw >= sizeof(abs_in)) {
+            snprintf(err_out, 256, "path too long");
+            return false;
+        }
+    }
+
+    size_t len = strlen(abs_in);
+    while (len > 1 && abs_in[len - 1] == '/') abs_in[--len] = '\0';
+
+    /* Walk upwards to deepest existing ancestor while checking for dangling symlinks */
+    char cur[4096];
+    snprintf(cur, sizeof(cur), "%s", abs_in);
+    char tail_storage[4096];
+    snprintf(tail_storage, sizeof(tail_storage), "%s", abs_in);
+    const char *tail_comps[128];
+    size_t tail_count = 0;
+
+    char base_real[4096];
+    base_real[0] = '\0';
+
+    for (;;) {
+        struct stat st;
+        if (lstat(cur, &st) == 0) {
+            if (S_ISLNK(st.st_mode)) {
+                char *lrp = realpath(cur, NULL);
+                if (!lrp) {
+                    snprintf(err_out, 256, "dangling symlink rejected by --allow-fs-dir jail");
+                    return false;
+                }
+                snprintf(base_real, sizeof(base_real), "%s", lrp);
+                free(lrp);
+                break;
+            }
+            char *arp = realpath(cur, NULL);
+            if (!arp) {
+                snprintf(err_out, 256, "cannot canonicalize ancestor directory");
+                return false;
+            }
+            snprintf(base_real, sizeof(base_real), "%s", arp);
+            free(arp);
+            break;
+        }
+        char *slash = strrchr(cur, '/');
+        if (!slash) {
+            snprintf(err_out, 256, "cannot resolve ancestor directory");
+            return false;
+        }
+        size_t off = (size_t)(slash - cur);
+        if (tail_count >= 128) {
+            snprintf(err_out, 256, "path depth exceeds jail canonicalization limit");
+            return false;
+        }
+        tail_storage[off] = '\0';
+        tail_comps[tail_count++] = tail_storage + off + 1;
+        if (slash == cur) {
+            cur[1] = '\0';
+        } else {
+            *slash = '\0';
+        }
+    }
+
+    size_t blen = strlen(base_real);
+    while (blen > 1 && base_real[blen - 1] == '/') base_real[--blen] = '\0';
+    snprintf(out, 4096, "%s", base_real);
+    size_t out_len = strlen(out);
+
+    for (size_t k = tail_count; k > 0; k--) {
+        const char *comp = tail_comps[k - 1];
+        if (!comp[0] || strcmp(comp, ".") == 0) continue;
+        if (strcmp(comp, "..") == 0) {
+            snprintf(err_out, 256, "path traversal '..' rejected by --allow-fs-dir jail");
+            return false;
+        }
+        size_t clen = strlen(comp);
+        bool need_sep = !(out_len == 1 && out[0] == '/');
+        if (out_len + (need_sep ? 1 : 0) + clen >= 4096) {
+            snprintf(err_out, 256, "canonicalized path too long");
+            return false;
+        }
+        if (need_sep) out[out_len++] = '/';
+        memcpy(out + out_len, comp, clen);
+        out_len += clen;
+        out[out_len] = '\0';
+    }
+    return true;
+#endif
+}
+
+static bool zr_path_within_prefix(const char *resolved, const char *root) {
+    if (!resolved || !root || !root[0]) return false;
+#if defined(_WIN32)
+    size_t rlen = strlen(root);
+    while (rlen > 3 && (root[rlen - 1] == '\\' || root[rlen - 1] == '/')) rlen--;
+    if (_strnicmp(resolved, root, rlen) != 0) return false;
+    return resolved[rlen] == '\0' || resolved[rlen] == '\\' || resolved[rlen] == '/';
+#else
+    if (strcmp(root, "/") == 0) return resolved[0] == '/';
+    size_t rlen = strlen(root);
+    while (rlen > 1 && root[rlen - 1] == '/') rlen--;
+    if (strncmp(resolved, root, rlen) != 0) return false;
+    return resolved[rlen] == '\0' || resolved[rlen] == '/';
+#endif
+}
+
+static bool zr_check_fs_path_allowed(PbVM *vm, const char *raw_path, const char *fn_name) {
+    if (!vm || vm->caps.fs_allowed_dirs_len == 0) return true;
+    char resolved[4096];
+    char err[256];
+    err[0] = '\0';
+    if (!zr_resolve_canonical_for_jail(raw_path, resolved, err)) {
+        vm_raise(vm, "permission denied: %s('%s') blocked by --allow-fs-dir jail (%s)",
+                 fn_name, raw_path ? raw_path : "", err[0] ? err : "canonicalization failed");
+        return false;
+    }
+    for (size_t i = 0; i < vm->caps.fs_allowed_dirs_len; i++) {
+        if (zr_path_within_prefix(resolved, vm->caps.fs_allowed_dirs[i])) {
+            return true;
+        }
+    }
+    vm_raise(vm, "permission denied: %s('%s') escapes --allow-fs-dir jail (resolved '%s')",
+             fn_name, raw_path ? raw_path : "", resolved);
+    return false;
+}
+
 /* ---- Filesystem Builtins ---- */
 static bool bi_fs_read(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     if (!vm_check_cap(vm, vm_effective_cap(vm, CAP_FS), "fs_read", "fs")) return false;
     if (argc != 1 || !val_is_obj(argv[0], OBJ_STR)) { vm_raise(vm, "fs_read() expects 1 path string"); return false; }
     const char *path = ((PbStr *)val_as_obj(argv[0]))->chars;
+    if (!zr_check_fs_path_allowed(vm, path, "fs_read")) return false;
     uint8_t *buf = NULL; size_t len = 0;
     if (!zr_read_entire_file(path, &buf, &len)) {
         vm_raise(vm, "fs_read('%s'): %s", path, strerror(errno));
@@ -88,6 +262,7 @@ static bool bi_fs_read_bytes(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     if (!vm_check_cap(vm, vm_effective_cap(vm, CAP_FS), "fs_read_bytes", "fs")) return false;
     if (argc != 1 || !val_is_obj(argv[0], OBJ_STR)) { vm_raise(vm, "fs_read_bytes() expects 1 path string"); return false; }
     const char *path = ((PbStr *)val_as_obj(argv[0]))->chars;
+    if (!zr_check_fs_path_allowed(vm, path, "fs_read_bytes")) return false;
     uint8_t *buf = NULL; size_t len = 0;
     if (!zr_read_entire_file(path, &buf, &len)) {
         vm_raise(vm, "fs_read_bytes('%s'): %s", path, strerror(errno));
@@ -108,6 +283,7 @@ static bool bi_fs_write(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     }
     if (!zr_check_taint_sink(vm, argv[1], "fs_write")) return false;
     const char *path = ((PbStr *)val_as_obj(argv[0]))->chars;
+    if (!zr_check_fs_path_allowed(vm, path, "fs_write")) return false;
     PbStr *content = (PbStr *)val_as_obj(argv[1]);
     FILE *fp = fopen(path, "wb");
     if (!fp) { vm_raise(vm, "fs_write('%s'): %s", path, strerror(errno)); return false; }
@@ -130,6 +306,7 @@ static bool bi_fs_write_bytes(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     }
     if (!zr_check_taint_sink(vm, argv[1], "fs_write_bytes")) return false;
     const char *path = ((PbStr *)val_as_obj(argv[0]))->chars;
+    if (!zr_check_fs_path_allowed(vm, path, "fs_write_bytes")) return false;
     if (val_is_obj(argv[1], OBJ_BYTES)) {
         PbBytes *b = (PbBytes *)val_as_obj(argv[1]);
         FILE *fp = fopen(path, "wb");
@@ -176,6 +353,7 @@ static bool bi_fs_append(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     }
     if (!zr_check_taint_sink(vm, argv[1], "fs_append")) return false;
     const char *path = ((PbStr *)val_as_obj(argv[0]))->chars;
+    if (!zr_check_fs_path_allowed(vm, path, "fs_append")) return false;
     PbStr *content = (PbStr *)val_as_obj(argv[1]);
     FILE *fp = fopen(path, "ab");
     if (!fp) { vm_raise(vm, "fs_append('%s'): %s", path, strerror(errno)); return false; }
@@ -193,6 +371,7 @@ static bool bi_fs_exists(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     if (!vm_check_cap(vm, vm_effective_cap(vm, CAP_FS), "fs_exists", "fs")) return false;
     if (argc != 1 || !val_is_obj(argv[0], OBJ_STR)) { vm_raise(vm, "fs_exists() expects 1 path string"); return false; }
     const char *path = ((PbStr *)val_as_obj(argv[0]))->chars;
+    if (!zr_check_fs_path_allowed(vm, path, "fs_exists")) return false;
 #if defined(_WIN32)
     DWORD attr = GetFileAttributesA(path);
     *out = val_bool(attr != INVALID_FILE_ATTRIBUTES);
@@ -244,6 +423,7 @@ static bool bi_fs_remove(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     if (!vm_check_cap(vm, vm_effective_cap(vm, CAP_FS), "fs_remove", "fs")) return false;
     if (argc != 1 || !val_is_obj(argv[0], OBJ_STR)) { vm_raise(vm, "fs_remove() expects 1 path string"); return false; }
     const char *path = ((PbStr *)val_as_obj(argv[0]))->chars;
+    if (!zr_check_fs_path_allowed(vm, path, "fs_remove")) return false;
     if (!zr_remove_recursive(path)) {
         vm_raise(vm, "fs_remove('%s'): failed to remove path", path);
         return false;
@@ -260,6 +440,8 @@ static bool bi_fs_rename(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     }
     const char *src = ((PbStr *)val_as_obj(argv[0]))->chars;
     const char *dst = ((PbStr *)val_as_obj(argv[1]))->chars;
+    if (!zr_check_fs_path_allowed(vm, src, "fs_rename")) return false;
+    if (!zr_check_fs_path_allowed(vm, dst, "fs_rename")) return false;
 #if defined(_WIN32)
     if (!MoveFileExA(src, dst, MOVEFILE_REPLACE_EXISTING)) {
         vm_raise(vm, "fs_rename('%s', '%s') failed", src, dst);
@@ -283,6 +465,8 @@ static bool bi_fs_copy(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     }
     const char *src = ((PbStr *)val_as_obj(argv[0]))->chars;
     const char *dst = ((PbStr *)val_as_obj(argv[1]))->chars;
+    if (!zr_check_fs_path_allowed(vm, src, "fs_copy")) return false;
+    if (!zr_check_fs_path_allowed(vm, dst, "fs_copy")) return false;
     uint8_t *buf = NULL; size_t len = 0;
     if (!zr_read_entire_file(src, &buf, &len)) {
         vm_raise(vm, "fs_copy(): cannot read '%s': %s", src, strerror(errno));
@@ -305,6 +489,7 @@ static bool bi_fs_mkdirs(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     if (!vm_check_cap(vm, vm_effective_cap(vm, CAP_FS), "fs_mkdirs", "fs")) return false;
     if (argc != 1 || !val_is_obj(argv[0], OBJ_STR)) { vm_raise(vm, "fs_mkdirs() expects 1 path string"); return false; }
     const char *path = ((PbStr *)val_as_obj(argv[0]))->chars;
+    if (!zr_check_fs_path_allowed(vm, path, "fs_mkdirs")) return false;
     zr_mkdirs_path(path);
     if (!zr_dir_exists(path)) {
         vm_raise(vm, "fs_mkdirs('%s'): failed to create directory", path);
@@ -324,6 +509,7 @@ static bool bi_fs_listdir(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     if (!vm_check_cap(vm, vm_effective_cap(vm, CAP_FS), "fs_listdir", "fs")) return false;
     if (argc != 1 || !val_is_obj(argv[0], OBJ_STR)) { vm_raise(vm, "fs_listdir() expects 1 path string"); return false; }
     const char *path = ((PbStr *)val_as_obj(argv[0]))->chars;
+    if (!zr_check_fs_path_allowed(vm, path, "fs_listdir")) return false;
     PbArray *arr = vm_new_array(vm, 16);
     vm_temp_push(vm, val_obj(arr));
 #if defined(_WIN32)
@@ -1173,6 +1359,7 @@ static bool bi_fs_stat(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     if (!vm_check_cap(vm, vm_effective_cap(vm, CAP_FS), "fs_stat", "fs")) return false;
     if (argc != 1 || !val_is_obj(argv[0], OBJ_STR)) { vm_raise(vm, "fs_stat() expects 1 path string"); return false; }
     const char *path = ((PbStr *)val_as_obj(argv[0]))->chars;
+    if (!zr_check_fs_path_allowed(vm, path, "fs_stat")) return false;
     bool exists = false, is_file = false, is_dir = false;
     double size_val = 0.0, mtime_ms = 0.0;
 #if defined(_WIN32)
@@ -1218,14 +1405,18 @@ static bool bi_fs_stat(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
 static bool bi_fs_is_file(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     if (!vm_check_cap(vm, vm_effective_cap(vm, CAP_FS), "fs_is_file", "fs")) return false;
     if (argc != 1 || !val_is_obj(argv[0], OBJ_STR)) { vm_raise(vm, "fs_is_file() expects 1 path string"); return false; }
-    *out = val_bool(zr_file_exists_reg(((PbStr *)val_as_obj(argv[0]))->chars));
+    const char *path = ((PbStr *)val_as_obj(argv[0]))->chars;
+    if (!zr_check_fs_path_allowed(vm, path, "fs_is_file")) return false;
+    *out = val_bool(zr_file_exists_reg(path));
     return true;
 }
 
 static bool bi_fs_is_dir(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     if (!vm_check_cap(vm, vm_effective_cap(vm, CAP_FS), "fs_is_dir", "fs")) return false;
     if (argc != 1 || !val_is_obj(argv[0], OBJ_STR)) { vm_raise(vm, "fs_is_dir() expects 1 path string"); return false; }
-    *out = val_bool(zr_dir_exists(((PbStr *)val_as_obj(argv[0]))->chars));
+    const char *path = ((PbStr *)val_as_obj(argv[0]))->chars;
+    if (!zr_check_fs_path_allowed(vm, path, "fs_is_dir")) return false;
+    *out = val_bool(zr_dir_exists(path));
     return true;
 }
 
@@ -1233,6 +1424,7 @@ static bool bi_fs_size(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     if (!vm_check_cap(vm, vm_effective_cap(vm, CAP_FS), "fs_size", "fs")) return false;
     if (argc != 1 || !val_is_obj(argv[0], OBJ_STR)) { vm_raise(vm, "fs_size() expects 1 path string"); return false; }
     const char *path = ((PbStr *)val_as_obj(argv[0]))->chars;
+    if (!zr_check_fs_path_allowed(vm, path, "fs_size")) return false;
 #if defined(_WIN32)
     WIN32_FILE_ATTRIBUTE_DATA fad;
     if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fad) ||
@@ -1323,7 +1515,7 @@ static bool bi_hardware_probe(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     map_set(m, vm_const_str(vm, "pid"), val_num((double)pid));
     map_set(m, vm_const_str(vm, "is_tty"), val_bool(is_tty));
     map_set(m, vm_const_str(vm, "temp_dir"), val_obj(vm_new_cstr(vm, temp_dir)));
-    map_set(m, vm_const_str(vm, "runtime"), val_obj(vm_const_str(vm, "zero-rust-c99-v6.6.0")));
+    map_set(m, vm_const_str(vm, "runtime"), val_obj(vm_const_str(vm, "zero-rust-c99-v6.7.0")));
     vm_temp_pop(vm, 1);
     *out = val_obj(m);
     return true;

@@ -1,0 +1,312 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/ai/pbw_ed25519_supply_chain.sapp — PBLang 6.7.0 (Stratum-11)
+// Offline Ed25519 Asymmetric Signature Pinning for `.pbw2bin1` Merkle Roots:
+//   - Deterministic chunked SHA-256 Merkle tree over `.pbw2bin1` weight containers
+//   - Offline RFC 8032 Ed25519 signature generation & verification (zero network needed)
+//   - Hardware / Offline Pinned Trust-Root Keyring (NEVER trusts manifest-embedded keys)
+//   - Supports 1-of-1 pinned root AND k-of-n multi-signer release quorum
+//   - Fail-closed proof: attacker modifying BOTH `.pbw2bin1` payload AND manifest
+//     (even re-signing with a rogue Ed25519 keypair!) is 100% rejected!
+
+let SHA256 = import("stdlib:sha256_pb.sapp");
+let ED25519 = import("stdlib:ed25519_verify.sapp");
+let PKG = import("stdlib:pkg_semver_registry.sapp");
+
+let PBW_SUPPLY_CHAIN_SCHEMA = "pblang.pbw2bin1.ed25519-supply-chain.v1";
+let PBW2_MAGIC = "PBW2BIN1";
+let DEFAULT_CHUNK_SIZE = 4096;
+
+fn _bytes_of(payload) {
+    if is_bytes(payload) { return bytes_to_array(payload); }
+    if is_array(payload) { return payload; }
+    if type(payload) == "string" { return str_to_bytes(payload); }
+    throw "pbw_ed25519_supply_chain: payload must be string, bytes, or byte array";
+}
+
+fn _hex_to_bytes32(h) {
+    if type(h) != "string" or len(h) != 64 { return nil; }
+    let hex_ch = "0123456789abcdef";
+    let low = str_lower(h);
+    let out = [];
+    let i = 0;
+    while i < 64 {
+        let hi = str_index_of(hex_ch, str_slice(low, i, i + 1));
+        let lo = str_index_of(hex_ch, str_slice(low, i + 1, i + 2));
+        if hi < 0 or lo < 0 { return nil; }
+        array_push(out, hi * 16 + lo);
+        i = i + 2;
+    }
+    return out;
+}
+
+fn _hex_to_bytes64(h) {
+    if type(h) != "string" or len(h) != 128 { return nil; }
+    let a = _hex_to_bytes32(str_slice(h, 0, 64));
+    let b = _hex_to_bytes32(str_slice(h, 64, 128));
+    if a == nil or b == nil { return nil; }
+    let out = [];
+    let i = 0;
+    while i < 32 { array_push(out, a[i]); i = i + 1; }
+    i = 0;
+    while i < 32 { array_push(out, b[i]); i = i + 1; }
+    return out;
+}
+
+// Compute chunked SHA-256 Merkle root & whole-file SHA-256 over `.pbw2bin1` bytes
+fn compute_pbw2_merkle(payload, chunk_size = DEFAULT_CHUNK_SIZE) {
+    let raw = _bytes_of(payload);
+    let n = len(raw);
+    let file_sha256 = SHA256.sha256_hex_bytes(raw);
+    if n == 0 {
+        return map{
+            byte_len: 0,
+            chunk_size: chunk_size,
+            chunk_count: 0,
+            file_sha256: file_sha256,
+            merkle_root: SHA256.sha256_hex("pbw2bin1:empty")
+        };
+    }
+    let leaves = [];
+    let off = 0;
+    let idx = 0;
+    while off < n {
+        let end = off + chunk_size;
+        if end > n { end = n; }
+        let chunk = slice(raw, off, end);
+        let c_sha = SHA256.sha256_hex_bytes(chunk);
+        array_push(leaves, SHA256.sha256_hex("pbw2-leaf:" + str(idx) + ":" + c_sha));
+        off = end;
+        idx = idx + 1;
+    }
+    let chunk_count = len(leaves);
+    while len(leaves) > 1 {
+        let nxt = [];
+        let i = 0;
+        while i < len(leaves) {
+            let l = leaves[i];
+            let r = if i + 1 < len(leaves) { leaves[i + 1] } else { l };
+            array_push(nxt, SHA256.sha256_hex("pbw2-node:" + l + ":" + r));
+            i = i + 2;
+        }
+        leaves = nxt;
+    }
+    return map{
+        byte_len: n,
+        chunk_size: chunk_size,
+        chunk_count: chunk_count,
+        file_sha256: file_sha256,
+        merkle_root: leaves[0]
+    };
+}
+
+// Build a synthetic or real `.pbw2bin1` container header + body for testing/packaging
+fn pack_pbw2bin1_container(model_id, format_version, weight_bytes) {
+    let hdr = str_to_bytes(PBW2_MAGIC + "|" + str(model_id) + "|v" + str(format_version) + "|");
+    let body = _bytes_of(weight_bytes);
+    let out = [];
+    let i = 0;
+    while i < len(hdr) { array_push(out, hdr[i]); i = i + 1; }
+    i = 0;
+    while i < len(body) { array_push(out, body[i]); i = i + 1; }
+    return out;
+}
+
+fn _canonical_envelope_message(model_id, version, byte_len, chunk_size, file_sha256, merkle_root) {
+    return PBW_SUPPLY_CHAIN_SCHEMA + "\n" +
+           "model_id=" + str(model_id) + "\n" +
+           "version=" + str(version) + "\n" +
+           "byte_len=" + str(byte_len) + "\n" +
+           "chunk_size=" + str(chunk_size) + "\n" +
+           "file_sha256=" + str(file_sha256) + "\n" +
+           "merkle_root=" + str(merkle_root);
+}
+
+fn create_offline_signing_keypair(key_id, seed_hex = nil) {
+    let kp = PKG.generate_publisher_keypair(seed_hex);
+    return map{
+        key_id: str(key_id),
+        algorithm: "ed25519",
+        public_key_hex: kp.public_key_hex,
+        secret_key_hex: kp.secret_key_hex,
+        key_fingerprint: SHA256.sha256_hex("pbw-pin:" + kp.public_key_hex)
+    };
+}
+
+// Sign a `.pbw2bin1` binary container offline using 1 or more Ed25519 signing keys
+fn sign_pbw2bin1_offline(model_id, version, pbw_bytes, signers, chunk_size = DEFAULT_CHUNK_SIZE) {
+    let raw = _bytes_of(pbw_bytes);
+    // Verify PBW2BIN1 magic prefix
+    let magic_b = str_to_bytes(PBW2_MAGIC);
+    if len(raw) < len(magic_b) {
+        throw "pbw_ed25519_supply_chain: container shorter than PBW2BIN1 magic";
+    }
+    let mi = 0;
+    while mi < len(magic_b) {
+        if raw[mi] != magic_b[mi] {
+            throw "pbw_ed25519_supply_chain: invalid PBW2BIN1 container magic";
+        }
+        mi = mi + 1;
+    }
+
+    let merkle = compute_pbw2_merkle(raw, chunk_size);
+    let canon_msg = _canonical_envelope_message(
+        model_id, version, merkle.byte_len, merkle.chunk_size, merkle.file_sha256, merkle.merkle_root
+    );
+
+    // Leverage PKG's pure-PBLang RFC 8032 Ed25519 signer via deterministic manifest signing on the exact payload
+    let sig_entries = [];
+    let si = 0;
+    while si < len(signers) {
+        let sk = signers[si];
+        // Sign exact canonical envelope bytes via pkg_semver_registry Ed25519 primitive
+        let m_wrap = PKG.sign_package_manifest(map{
+            name: "pbw-envelope",
+            version: "1.0.0",
+            dependencies: map{},
+            files: map{ "envelope.txt": canon_msg }
+        }, sk.secret_key_hex);
+        array_push(sig_entries, map{
+            key_id: str(sk.key_id),
+            algorithm: "ed25519",
+            signer_public_key: m_wrap.publisher_public_key,
+            envelope_manifest_sha256: m_wrap.manifest_sha256,
+            signature_hex: m_wrap.signature_hex
+        });
+        si = si + 1;
+    }
+
+    return map{
+        schema: PBW_SUPPLY_CHAIN_SCHEMA,
+        model_id: str(model_id),
+        version: str(version),
+        byte_len: merkle.byte_len,
+        chunk_size: merkle.chunk_size,
+        chunk_count: merkle.chunk_count,
+        file_sha256: merkle.file_sha256,
+        merkle_root: merkle.merkle_root,
+        signatures: sig_entries
+    };
+}
+
+// Offline Fail-Closed Verification against Pinned Public Keys (`pinned_keys_map`: key_id -> pubkey_hex)
+// NEVER trusts keys embedded inside the manifest! Requires `min_quorum` valid distinct pinned signatures.
+fn verify_pbw2bin1_offline(pbw_bytes, signed_manifest, pinned_keys_map, min_quorum = 1) {
+    if not is_map(signed_manifest) or (try signed_manifest.schema catch "") != PBW_SUPPLY_CHAIN_SCHEMA {
+        return map{ ok: false, reason: "invalid or unsupported supply-chain manifest schema" };
+    }
+    if not is_map(pinned_keys_map) or len(map_keys(pinned_keys_map)) == 0 {
+        return map{ ok: false, reason: "offline pinned_keys_map is empty; failing closed" };
+    }
+    if min_quorum < 1 {
+        return map{ ok: false, reason: "min_quorum must be >= 1" };
+    }
+
+    let raw = _bytes_of(pbw_bytes);
+    let magic_b = str_to_bytes(PBW2_MAGIC);
+    if len(raw) < len(magic_b) {
+        return map{ ok: false, reason: "pbw2bin1 payload truncated" };
+    }
+    let mi = 0;
+    while mi < len(magic_b) {
+        if raw[mi] != magic_b[mi] {
+            return map{ ok: false, reason: "pbw2bin1 magic mismatch" };
+        }
+        mi = mi + 1;
+    }
+
+    // 1. Recompute live SHA-256 and Merkle root directly from `.pbw2bin1` bytes
+    let csz = try signed_manifest.chunk_size catch DEFAULT_CHUNK_SIZE;
+    let live = compute_pbw2_merkle(raw, csz);
+    if live.byte_len != (try signed_manifest.byte_len catch -1) {
+        return map{ ok: false, reason: "pbw2bin1 byte length mismatch against manifest" };
+    }
+    if not constant_time_eq(live.file_sha256, str(try signed_manifest.file_sha256 catch "")) {
+        return map{ ok: false, reason: "pbw2bin1 file_sha256 mismatch (payload tampered)" };
+    }
+    if not constant_time_eq(live.merkle_root, str(try signed_manifest.merkle_root catch "")) {
+        return map{ ok: false, reason: "pbw2bin1 Merkle root mismatch (payload tampered)" };
+    }
+
+    // 2. Reconstruct canonical signed envelope message from verified live measurements
+    let canon_msg = _canonical_envelope_message(
+        signed_manifest.model_id,
+        signed_manifest.version,
+        live.byte_len,
+        live.chunk_size,
+        live.file_sha256,
+        live.merkle_root
+    );
+
+    // 3. Verify Ed25519 signatures EXCLUSIVELY against offline pinned_keys_map
+    let sigs = try signed_manifest.signatures catch [];
+    if not is_array(sigs) or len(sigs) == 0 {
+        return map{ ok: false, reason: "manifest contains no Ed25519 signatures" };
+    }
+
+    let valid_signers = [];
+    let seen_ids = map{};
+    let rejected_reasons = [];
+    let i = 0;
+    while i < len(sigs) {
+        let se = sigs[i];
+        let kid = str(try se.key_id catch "");
+        if not map_has(pinned_keys_map, kid) {
+            array_push(rejected_reasons, "unpinned signer key_id '" + kid + "' rejected");
+            i = i + 1;
+            continue;
+        }
+        if map_has(seen_ids, kid) {
+            i = i + 1;
+            continue;
+        }
+        let pinned_pub = str(pinned_keys_map[kid]);
+        if _hex_to_bytes32(pinned_pub) == nil or _hex_to_bytes64(str(try se.signature_hex catch "")) == nil {
+            array_push(rejected_reasons, "malformed Ed25519 key or signature for '" + kid + "'");
+            i = i + 1;
+            continue;
+        }
+        // Reconstruct expected signed package wrapper & verify strictly against `pinned_pub`!
+        let fake_wrap = map{
+            schema: PKG.MANIFEST_SCHEMA,
+            name: "pbw-envelope",
+            version: "1.0.0",
+            dependencies: map{},
+            file_digests: map{ "envelope.txt": SHA256.sha256_hex(canon_msg) },
+            manifest_sha256: str(try se.envelope_manifest_sha256 catch ""),
+            signature_algorithm: "ed25519",
+            publisher_public_key: pinned_pub,
+            signature_hex: str(se.signature_hex)
+        };
+        let vres = PKG.verify_package_manifest(fake_wrap, pinned_pub, map{ "envelope.txt": canon_msg });
+        if vres.ok {
+            seen_ids[kid] = true;
+            array_push(valid_signers, kid);
+        } else {
+            array_push(rejected_reasons, "Ed25519 signature failed for pinned key '" + kid + "': " + vres.reason);
+        }
+        i = i + 1;
+    }
+
+    if len(valid_signers) < min_quorum {
+        return map{
+            ok: false,
+            reason: "offline Ed25519 pin verification failed (" + str(len(valid_signers)) + "/" + str(min_quorum) + " valid pinned signatures): " + str_join(rejected_reasons, "; "),
+            valid_signers: valid_signers
+        };
+    }
+
+    return map{
+        ok: true,
+        model_id: signed_manifest.model_id,
+        version: signed_manifest.version,
+        file_sha256: live.file_sha256,
+        merkle_root: live.merkle_root,
+        valid_signers: valid_signers,
+        quorum_met: true
+    };
+}
+
+export PBW_SUPPLY_CHAIN_SCHEMA, PBW2_MAGIC, DEFAULT_CHUNK_SIZE;
+export compute_pbw2_merkle, pack_pbw2bin1_container, create_offline_signing_keypair;
+export sign_pbw2bin1_offline, verify_pbw2bin1_offline;

@@ -1,0 +1,119 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// tests/sovereign_pbregistry_test.sapp — PBLang 6.7.0
+// Verification Suite for stdlib/pkg/sovereign_pbregistry.sapp
+
+let REG = import("stdlib:pkg/sovereign_pbregistry.sapp");
+
+let _passed = 0;
+let _failed = 0;
+
+fn check(name, cond) {
+    if cond {
+        _passed = _passed + 1;
+        print "  [PASS] " + name;
+    } else {
+        _failed = _failed + 1;
+        print "  [FAIL] " + name;
+    }
+}
+
+print "=== PBLang 6.7.0 Sovereign Package Registry (pbpkg) Verification Suite ===";
+
+// 1. Deterministic RFC 8032 Ed25519 publisher identities
+let pub_core = REG.create_publisher_identity("pblang-core", "1111111111111111111111111111111111111111111111111111111111111111");
+let pub_math = REG.create_publisher_identity("pbmath-lab", "2222222222222222222222222222222222222222222222222222222222222222");
+let pub_rogue = REG.create_publisher_identity("rogue-actor", "9999999999999999999999999999999999999999999999999999999999999999");
+check("ed25519_publisher_keypairs_valid",
+      len(pub_core.public_key_hex) == 64 and len(pub_math.public_key_hex) == 64 and pub_core.public_key_hex != pub_math.public_key_hex);
+
+// 2. Relative-path zero-trust normalization
+let n1 = REG.normalize_lockfile_path("/opt/workspace/vendor/crypto/mod.sapp", "/opt/workspace");
+let n2 = REG.normalize_lockfile_path("packages\\math\\./1.2.0//lib.sapp");
+let n3 = REG.normalize_lockfile_path("/home/alice/secret/pkg");
+let n4 = REG.normalize_lockfile_path("C:\\Users\\bob\\pkg");
+let n5 = REG.normalize_lockfile_path("vendor/../../etc/passwd");
+check("lockfile_path_strips_workspace_root", n1.ok and n1.path == "vendor/crypto/mod.sapp");
+check("lockfile_path_normalizes_backslashes_and_dots", n2.ok and n2.path == "packages/math/1.2.0/lib.sapp");
+check("lockfile_path_rejects_absolute_posix", not n3.ok);
+check("lockfile_path_rejects_windows_drive", not n4.ok);
+check("lockfile_path_rejects_parent_traversal", not n5.ok);
+
+// 3. Create registry & publish signed releases with transitive SemVer deps
+let reg = REG.create_registry("sovereign-local-mesh-v1", map{
+    "pblang-core": pub_core.public_key_hex,
+    "pbmath-lab": pub_math.public_key_hex
+});
+
+let r_c1 = REG.publish_package(reg, "pblang-core", pub_core.secret_key_hex, map{
+    name: "pb-crypto",
+    version: "1.0.0",
+    source_path: "/tmp/ws/vendor/pb-crypto-1.0.0",
+    workspace_root: "/tmp/ws",
+    dependencies: map{},
+    files: map{ "mod.sapp": "export fn hash(x) { return sha256(x); }" }
+});
+let r_c2 = REG.publish_package(reg, "pblang-core", pub_core.secret_key_hex, map{
+    name: "pb-crypto",
+    version: "1.2.0",
+    source_path: "vendor/pb-crypto-1.2.0",
+    dependencies: map{},
+    files: map{ "mod.sapp": "export fn hash(x) { return sha256(x); } // v1.2" }
+});
+let r_m1 = REG.publish_package(reg, "pbmath-lab", pub_math.secret_key_hex, map{
+    name: "pb-tensor",
+    version: "2.1.0",
+    source_path: "vendor/pb-tensor-2.1.0",
+    dependencies: map{ "pb-crypto": "^1.0.0" },
+    files: map{ "tensor.sapp": "export fn dot(a, b) { return a * b; }" }
+});
+check("signed_packages_published", r_c1.ok and r_c2.ok and r_m1.ok and len(r_m1.merkle_root) == 64);
+
+// 4. Reject untrusted publisher, wrong key, and immutable overwrite
+let r_rogue = REG.publish_package(reg, "rogue-actor", pub_rogue.secret_key_hex, map{
+    name: "evil-pkg", version: "1.0.0", files: map{ "x.sapp": "1" }
+});
+let r_mismatch = REG.publish_package(reg, "pblang-core", pub_math.secret_key_hex, map{
+    name: "spoof-pkg", version: "1.0.0", files: map{ "x.sapp": "1" }
+});
+let r_overwrite = REG.publish_package(reg, "pblang-core", pub_core.secret_key_hex, map{
+    name: "pb-crypto", version: "1.2.0", files: map{ "mod.sapp": "backdoor" }
+});
+check("rejects_untrusted_publisher", not r_rogue.ok);
+check("rejects_key_mismatch_publisher", not r_mismatch.ok);
+check("rejects_immutable_version_overwrite", not r_overwrite.ok);
+
+// 5. SemVer resolution + Ed25519 + Merkle verification + Zero-Trust Lockfile
+let sol = REG.resolve_and_verify(reg, map{ "pb-tensor": "^2.0.0" });
+check("semver_resolves_highest_compatible_1_2_0",
+      sol.ok and sol.resolved["pb-tensor"] == "2.1.0" and sol.resolved["pb-crypto"] == "1.2.0");
+check("lockfile_paths_strictly_relative",
+      sol.ok and len(sol.lockfile.packages) == 2 and
+      not str_starts_with(sol.lockfile.packages[0].source_path, "/"));
+
+let lv_ok = REG.verify_lockfile(sol.lockfile, reg);
+check("lockfile_verifies_cleanly", lv_ok.ok and lv_ok.verified_packages == 2);
+
+// 6. Export/import JSON round-trip with audit-chain verification
+let exported = REG.export_local_index_json(reg);
+let imp = REG.import_local_index_json(exported);
+check("registry_json_export_import_audit_verified", imp.ok and len(imp.audit_head_hash) == 64);
+
+// 7. Fail-closed tamper detection: 1-byte file tamper, lockfile tamper, audit log tamper
+let lv_tamper_file = REG.verify_lockfile(sol.lockfile, reg, map{
+    "pb-crypto": map{ "mod.sapp": "export fn hash(x) { return \"PWNED\"; }" }
+});
+check("fail_closed_on_artifact_file_tamper", not lv_tamper_file.ok and str_contains(lv_tamper_file.reason, "SHA-256 mismatch"));
+
+let bad_lock = json_parse(json_stringify(sol.lockfile));
+bad_lock.packages[0].source_path = "/etc/passwd";
+let lv_tamper_lock = REG.verify_lockfile(bad_lock, reg);
+check("fail_closed_on_lockfile_tamper", not lv_tamper_lock.ok);
+
+let bad_reg = json_parse(exported);
+bad_reg.audit_log[1].version = "9.9.9";
+let imp_tamper = REG.import_local_index_json(json_stringify(bad_reg));
+check("fail_closed_on_audit_chain_tamper", not imp_tamper.ok and str_contains(imp_tamper.reason, "tampered"));
+
+print "TOTAL: " + str(_passed) + "/" + str(_passed + _failed) + " passed";
+assert(_failed == 0, "sovereign_pbregistry tests failed: " + str(_failed));

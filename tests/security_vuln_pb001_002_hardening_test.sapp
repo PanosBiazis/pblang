@@ -1,0 +1,330 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// tests/security_vuln_pb001_002_hardening_test.sapp — PBLang 6.7.0
+// Live Stage-3 C99 Security Regression Suite for VULN-PB-001, VULN-PB-002 & --allow-fs-dir Jail.
+
+let _passed = 0;
+let _failed = 0;
+
+fn check(name, cond) {
+    if cond {
+        _passed = _passed + 1;
+        print "  [PASS] " + name;
+    } else {
+        _failed = _failed + 1;
+        print "  [FAIL] " + name;
+    }
+}
+
+fn self_pblang_bin() {
+    let w = try os_which("pblang") catch nil;
+    if w != nil and w != "" { return w; }
+    return "pblang";
+}
+
+fn repeat_str(s, count) {
+    let parts = [];
+    let i = 0;
+    while i < count {
+        array_push(parts, s);
+        i = i + 1;
+    }
+    return str_join(parts, "");
+}
+
+// ============================================================================
+// 1. --allow-fs-dir=<prefix> Realpath Containment Jail Tests
+// ============================================================================
+fn run_fs_jail_tests() {
+    let pbin = self_pblang_bin();
+    let pid_s = str(os_pid());
+    let base = path_join(fs_temp_dir(), "pblang_v670_jail_" + pid_s);
+    let safe_root = path_join(base, "safe");
+    let sibling_dir = path_join(base, "safe2");
+    let outside_file = path_join(base, "outside_secret.txt");
+    let sibling_file = path_join(sibling_dir, "sibling_secret.txt");
+    let inside_file = path_join(safe_root, "inside.txt");
+    let escape_link = path_join(safe_root, "link_to_outside.txt");
+    let dangling_link = path_join(safe_root, "dangling_escape.txt");
+    let dangling_target = path_join(base, "should_never_be_created.txt");
+
+    try fs_remove(base) catch nil;
+    fs_mkdirs(safe_root);
+    fs_mkdirs(sibling_dir);
+    fs_write(outside_file, "TOP_SECRET_OUTSIDE");
+    fs_write(sibling_file, "SIBLING_SECRET");
+    fs_write(inside_file, "SAFE_CONTENT_OK");
+
+    // Create symlinks via ln -s for real symlink escape & dangling symlink tests
+    let ln1 = proc_spawn_wait("ln", ["-s", outside_file, escape_link]);
+    let ln2 = proc_spawn_wait("ln", ["-s", dangling_target, dangling_link]);
+    check("setup_symlinks_created", ln1.exit_code == 0 and ln2.exit_code == 0);
+
+    let jail_flag = "--allow-fs-dir=" + safe_root;
+
+    // 1a. Allowed operations strictly inside jail root
+    let ok_code = "let p = " + json_stringify(inside_file) + "; " +
+                  "let c = fs_read(p); " +
+                  "let w = " + json_stringify(path_join(safe_root, "sub/new_ok.txt")) + "; " +
+                  "fs_mkdirs(" + json_stringify(path_join(safe_root, "sub")) + "); " +
+                  "fs_write(w, \"WRITTEN_OK\"); " +
+                  "let r2 = fs_read(w); " +
+                  "let ls = fs_listdir(" + json_stringify(safe_root) + "); " +
+                  "print c + \"|\" + r2 + \"|\" + str(len(ls));";
+    let r_ok = proc_spawn_wait(pbin, ["run", "--sandbox", jail_flag, "-e", ok_code]);
+    check("fs_jail_allows_inside_rw_mkdir_listdir",
+          r_ok.exit_code == 0 and str_contains(r_ok.stdout, "SAFE_CONTENT_OK|WRITTEN_OK|"));
+
+    // 1b. Block `..` path traversal reading outside file
+    let trav_path = safe_root + "/../outside_secret.txt";
+    let r_trav = proc_spawn_wait(pbin, ["run", "--sandbox", jail_flag, "-e",
+        "print fs_read(" + json_stringify(trav_path) + ");"]);
+    check("fs_jail_blocks_dotdot_traversal_read",
+          r_trav.exit_code != 0 and str_contains(r_trav.stderr, "--allow-fs-dir jail"));
+
+    // 1c. Block `..` traversal writing a brand-new file outside root
+    let trav_write = safe_root + "/../pwned_new.txt";
+    let r_tw = proc_spawn_wait(pbin, ["run", "--sandbox", jail_flag, "-e",
+        "fs_write(" + json_stringify(trav_write) + ", \"PWN\");"]);
+    check("fs_jail_blocks_dotdot_traversal_write",
+          r_tw.exit_code != 0 and str_contains(r_tw.stderr, "--allow-fs-dir jail") and not fs_exists(path_join(base, "pwned_new.txt")));
+
+    // 1d. Block non-existent nested `..` traversal
+    let trav_nest = safe_root + "/no_such_dir/../../outside_secret.txt";
+    let r_tn = proc_spawn_wait(pbin, ["run", "--sandbox", jail_flag, "-e",
+        "print fs_read(" + json_stringify(trav_nest) + ");"]);
+    check("fs_jail_blocks_nonexistent_nested_dotdot",
+          r_tn.exit_code != 0 and str_contains(r_tn.stderr, "--allow-fs-dir jail"));
+
+    // 1e. Block symlink pointing outside root
+    let r_sym = proc_spawn_wait(pbin, ["run", "--sandbox", jail_flag, "-e",
+        "print fs_read(" + json_stringify(escape_link) + ");"]);
+    check("fs_jail_blocks_symlink_escape",
+          r_sym.exit_code != 0 and str_contains(r_sym.stderr, "--allow-fs-dir jail") and not str_contains(r_sym.stdout, "TOP_SECRET_OUTSIDE"));
+
+    // 1f. Block dangling symlink write escape
+    let r_dang = proc_spawn_wait(pbin, ["run", "--sandbox", jail_flag, "-e",
+        "fs_write(" + json_stringify(dangling_link) + ", \"ESCAPED\");"]);
+    check("fs_jail_blocks_dangling_symlink_write",
+          r_dang.exit_code != 0 and str_contains(r_dang.stderr, "jail") and not fs_exists(dangling_target));
+
+    // 1g. Block sibling prefix-collision directory (`/safe2` vs `/safe`)
+    let r_sib = proc_spawn_wait(pbin, ["run", "--sandbox", jail_flag, "-e",
+        "print fs_read(" + json_stringify(sibling_file) + ");"]);
+    check("fs_jail_blocks_sibling_prefix_collision",
+          r_sib.exit_code != 0 and str_contains(r_sib.stderr, "--allow-fs-dir jail"));
+
+    // 1h. Block fs_remove / fs_listdir / fs_stat outside root
+    let r_rm = proc_spawn_wait(pbin, ["run", "--sandbox", jail_flag, "-e",
+        "fs_remove(" + json_stringify(outside_file) + ");"]);
+    let r_ls = proc_spawn_wait(pbin, ["run", "--sandbox", jail_flag, "-e",
+        "print fs_listdir(" + json_stringify(base) + ");"]);
+    let r_st = proc_spawn_wait(pbin, ["run", "--sandbox", jail_flag, "-e",
+        "print fs_stat(" + json_stringify(outside_file) + ");"]);
+    check("fs_jail_blocks_remove_listdir_stat_outside",
+          r_rm.exit_code != 0 and fs_exists(outside_file) and r_ls.exit_code != 0 and r_st.exit_code != 0);
+
+    // 1i. Inherited jail inside spawn() worker thread
+    let thr_code = "let t = spawn(fn() { return fs_read(" + json_stringify(outside_file) + "); }); print join(t);";
+    let r_thr = proc_spawn_wait(pbin, ["run", "--sandbox", "--allow-spawn", jail_flag, "-e", thr_code]);
+    check("fs_jail_enforced_in_spawned_child_thread",
+          r_thr.exit_code != 0 and not str_contains(r_thr.stdout, "TOP_SECRET_OUTSIDE"));
+
+    try fs_remove(base) catch nil;
+}
+
+// ============================================================================
+// 2. http_upload_multipart() CRLF Rejection & Quote Escaping (VULN-PB-002)
+// ============================================================================
+fn run_multipart_security_tests() {
+    // 2a. Reject CR/LF in form field name
+    let bad_fields = map{};
+    bad_fields["field\r\nX-Injected: evil"] = "hello";
+    let err1 = "";
+    try {
+        http_upload_multipart("http://127.0.0.1:1/upload", bad_fields, nil);
+    } catch e {
+        err1 = str(e);
+    }
+    check("multipart_rejects_crlf_in_form_field_name", str_contains(err1, "forbidden CR/LF"));
+
+    // 2b. Reject CR/LF in file field_name
+    let err2 = "";
+    try {
+        http_upload_multipart("http://127.0.0.1:1/upload", nil, [
+            map{ name: "f\r\nEvil: 1", filename: "ok.txt", content_type: "text/plain", data: "abc" }
+        ]);
+    } catch e {
+        err2 = str(e);
+    }
+    check("multipart_rejects_crlf_in_file_field_name", str_contains(err2, "forbidden CR/LF"));
+
+    // 2c. Reject CR/LF in filename
+    let err3 = "";
+    try {
+        http_upload_multipart("http://127.0.0.1:1/upload", nil, [
+            map{ name: "file", filename: "a.txt\"\r\nX-Pwn: yes", content_type: "text/plain", data: "abc" }
+        ]);
+    } catch e {
+        err3 = str(e);
+    }
+    check("multipart_rejects_crlf_in_filename", str_contains(err3, "forbidden CR/LF"));
+
+    // 2d. Reject LF in content_type
+    let err4 = "";
+    try {
+        http_upload_multipart("http://127.0.0.1:1/upload", nil, [
+            map{ name: "file", filename: "ok.txt", content_type: "text/plain\nX-Evil: 1", data: "abc" }
+        ]);
+    } catch e {
+        err4 = str(e);
+    }
+    check("multipart_rejects_lf_in_content_type", str_contains(err4, "forbidden CR/LF"));
+
+    // 2e. Verify quote escaping on live loopback wire
+    let srv = tcp_listen("127.0.0.1:0");
+    let addr = tcp_local_addr(srv);
+    let url = "http://" + addr + "/mp";
+    let t = spawn(fn() {
+        let cs = tcp_accept(srv);
+        let req = tcp_read_until(cs, "--\r\n", 8192);
+        tcp_write(cs, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
+        tcp_close(cs);
+        return req;
+    });
+    let fields = map{};
+    fields["meta\"key"] = "val1";
+    let resp = http_upload_multipart(url, fields, [
+        map{ name: "up\"field", filename: "evil\"name.bin", content_type: "application/octet-stream", data: "PAYLOAD" }
+    ]);
+    let raw_wire = join(t);
+    tcp_close(srv);
+    check("multipart_escapes_quotes_on_wire",
+          resp.status == 200 and
+          str_contains(raw_wire, "name=\"meta\\\"key\"") and
+          str_contains(raw_wire, "name=\"up\\\"field\"; filename=\"evil\\\"name.bin\""));
+}
+
+// ============================================================================
+// 3. HTTP Header (16 KiB), Chunk-Line, Trailer & Body Caps (All Framing Modes)
+// ============================================================================
+fn run_http_cap_tests() {
+    let pbin = self_pblang_bin();
+
+    // 3a. 16 KiB header cap (default)
+    let srv_hdr = tcp_listen("127.0.0.1:0");
+    let url_hdr = "http://" + tcp_local_addr(srv_hdr) + "/bighdr";
+    let t_hdr = spawn(fn() {
+        let cs = tcp_accept(srv_hdr);
+        tcp_read_until(cs, "\r\n\r\n", 2048);
+        let big = "HTTP/1.1 200 OK\r\nX-Pad: " + repeat_str("A", 18000) + "\r\nContent-Length: 2\r\n\r\nOK";
+        try tcp_write(cs, big) catch nil;
+        tcp_close(cs);
+        return true;
+    });
+    let err_hdr = "";
+    try { http_request("GET", url_hdr); } catch e { err_hdr = str(e); }
+    join(t_hdr);
+    tcp_close(srv_hdr);
+    check("http_rejects_headers_over_16kib", str_contains(err_hdr, "headers exceed"));
+
+    // 3b. Chunk-size line over 16 KiB cap
+    let srv_cl = tcp_listen("127.0.0.1:0");
+    let url_cl = "http://" + tcp_local_addr(srv_cl) + "/bigchunkline";
+    let t_cl = spawn(fn() {
+        let cs = tcp_accept(srv_cl);
+        tcp_read_until(cs, "\r\n\r\n", 2048);
+        let payload = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4;" + repeat_str("x", 18000) + "\r\nTEST\r\n0\r\n\r\n";
+        try tcp_write(cs, payload) catch nil;
+        tcp_close(cs);
+        return true;
+    });
+    let err_cl = "";
+    try { http_request("GET", url_cl); } catch e { err_cl = str(e); }
+    join(t_cl);
+    tcp_close(srv_cl);
+    check("http_rejects_chunk_line_over_16kib", str_contains(err_cl, "chunk-size line exceeds"));
+
+    // 3c. Chunked trailer over 16 KiB cap
+    let srv_tr = tcp_listen("127.0.0.1:0");
+    let url_tr = "http://" + tcp_local_addr(srv_tr) + "/bigtrailer";
+    let t_tr = spawn(fn() {
+        let cs = tcp_accept(srv_tr);
+        tcp_read_until(cs, "\r\n\r\n", 2048);
+        let payload = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nOK\r\n0\r\nX-Tr: " + repeat_str("T", 18000) + "\r\n\r\n";
+        try tcp_write(cs, payload) catch nil;
+        tcp_close(cs);
+        return true;
+    });
+    let err_tr = "";
+    try { http_request("GET", url_tr); } catch e { err_tr = str(e); }
+    join(t_tr);
+    tcp_close(srv_tr);
+    check("http_rejects_chunked_trailer_over_16kib", str_contains(err_tr, "chunked trailer exceeds"));
+
+    // 3d. Configurable body cap across Content-Length, chunked, and close-delimited
+    env_set("PBLANG_HTTP_MAX_BODY_BYTES", "1024");
+
+    // 3d-i. Content-Length > cap
+    let srv_b1 = tcp_listen("127.0.0.1:0");
+    let url_b1 = "http://" + tcp_local_addr(srv_b1) + "/cl";
+    let t_b1 = spawn(fn() {
+        let cs = tcp_accept(srv_b1);
+        tcp_read_until(cs, "\r\n\r\n", 2048);
+        let resp_s = "HTTP/1.1 200 OK\r\nContent-Length: 2048\r\nConnection: close\r\n\r\n" + repeat_str("B", 2048);
+        try tcp_write(cs, resp_s) catch nil;
+        tcp_close(cs);
+        return true;
+    });
+    let err_b1 = "";
+    try { http_request("GET", url_b1); } catch e { err_b1 = str(e); }
+    join(t_b1);
+    tcp_close(srv_b1);
+    check("http_content_length_enforces_body_cap", str_contains(err_b1, "Content-Length") and str_contains(err_b1, "exceeds"));
+
+    // 3d-ii. Chunked body > cap
+    let srv_b2 = tcp_listen("127.0.0.1:0");
+    let url_b2 = "http://" + tcp_local_addr(srv_b2) + "/chk";
+    let t_b2 = spawn(fn() {
+        let cs = tcp_accept(srv_b2);
+        tcp_read_until(cs, "\r\n\r\n", 2048);
+        let c800 = repeat_str("C", 800);
+        let resp_s = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n320\r\n" + c800 + "\r\n320\r\n" + c800 + "\r\n0\r\n\r\n";
+        try tcp_write(cs, resp_s) catch nil;
+        tcp_close(cs);
+        return true;
+    });
+    let err_b2 = "";
+    try { http_request("GET", url_b2); } catch e { err_b2 = str(e); }
+    join(t_b2);
+    tcp_close(srv_b2);
+    check("http_chunked_enforces_body_cap", str_contains(err_b2, "chunked body exceeds"));
+
+    // 3d-iii. Close-delimited body > cap
+    let srv_b3 = tcp_listen("127.0.0.1:0");
+    let url_b3 = "http://" + tcp_local_addr(srv_b3) + "/close";
+    let t_b3 = spawn(fn() {
+        let cs = tcp_accept(srv_b3);
+        tcp_read_until(cs, "\r\n\r\n", 2048);
+        let resp_s = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + repeat_str("D", 2048);
+        try tcp_write(cs, resp_s) catch nil;
+        tcp_close(cs);
+        return true;
+    });
+    let err_b3 = "";
+    try { http_request("GET", url_b3); } catch e { err_b3 = str(e); }
+    join(t_b3);
+    tcp_close(srv_b3);
+    check("http_close_delimited_enforces_body_cap", str_contains(err_b3, "response body exceeds"));
+
+    // Restore default
+    env_set("PBLANG_HTTP_MAX_BODY_BYTES", "");
+    let _unused = pbin;
+}
+
+print "=== PBLang 6.7.0 Security Hardening Regression Suite (VULN-PB-001 / VULN-PB-002 / --allow-fs-dir) ===";
+run_fs_jail_tests();
+run_multipart_security_tests();
+run_http_cap_tests();
+print "TOTAL: " + str(_passed) + "/" + str(_passed + _failed) + " passed";
+assert(_failed == 0, "Security hardening regression failed: " + str(_failed) + " failures");

@@ -97,8 +97,8 @@ typedef int zr_sock_t;
 #include <string.h>
 #include <time.h>
 
-#define PBLANG_ZR_VERSION "6.6.0"
-#define PBLANG_ZR_BANNER  "pblang 6.6.0 (sovereign zero-rust runtime)"
+#define PBLANG_ZR_VERSION "6.7.0"
+#define PBLANG_ZR_BANNER  "pblang 6.7.0 (sovereign zero-rust runtime)"
 
 #if defined(__GNUC__) || defined(__clang__)
 #define ZR_LIKELY(x)   __builtin_expect(!!(x), 1)
@@ -289,9 +289,20 @@ static inline void zr_buf_reserve(ZrBuf *b, size_t extra) {
         abort();
     }
     size_t need = b->len + extra + 1;
+    if (need > SIZE_MAX / 2) {
+        fprintf(stderr, "pblang-zr: buffer capacity overflow\n");
+        abort();
+    }
     if (need <= b->cap && b->data != NULL) return;
-    size_t ncap = b->cap ? b->cap * 2 : 64;
-    while (ncap < need) ncap *= 2;
+    size_t ncap = (b->cap && b->cap <= SIZE_MAX / 2) ? b->cap * 2 : 64;
+    if (ncap < 64) ncap = 64;
+    while (ncap < need) {
+        if (ncap > SIZE_MAX / 2) {
+            ncap = need;
+            break;
+        }
+        ncap *= 2;
+    }
     b->data = (char *)zr_xrealloc(b->data, ncap);
     b->cap = ncap;
 }

@@ -1,0 +1,93 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// tests/pbw_ed25519_supply_chain_test.sapp — PBLang 6.7.0 (Stratum-11)
+// Proves Offline Ed25519 Asymmetric Signature Pinning for `.pbw2bin1` Merkle Roots:
+// Attacker modifying BOTH `.pbw2bin1` AND manifest (even re-signing with rogue Ed25519 key)
+// is 100% REJECTED fail-closed!
+
+let SC = import("stdlib:ai/pbw_ed25519_supply_chain.sapp");
+
+let _passed = 0;
+let _failed = 0;
+
+fn check(name, cond) {
+    if cond {
+        _passed = _passed + 1;
+        print "  [PASS] " + name;
+    } else {
+        _failed = _failed + 1;
+        print "  [FAIL] " + name;
+    }
+}
+
+print "=== PBLang 6.7.0 Stratum-11 Offline Ed25519 .pbw2bin1 Supply-Chain Suite ===";
+
+// 1. Offline publisher & release-quorum keypairs + rogue attacker keypair
+let k_rel1 = SC.create_offline_signing_keypair("release-root-1", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+let k_rel2 = SC.create_offline_signing_keypair("release-root-2", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+let k_rogue = SC.create_offline_signing_keypair("release-root-1", "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+
+let pinned_single = map{ "release-root-1": k_rel1.public_key_hex };
+let pinned_quorum = map{
+    "release-root-1": k_rel1.public_key_hex,
+    "release-root-2": k_rel2.public_key_hex
+};
+
+// 2. Pack realistic `.pbw2bin1` container (>2 chunks at chunk_size=256 so Merkle tree has depth >= 2)
+let weights = [];
+let i = 0;
+while i < 700 {
+    array_push(weights, num_mod(i * 37 + 11, 256));
+    i = i + 1;
+}
+let pbw_bytes = SC.pack_pbw2bin1_container("nooprism-sdw-v87-omni8", 4, weights);
+
+let signed_1 = SC.sign_pbw2bin1_offline("nooprism-sdw-v87-omni8", "8.7.0", pbw_bytes, [k_rel1], 256);
+let v_ok = SC.verify_pbw2bin1_offline(pbw_bytes, signed_1, pinned_single, 1);
+check("legitimate_pbw2bin1_passes_offline_ed25519_pin",
+      v_ok.ok and v_ok.quorum_met and len(v_ok.merkle_root) == 64 and signed_1.chunk_count >= 3);
+
+// 3. 2-of-2 multi-signer quorum verification
+let signed_2 = SC.sign_pbw2bin1_offline("nooprism-sdw-v87-omni8", "8.7.0", pbw_bytes, [k_rel1, k_rel2], 256);
+let v_q2 = SC.verify_pbw2bin1_offline(pbw_bytes, signed_2, pinned_quorum, 2);
+let v_q2_fail_single = SC.verify_pbw2bin1_offline(pbw_bytes, signed_1, pinned_quorum, 2);
+check("quorum_2of2_passes_and_1of2_fails_closed", v_q2.ok and not v_q2_fail_single.ok);
+
+// 4. Single-byte tamper on `.pbw2bin1` alone -> rejected by SHA-256 / Merkle check
+let pbw_bitflip = slice(pbw_bytes, 0, len(pbw_bytes));
+pbw_bitflip[len(pbw_bitflip) - 1] = bit_xor(pbw_bitflip[len(pbw_bitflip) - 1], 1);
+let v_flip = SC.verify_pbw2bin1_offline(pbw_bitflip, signed_1, pinned_single, 1);
+check("single_bit_flip_in_pbw2bin1_rejected", not v_flip.ok and str_contains(v_flip.reason, "mismatch"));
+
+// 5. FULL SUPPLY-CHAIN ATTACK: Attacker modifies BOTH `.pbw2bin1` AND rewrites manifest hashes!
+let evil_pbw = slice(pbw_bytes, 0, len(pbw_bytes));
+evil_pbw[50] = bit_xor(evil_pbw[50], 0xFF);
+let evil_merkle = SC.compute_pbw2_merkle(evil_pbw, 256);
+
+// 5a. Attacker updates file_sha256 & merkle_root in manifest but keeps original Ed25519 signature
+let rewritten_manifest = json_parse(json_stringify(signed_1));
+rewritten_manifest.file_sha256 = evil_merkle.file_sha256;
+rewritten_manifest.merkle_root = evil_merkle.merkle_root;
+let v_atk1 = SC.verify_pbw2bin1_offline(evil_pbw, rewritten_manifest, pinned_single, 1);
+check("dual_tamper_pbw_plus_manifest_hash_rewrite_rejected",
+      not v_atk1.ok and str_contains(v_atk1.reason, "pin verification failed"));
+
+// 5b. Attacker modifies BOTH `.pbw2bin1` AND re-signs a brand-new valid manifest with their own rogue Ed25519 key
+//     (even impersonating key_id="release-root-1" and embedding their own rogue pubkey in manifest!)
+let rogue_signed = SC.sign_pbw2bin1_offline("nooprism-sdw-v87-omni8", "8.7.0", evil_pbw, [k_rogue], 256);
+let v_atk2 = SC.verify_pbw2bin1_offline(evil_pbw, rogue_signed, pinned_single, 1);
+check("dual_tamper_with_rogue_ed25519_resign_rejected_fail_closed",
+      not v_atk2.ok and str_contains(v_atk2.reason, "pin verification failed"));
+
+// 6. Metadata downgrade attack (version tampered from 8.7.0 -> 8.6.0 on valid payload)
+let downgrade_m = json_parse(json_stringify(signed_1));
+downgrade_m.version = "8.6.0";
+let v_down = SC.verify_pbw2bin1_offline(pbw_bytes, downgrade_m, pinned_single, 1);
+check("manifest_version_downgrade_rejected", not v_down.ok);
+
+// 7. Empty pinned keyring fails closed
+let v_empty_pin = SC.verify_pbw2bin1_offline(pbw_bytes, signed_1, map{}, 1);
+check("empty_pinned_keyring_fails_closed", not v_empty_pin.ok);
+
+print "TOTAL: " + str(_passed) + "/" + str(_passed + _failed) + " passed";
+assert(_failed == 0, "pbw_ed25519_supply_chain tests failed: " + str(_failed));

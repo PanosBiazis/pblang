@@ -484,8 +484,62 @@ typedef struct {
     size_t ffi_allowed_libs_len;
     char **ffi_allowed_syms;
     size_t ffi_allowed_syms_len;
+    char **fs_allowed_dirs;
+    size_t fs_allowed_dirs_len;
     uint32_t io_timeout_ms;
 } ZrCaps;
+
+static inline void zr_caps_free_lists(ZrCaps *c) {
+    if (!c) return;
+    for (size_t i = 0; i < c->ffi_allowed_libs_len; i++) free(c->ffi_allowed_libs[i]);
+    free(c->ffi_allowed_libs);
+    c->ffi_allowed_libs = NULL;
+    c->ffi_allowed_libs_len = 0;
+    for (size_t i = 0; i < c->ffi_allowed_syms_len; i++) free(c->ffi_allowed_syms[i]);
+    free(c->ffi_allowed_syms);
+    c->ffi_allowed_syms = NULL;
+    c->ffi_allowed_syms_len = 0;
+    for (size_t i = 0; i < c->fs_allowed_dirs_len; i++) free(c->fs_allowed_dirs[i]);
+    free(c->fs_allowed_dirs);
+    c->fs_allowed_dirs = NULL;
+    c->fs_allowed_dirs_len = 0;
+}
+
+static inline void zr_caps_clone_lists(ZrCaps *dst, const ZrCaps *src) {
+    dst->ffi_allowed_libs = NULL;
+    dst->ffi_allowed_libs_len = 0;
+    dst->ffi_allowed_syms = NULL;
+    dst->ffi_allowed_syms_len = 0;
+    dst->fs_allowed_dirs = NULL;
+    dst->fs_allowed_dirs_len = 0;
+    if (!src) return;
+    if (src->ffi_allowed_libs_len > 0 && src->ffi_allowed_libs) {
+        dst->ffi_allowed_libs = (char **)zr_xmalloc(src->ffi_allowed_libs_len * sizeof(char *));
+        dst->ffi_allowed_libs_len = src->ffi_allowed_libs_len;
+        for (size_t i = 0; i < src->ffi_allowed_libs_len; i++)
+            dst->ffi_allowed_libs[i] = zr_xstrdup(src->ffi_allowed_libs[i]);
+    }
+    if (src->ffi_allowed_syms_len > 0 && src->ffi_allowed_syms) {
+        dst->ffi_allowed_syms = (char **)zr_xmalloc(src->ffi_allowed_syms_len * sizeof(char *));
+        dst->ffi_allowed_syms_len = src->ffi_allowed_syms_len;
+        for (size_t i = 0; i < src->ffi_allowed_syms_len; i++)
+            dst->ffi_allowed_syms[i] = zr_xstrdup(src->ffi_allowed_syms[i]);
+    }
+    if (src->fs_allowed_dirs_len > 0 && src->fs_allowed_dirs) {
+        dst->fs_allowed_dirs = (char **)zr_xmalloc(src->fs_allowed_dirs_len * sizeof(char *));
+        dst->fs_allowed_dirs_len = src->fs_allowed_dirs_len;
+        for (size_t i = 0; i < src->fs_allowed_dirs_len; i++)
+            dst->fs_allowed_dirs[i] = zr_xstrdup(src->fs_allowed_dirs[i]);
+    }
+}
+
+static inline void zr_caps_add_fs_dir(ZrCaps *c, const char *canon_dir) {
+    if (!c || !canon_dir || !canon_dir[0]) return;
+    size_t n = c->fs_allowed_dirs_len;
+    c->fs_allowed_dirs = (char **)zr_xrealloc(c->fs_allowed_dirs, (n + 1) * sizeof(char *));
+    c->fs_allowed_dirs[n] = zr_xstrdup(canon_dir);
+    c->fs_allowed_dirs_len = n + 1;
+}
 
 static inline void zr_caps_init_default(ZrCaps *c) {
     memset(c, 0, sizeof(*c));
@@ -4550,10 +4604,7 @@ static void vm_free(PbVM *vm) {
     free(vm->current_file);
     free(vm->stdlib_root);
     free(vm->exe_path);
-    for (size_t i = 0; i < vm->caps.ffi_allowed_libs_len; i++) free(vm->caps.ffi_allowed_libs[i]);
-    free(vm->caps.ffi_allowed_libs);
-    for (size_t i = 0; i < vm->caps.ffi_allowed_syms_len; i++) free(vm->caps.ffi_allowed_syms[i]);
-    free(vm->caps.ffi_allowed_syms);
+    zr_caps_free_lists(&vm->caps);
     memset(vm, 0, sizeof(*vm));
 }
 

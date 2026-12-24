@@ -3340,22 +3340,7 @@ static void *zr_spawn_worker_entry(void *raw) {
     vm_init(cvm);
     cvm->caps = t->caps;
     cvm->taint_guard_enabled = t->taint_guard;
-    cvm->caps.ffi_allowed_libs = NULL;
-    cvm->caps.ffi_allowed_libs_len = 0;
-    cvm->caps.ffi_allowed_syms = NULL;
-    cvm->caps.ffi_allowed_syms_len = 0;
-    if (t->caps.ffi_allowed_libs_len > 0 && t->caps.ffi_allowed_libs) {
-        cvm->caps.ffi_allowed_libs = (char **)zr_xmalloc(t->caps.ffi_allowed_libs_len * sizeof(char *));
-        cvm->caps.ffi_allowed_libs_len = t->caps.ffi_allowed_libs_len;
-        for (size_t i = 0; i < t->caps.ffi_allowed_libs_len; i++)
-            cvm->caps.ffi_allowed_libs[i] = zr_xstrdup(t->caps.ffi_allowed_libs[i]);
-    }
-    if (t->caps.ffi_allowed_syms_len > 0 && t->caps.ffi_allowed_syms) {
-        cvm->caps.ffi_allowed_syms = (char **)zr_xmalloc(t->caps.ffi_allowed_syms_len * sizeof(char *));
-        cvm->caps.ffi_allowed_syms_len = t->caps.ffi_allowed_syms_len;
-        for (size_t i = 0; i < t->caps.ffi_allowed_syms_len; i++)
-            cvm->caps.ffi_allowed_syms[i] = zr_xstrdup(t->caps.ffi_allowed_syms[i]);
-    }
+    zr_caps_clone_lists(&cvm->caps, &t->caps);
     if (t->stdlib_root) cvm->stdlib_root = zr_xstrdup(t->stdlib_root);
     if (t->current_file) cvm->current_file = zr_xstrdup(t->current_file);
 

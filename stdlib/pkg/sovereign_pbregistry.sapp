@@ -1,0 +1,428 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/pkg/sovereign_pbregistry.sapp — PBLang 6.7.0
+// Decentralized / Local Sovereign Package Registry Protocol (`pbpkg`):
+//   - SHA-256 file digests + deterministic Merkle root per package release
+//   - RFC 8032 Ed25519 signed package manifests with pinned trusted publisher roots
+//   - SemVer 2.0.0 conflict-driven transitive dependency resolution
+//   - Hash-chained immutable transparency log (tamper-evident audit chain)
+//   - Zero-trust lockfile emission & strict relative-path normalization (zero host path leaks)
+
+let PKG = import("stdlib:pkg_semver_registry.sapp");
+let SHA256 = import("stdlib:sha256_pb.sapp");
+
+let PBREGISTRY_PROTOCOL = "pblang.pbpkg.sovereign-registry.v1";
+let LOCKFILE_SCHEMA = "pblang.pbpkg.zero-trust-lock.v1";
+
+fn _is_valid_pkg_name(name) {
+    if type(name) != "string" or len(name) == 0 or len(name) > 96 { return false; }
+    let i = 0;
+    while i < len(name) {
+        let c = strcharcodeat(name, i);
+        let ok = (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 45 or c == 95;
+        if not ok { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn _compute_files_merkle_root(file_digests) {
+    let keys = array_sort(map_keys(file_digests));
+    if len(keys) == 0 {
+        return SHA256.sha256_hex("pbpkg:empty-tree:v1");
+    }
+    let leaves = [];
+    let i = 0;
+    while i < len(keys) {
+        let k = keys[i];
+        let leaf = SHA256.sha256_hex("leaf:" + k + ":" + str(file_digests[k]));
+        array_push(leaves, leaf);
+        i = i + 1;
+    }
+    while len(leaves) > 1 {
+        let next_lvl = [];
+        let j = 0;
+        while j < len(leaves) {
+            let left = leaves[j];
+            let right = if j + 1 < len(leaves) { leaves[j + 1] } else { left };
+            array_push(next_lvl, SHA256.sha256_hex("node:" + left + ":" + right));
+            j = j + 2;
+        }
+        leaves = next_lvl;
+    }
+    return leaves[0];
+}
+
+// ============================================================================
+// Zero-Trust Relative Path Normalization (No Absolute / Personal Host Paths)
+// ============================================================================
+fn normalize_lockfile_path(raw_path, workspace_root = nil) {
+    if type(raw_path) != "string" {
+        return map{ ok: false, error: "path must be string" };
+    }
+    let s = str_trim(str_replace(raw_path, "\\", "/"));
+    if s == "" {
+        return map{ ok: false, error: "empty path" };
+    }
+    // Strip workspace_root prefix if explicitly supplied
+    if workspace_root != nil and type(workspace_root) == "string" and workspace_root != "" {
+        let wr = str_trim(str_replace(workspace_root, "\\", "/"));
+        while len(wr) > 1 and str_ends_with(wr, "/") {
+            wr = str_slice(wr, 0, len(wr) - 1);
+        }
+        if s == wr {
+            s = ".";
+        } elif str_starts_with(s, wr + "/") {
+            s = str_slice(s, len(wr) + 1, len(s));
+        }
+    }
+    // Reject absolute POSIX paths, Windows drive paths, UNC paths, and URI schemes
+    if str_starts_with(s, "/") or str_starts_with(s, "~") or str_contains(s, "://") {
+        return map{ ok: false, error: "absolute or host-specific path forbidden in zero-trust lockfile: " + s };
+    }
+    if len(s) >= 2 and str_slice(s, 1, 2) == ":" {
+        return map{ ok: false, error: "Windows drive path forbidden in zero-trust lockfile: " + s };
+    }
+    // Collapse segments and reject any upward `..` traversal
+    let parts = str_split(s, "/");
+    let clean = [];
+    let i = 0;
+    while i < len(parts) {
+        let seg = parts[i];
+        if seg == "" or seg == "." {
+            i = i + 1;
+            continue;
+        }
+        if seg == ".." {
+            return map{ ok: false, error: "parent traversal '..' forbidden in zero-trust lockfile path: " + raw_path };
+        }
+        if str_contains(seg, "\r") or str_contains(seg, "\n") {
+            return map{ ok: false, error: "control character forbidden in lockfile path" };
+        }
+        array_push(clean, seg);
+        i = i + 1;
+    }
+    let rel = if len(clean) == 0 { "." } else { str_join(clean, "/") };
+    return map{ ok: true, path: rel };
+}
+
+// ============================================================================
+// Publisher Identity & Sovereign Registry Construction
+// ============================================================================
+fn create_publisher_identity(publisher_id, seed_hex = nil) {
+    if not _is_valid_pkg_name(publisher_id) {
+        throw "sovereign_pbregistry: invalid publisher_id '" + str(publisher_id) + "'";
+    }
+    let kp = PKG.generate_publisher_keypair(seed_hex);
+    return map{
+        publisher_id: publisher_id,
+        algorithm: "ed25519",
+        public_key_hex: kp.public_key_hex,
+        secret_key_hex: kp.secret_key_hex,
+        key_fingerprint: SHA256.sha256_hex("pbpkg-key:" + kp.public_key_hex)
+    };
+}
+
+fn create_registry(registry_id, trusted_publishers = nil) {
+    let trusted = map{};
+    if trusted_publishers != nil and is_map(trusted_publishers) {
+        let pks = map_keys(trusted_publishers);
+        let i = 0;
+        while i < len(pks) {
+            trusted[pks[i]] = str(trusted_publishers[pks[i]]);
+            i = i + 1;
+        }
+    }
+    return map{
+        protocol: PBREGISTRY_PROTOCOL,
+        registry_id: str(registry_id),
+        trusted_publishers: trusted,
+        packages: map{},
+        audit_log: []
+    };
+}
+
+fn register_trusted_publisher(registry, publisher_id, public_key_hex) {
+    if not _is_valid_pkg_name(publisher_id) {
+        return map{ ok: false, reason: "invalid publisher_id" };
+    }
+    if type(public_key_hex) != "string" or len(public_key_hex) != 64 {
+        return map{ ok: false, reason: "Ed25519 public key must be 64 hex chars" };
+    }
+    registry.trusted_publishers[publisher_id] = public_key_hex;
+    return map{ ok: true, publisher_id: publisher_id, public_key_hex: public_key_hex };
+}
+
+fn _append_audit_entry(registry, action, pkg_name, pkg_version, manifest_sha256, merkle_root, publisher_id) {
+    let prev = if len(registry.audit_log) == 0 {
+        "0000000000000000000000000000000000000000000000000000000000000000"
+    } else {
+        registry.audit_log[len(registry.audit_log) - 1].entry_hash
+    };
+    let seq = len(registry.audit_log) + 1;
+    let payload = str(seq) + "|" + prev + "|" + action + "|" + pkg_name + "|" + pkg_version + "|" + manifest_sha256 + "|" + merkle_root + "|" + publisher_id;
+    let entry_hash = SHA256.sha256_hex(payload);
+    let rec = map{
+        seq: seq,
+        prev_hash: prev,
+        action: action,
+        package: pkg_name,
+        version: pkg_version,
+        manifest_sha256: manifest_sha256,
+        merkle_root: merkle_root,
+        publisher_id: publisher_id,
+        entry_hash: entry_hash
+    };
+    array_push(registry.audit_log, rec);
+    return rec;
+}
+
+fn verify_audit_chain(registry) {
+    if not is_map(registry) or not is_array(registry.audit_log) {
+        return map{ ok: false, reason: "invalid registry audit_log" };
+    }
+    let expected_prev = "0000000000000000000000000000000000000000000000000000000000000000";
+    let i = 0;
+    while i < len(registry.audit_log) {
+        let e = registry.audit_log[i];
+        if e.seq != i + 1 {
+            return map{ ok: false, reason: "audit sequence gap at index " + str(i) };
+        }
+        if not constant_time_eq(e.prev_hash, expected_prev) {
+            return map{ ok: false, reason: "audit prev_hash broken at seq " + str(e.seq) };
+        }
+        let payload = str(e.seq) + "|" + e.prev_hash + "|" + e.action + "|" + e.package + "|" + e.version + "|" + e.manifest_sha256 + "|" + e.merkle_root + "|" + e.publisher_id;
+        let calc = SHA256.sha256_hex(payload);
+        if not constant_time_eq(calc, e.entry_hash) {
+            return map{ ok: false, reason: "audit entry_hash tampered at seq " + str(e.seq) };
+        }
+        expected_prev = e.entry_hash;
+        i = i + 1;
+    }
+    return map{ ok: true, entries: len(registry.audit_log), head_hash: expected_prev };
+}
+
+// ============================================================================
+// Publish & Verify Signed Releases (Ed25519 + SHA-256 + Merkle Root)
+// ============================================================================
+fn publish_package(registry, publisher_id, secret_key_hex, pkg_spec) {
+    if not map_has(registry.trusted_publishers, publisher_id) {
+        return map{ ok: false, reason: "untrusted publisher: " + str(publisher_id) };
+    }
+    let name = str(try pkg_spec.name catch "");
+    let version = str(try pkg_spec.version catch "");
+    if not _is_valid_pkg_name(name) {
+        return map{ ok: false, reason: "invalid package name: " + name };
+    }
+    let sv = PKG.parse_semver(version);
+    if not sv.ok {
+        return map{ ok: false, reason: "invalid SemVer: " + sv.error };
+    }
+    if map_has(registry.packages, name) and map_has(registry.packages[name], sv.canonical) {
+        return map{ ok: false, reason: "immutable release already exists: " + name + "@" + sv.canonical };
+    }
+    let raw_rel = try pkg_spec.source_path catch ("packages/" + name + "/" + sv.canonical);
+    let norm_p = normalize_lockfile_path(raw_rel, try pkg_spec.workspace_root catch nil);
+    if not norm_p.ok {
+        return map{ ok: false, reason: norm_p.error };
+    }
+
+    let manifest_in = map{
+        name: name,
+        version: sv.canonical,
+        dependencies: if map_has(pkg_spec, "dependencies") and is_map(pkg_spec.dependencies) { pkg_spec.dependencies } else { map{} },
+        files: if map_has(pkg_spec, "files") and is_map(pkg_spec.files) { pkg_spec.files } else { map{} }
+    };
+    let signed = PKG.sign_package_manifest(manifest_in, secret_key_hex);
+    let pinned_pub = registry.trusted_publishers[publisher_id];
+    if not constant_time_eq(signed.publisher_public_key, pinned_pub) {
+        return map{ ok: false, reason: "signing key does not match pinned trusted publisher public key" };
+    }
+    let merkle_root = _compute_files_merkle_root(signed.file_digests);
+    let release = map{
+        protocol: PBREGISTRY_PROTOCOL,
+        publisher_id: publisher_id,
+        source_path: norm_p.path,
+        merkle_root: merkle_root,
+        signed_manifest: signed,
+        files: manifest_in.files
+    };
+
+    if not map_has(registry.packages, name) {
+        registry.packages[name] = map{};
+    }
+    registry.packages[name][sv.canonical] = release;
+    let audit = _append_audit_entry(registry, "publish", name, sv.canonical, signed.manifest_sha256, merkle_root, publisher_id);
+    return map{
+        ok: true,
+        package: name,
+        version: sv.canonical,
+        manifest_sha256: signed.manifest_sha256,
+        merkle_root: merkle_root,
+        audit_hash: audit.entry_hash
+    };
+}
+
+fn verify_release(registry, name, version, actual_files = nil) {
+    if not map_has(registry.packages, name) or not map_has(registry.packages[name], version) {
+        return map{ ok: false, reason: "release not found: " + name + "@" + version };
+    }
+    let rel = registry.packages[name][version];
+    let pub_id = str(try rel.publisher_id catch "");
+    if not map_has(registry.trusted_publishers, pub_id) {
+        return map{ ok: false, reason: "publisher not in trusted roots: " + pub_id };
+    }
+    let pinned_pub = registry.trusted_publishers[pub_id];
+    let files_to_check = if actual_files != nil { actual_files } else { try rel.files catch nil };
+    let v = PKG.verify_package_manifest(rel.signed_manifest, pinned_pub, files_to_check);
+    if not v.ok {
+        return map{ ok: false, reason: v.reason };
+    }
+    let calc_merkle = _compute_files_merkle_root(rel.signed_manifest.file_digests);
+    if not constant_time_eq(calc_merkle, str(try rel.merkle_root catch "")) {
+        return map{ ok: false, reason: "release Merkle root mismatch" };
+    }
+    let norm_chk = normalize_lockfile_path(str(try rel.source_path catch ""));
+    if not norm_chk.ok {
+        return map{ ok: false, reason: "unsafe release source_path: " + norm_chk.error };
+    }
+    return map{
+        ok: true,
+        name: name,
+        version: version,
+        publisher_id: pub_id,
+        publisher_public_key: pinned_pub,
+        manifest_sha256: v.manifest_sha256,
+        merkle_root: calc_merkle,
+        source_path: norm_chk.path
+    };
+}
+
+// ============================================================================
+// SemVer Resolution + Full Cryptographic Verification + Zero-Trust Lockfile
+// ============================================================================
+fn _build_solver_index(registry) {
+    let idx = map{};
+    let pnames = map_keys(registry.packages);
+    let i = 0;
+    while i < len(pnames) {
+        let pn = pnames[i];
+        let vers_map = registry.packages[pn];
+        let vkeys = map_keys(vers_map);
+        let entry = map{};
+        let j = 0;
+        while j < len(vkeys) {
+            let vk = vkeys[j];
+            let rel = vers_map[vk];
+            entry[vk] = rel.signed_manifest.dependencies;
+            j = j + 1;
+        }
+        idx[pn] = entry;
+        i = i + 1;
+    }
+    return idx;
+}
+
+fn resolve_and_verify(registry, root_dependencies) {
+    let audit_chk = verify_audit_chain(registry);
+    if not audit_chk.ok {
+        return map{ ok: false, reason: "registry audit chain failed: " + audit_chk.reason };
+    }
+    let solver_idx = _build_solver_index(registry);
+    let sol = PKG.resolve_dependencies(root_dependencies, solver_idx);
+    if not sol.ok {
+        return map{ ok: false, reason: "SemVer resolution failed: " + str(try sol.error catch "conflict") };
+    }
+    let resolved = sol.resolved;
+    let rnames = array_sort(map_keys(resolved));
+    let verified_entries = [];
+    let i = 0;
+    while i < len(rnames) {
+        let pn = rnames[i];
+        let pv = resolved[pn];
+        let vr = verify_release(registry, pn, pv);
+        if not vr.ok {
+            return map{
+                ok: false,
+                reason: "integrity/signature fail-closed for " + pn + "@" + pv + ": " + vr.reason
+            };
+        }
+        let rel = registry.packages[pn][pv];
+        array_push(verified_entries, map{
+            name: pn,
+            version: pv,
+            publisher_id: vr.publisher_id,
+            publisher_public_key: vr.publisher_public_key,
+            source_path: vr.source_path,
+            manifest_sha256: vr.manifest_sha256,
+            merkle_root: vr.merkle_root,
+            signature_hex: rel.signed_manifest.signature_hex,
+            dependencies: rel.signed_manifest.dependencies
+        });
+        i = i + 1;
+    }
+    let lock_payload = json_stringify(verified_entries);
+    let lockfile = map{
+        schema: LOCKFILE_SCHEMA,
+        protocol: PBREGISTRY_PROTOCOL,
+        registry_id: registry.registry_id,
+        audit_head_hash: audit_chk.head_hash,
+        packages: verified_entries,
+        lockfile_sha256: SHA256.sha256_hex(LOCKFILE_SCHEMA + "\n" + lock_payload)
+    };
+    return map{
+        ok: true,
+        resolved: resolved,
+        lockfile: lockfile
+    };
+}
+
+fn verify_lockfile(lockfile, registry, actual_pkg_files = nil) {
+    if not is_map(lockfile) or (try lockfile.schema catch "") != LOCKFILE_SCHEMA {
+        return map{ ok: false, reason: "unsupported lockfile schema" };
+    }
+    let calc_lsha = SHA256.sha256_hex(LOCKFILE_SCHEMA + "\n" + json_stringify(lockfile.packages));
+    if not constant_time_eq(calc_lsha, str(try lockfile.lockfile_sha256 catch "")) {
+        return map{ ok: false, reason: "lockfile_sha256 mismatch (lockfile tampered)" };
+    }
+    let i = 0;
+    while i < len(lockfile.packages) {
+        let p = lockfile.packages[i];
+        let np = normalize_lockfile_path(str(try p.source_path catch ""));
+        if not np.ok or np.path != p.source_path {
+            return map{ ok: false, reason: "non-normalized or unsafe lockfile path for " + str(p.name) };
+        }
+        let af = if actual_pkg_files != nil and map_has(actual_pkg_files, p.name) { actual_pkg_files[p.name] } else { nil };
+        let vr = verify_release(registry, p.name, p.version, af);
+        if not vr.ok {
+            return map{ ok: false, reason: "lockfile entry failed verification (" + p.name + "@" + p.version + "): " + vr.reason };
+        }
+        if not constant_time_eq(vr.manifest_sha256, str(p.manifest_sha256)) or
+           not constant_time_eq(vr.merkle_root, str(p.merkle_root)) {
+            return map{ ok: false, reason: "lockfile digest mismatch against registry for " + p.name };
+        }
+        i = i + 1;
+    }
+    return map{ ok: true, verified_packages: len(lockfile.packages), lockfile_sha256: calc_lsha };
+}
+
+fn export_local_index_json(registry) {
+    return json_stringify(registry);
+}
+
+fn import_local_index_json(raw_json) {
+    let reg = try json_parse(raw_json) catch nil;
+    if reg == nil or not is_map(reg) or (try reg.protocol catch "") != PBREGISTRY_PROTOCOL {
+        return map{ ok: false, reason: "invalid pbpkg registry JSON" };
+    }
+    let chk = verify_audit_chain(reg);
+    if not chk.ok {
+        return map{ ok: false, reason: "imported registry failed audit verification: " + chk.reason };
+    }
+    return map{ ok: true, registry: reg, audit_head_hash: chk.head_hash };
+}
+
+export PBREGISTRY_PROTOCOL, LOCKFILE_SCHEMA;
+export normalize_lockfile_path, create_publisher_identity, create_registry, register_trusted_publisher;
+export verify_audit_chain, publish_package, verify_release, resolve_and_verify, verify_lockfile;
+export export_local_index_json, import_local_index_json;

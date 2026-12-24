@@ -477,8 +477,17 @@ static bool zr_tls_client_wrap(ZrSock s, const char *host, ZrSslCtx **out_ctx, Z
     if (g_zr_ssl.SSL_ctrl) {
         g_zr_ssl.SSL_ctrl(ssl, ZR_SSL_CTRL_SET_TLSEXT_HOSTNAME, 0, (void *)host);
     }
-    if (g_zr_ssl.SSL_set1_host) {
-        g_zr_ssl.SSL_set1_host(ssl, host);
+    if (!g_zr_ssl.SSL_set1_host) {
+        snprintf(err_out, 256, "TLS hostname verification unavailable (SSL_set1_host is NULL); failing closed");
+        g_zr_ssl.SSL_free(ssl);
+        g_zr_ssl.SSL_CTX_free(ctx);
+        return false;
+    }
+    if (g_zr_ssl.SSL_set1_host(ssl, host) != 1) {
+        snprintf(err_out, 256, "TLS hostname verification setup failed for '%s'", host);
+        g_zr_ssl.SSL_free(ssl);
+        g_zr_ssl.SSL_CTX_free(ctx);
+        return false;
     }
     if (g_zr_ssl.SSL_connect(ssl) != 1) {
         zr_ssl_last_err(err_out);
@@ -1223,12 +1232,50 @@ static void zr_http_pool_release(const char *host, uint16_t port, bool is_https,
     zr_mutex_unlock(&g_zr_net_mtx);
 }
 
+/* ---- Configurable HTTP Header / Chunk-Line / Trailer & Body Caps (VULN-PB-001/002) ---- */
+#define ZR_HTTP_DEFAULT_MAX_HEADER_BYTES (16u * 1024u)
+#define ZR_HTTP_DEFAULT_MAX_BODY_BYTES   (64ULL * 1024ULL * 1024ULL)
+
+static size_t zr_http_max_header_bytes(void) {
+    const char *ev = getenv("PBLANG_HTTP_MAX_HEADER_BYTES");
+    if (ev && ev[0]) {
+        char *ep = NULL;
+        unsigned long long v = strtoull(ev, &ep, 10);
+        if (ep && ep != ev && v >= 256ULL && v <= (1024ULL * 1024ULL)) {
+            return (size_t)v;
+        }
+    }
+    return ZR_HTTP_DEFAULT_MAX_HEADER_BYTES;
+}
+
+static uint64_t zr_http_max_body_bytes(void) {
+    const char *ev = getenv("PBLANG_HTTP_MAX_BODY_BYTES");
+    if (ev && ev[0]) {
+        char *ep = NULL;
+        unsigned long long v = strtoull(ev, &ep, 10);
+        if (ep && ep != ev && v >= 1ULL && v <= (1024ULL * 1024ULL * 1024ULL)) {
+            return (uint64_t)v;
+        }
+    }
+    return ZR_HTTP_DEFAULT_MAX_BODY_BYTES;
+}
+
 static inline bool zr_http_has_crlf(const char *s) {
     if (!s) return false;
     for (; *s; s++) {
         if (*s == '\r' || *s == '\n') return true;
     }
     return false;
+}
+
+static void zr_buf_append_mp_quoted(ZrBuf *b, const char *s) {
+    if (!s) return;
+    for (const char *p = s; *p; p++) {
+        if (*p == '"' || *p == '\\') {
+            zr_buf_push(b, '\\');
+        }
+        zr_buf_push(b, *p);
+    }
 }
 
 static inline bool zr_decode_chunked_body(const uint8_t *in, size_t in_len, ZrBuf *out) {
@@ -1407,10 +1454,18 @@ static bool zr_http_read_response_on_entry(PbVM *vm, ZrNetEntry *e, const char *
     bool is_http10 = false, conn_close = false, conn_keep_alive = false, is_chunked = false, has_cl = false;
     uint64_t content_length = 0;
 
+    const size_t max_hdr = zr_http_max_header_bytes();
+    const uint64_t max_body = zr_http_max_body_bytes();
+
     for (;;) {
         size_t sep_len = 0;
         ptrdiff_t sep = raw.data ? zr_find_hdr_end((const uint8_t *)raw.data, raw.len, &sep_len) : -1;
         if (sep >= 0) {
+            if ((size_t)sep > max_hdr) {
+                zr_buf_free(&raw);
+                snprintf(err_out, 256, "HTTP response headers exceed %zu byte cap for '%s'", max_hdr, url);
+                return false;
+            }
             char *hdr_str = (char *)zr_xmalloc((size_t)sep + 1);
             memcpy(hdr_str, raw.data, (size_t)sep);
             hdr_str[sep] = '\0';
@@ -1429,9 +1484,9 @@ static bool zr_http_read_response_on_entry(PbVM *vm, ZrNetEntry *e, const char *
             body_offset = (size_t)sep + sep_len;
             break;
         }
-        if (raw.len > 65536) {
+        if (raw.len > max_hdr) {
             zr_buf_free(&raw);
-            snprintf(err_out, 256, "HTTP response headers exceed 64 KiB for '%s'", url);
+            snprintf(err_out, 256, "HTTP response headers exceed %zu byte cap for '%s'", max_hdr, url);
             return false;
         }
         ssize_t n = zr_stream_read_some(e, rbuf, sizeof(rbuf), err_out);
@@ -1461,6 +1516,7 @@ static bool zr_http_read_response_on_entry(PbVM *vm, ZrNetEntry *e, const char *
             zr_buf_append(&cbuf, (const uint8_t *)raw.data + body_offset, raw.len - body_offset);
         }
         size_t cpos = 0;
+        uint64_t body_read = 0;
         bool done_chunks = false;
         while (!done_chunks && !sink->stopped_by_cb) {
             /* Compact consumed prefix periodically */
@@ -1469,14 +1525,26 @@ static bool zr_http_read_response_on_entry(PbVM *vm, ZrNetEntry *e, const char *
                 cbuf.len -= cpos;
                 cpos = 0;
             }
-            /* Find \r\n terminating chunk-size line */
+            /* Find \r\n terminating chunk-size line (bounded by max_hdr) */
             size_t line_end = cpos;
             while (line_end + 1 < cbuf.len && !(cbuf.data[line_end] == '\r' && cbuf.data[line_end + 1] == '\n')) line_end++;
             if (line_end + 1 >= cbuf.len) {
+                if (cbuf.len - cpos > max_hdr) {
+                    zr_buf_free(&cbuf);
+                    zr_buf_free(&raw);
+                    snprintf(err_out, 256, "HTTP chunk-size line exceeds %zu byte cap for '%s'", max_hdr, url);
+                    return false;
+                }
                 ssize_t n = zr_stream_read_some(e, rbuf, sizeof(rbuf), err_out);
                 if (n <= 0) break;
                 zr_buf_append(&cbuf, rbuf, (size_t)n);
                 continue;
+            }
+            if (line_end - cpos > max_hdr) {
+                zr_buf_free(&cbuf);
+                zr_buf_free(&raw);
+                snprintf(err_out, 256, "HTTP chunk-size line exceeds %zu byte cap for '%s'", max_hdr, url);
+                return false;
             }
             size_t chunk_sz = 0;
             bool hex_ok = false;
@@ -1493,7 +1561,7 @@ static bool zr_http_read_response_on_entry(PbVM *vm, ZrNetEntry *e, const char *
             cpos = line_end + 2;
 
             if (chunk_sz == 0) {
-                /* Consume optional trailer headers + final \r\n */
+                /* Consume optional trailer headers + final \r\n (bounded by max_hdr) */
                 for (;;) {
                     if (cbuf.len - cpos >= 2 && cbuf.data[cpos] == '\r' && cbuf.data[cpos + 1] == '\n') {
                         cpos += 2;
@@ -1505,16 +1573,35 @@ static bool zr_http_read_response_on_entry(PbVM *vm, ZrNetEntry *e, const char *
                         ? zr_find_bytes((const uint8_t *)cbuf.data + cpos, cbuf.len - cpos, (const uint8_t *)"\r\n\r\n", 4)
                         : -1;
                     if (tr_end >= 0) {
+                        if ((size_t)tr_end > max_hdr) {
+                            zr_buf_free(&cbuf);
+                            zr_buf_free(&raw);
+                            snprintf(err_out, 256, "HTTP chunked trailer exceeds %zu byte cap for '%s'", max_hdr, url);
+                            return false;
+                        }
                         cpos += (size_t)tr_end + 4;
                         framing_clean = (cpos == cbuf.len);
                         done_chunks = true;
                         break;
+                    }
+                    if (cbuf.len - cpos > max_hdr) {
+                        zr_buf_free(&cbuf);
+                        zr_buf_free(&raw);
+                        snprintf(err_out, 256, "HTTP chunked trailer exceeds %zu byte cap for '%s'", max_hdr, url);
+                        return false;
                     }
                     ssize_t n = zr_stream_read_some(e, rbuf, sizeof(rbuf), err_out);
                     if (n <= 0) { done_chunks = true; break; }
                     zr_buf_append(&cbuf, rbuf, (size_t)n);
                 }
                 break;
+            }
+
+            if ((uint64_t)chunk_sz > max_body || body_read > max_body - (uint64_t)chunk_sz) {
+                zr_buf_free(&cbuf);
+                zr_buf_free(&raw);
+                snprintf(err_out, 256, "HTTP chunked body exceeds %llu byte cap for '%s'", (unsigned long long)max_body, url);
+                return false;
             }
 
             /* Stream/buffer chunk_sz bytes incrementally */
@@ -1530,6 +1617,7 @@ static bool zr_http_read_response_on_entry(PbVM *vm, ZrNetEntry *e, const char *
                     }
                     cpos += take;
                     rem -= take;
+                    body_read += (uint64_t)take;
                 } else {
                     size_t to_read = rem < sizeof(rbuf) ? rem : sizeof(rbuf);
                     ssize_t n = zr_stream_read_some(e, rbuf, to_read, err_out);
@@ -1540,6 +1628,7 @@ static bool zr_http_read_response_on_entry(PbVM *vm, ZrNetEntry *e, const char *
                         return false;
                     }
                     rem -= (size_t)n;
+                    body_read += (uint64_t)n;
                 }
             }
             if (done_chunks || sink->stopped_by_cb) break;
@@ -1558,6 +1647,12 @@ static bool zr_http_read_response_on_entry(PbVM *vm, ZrNetEntry *e, const char *
         }
         zr_buf_free(&cbuf);
     } else if (has_cl) {
+        if (content_length > max_body) {
+            zr_buf_free(&raw);
+            snprintf(err_out, 256, "HTTP Content-Length (%llu) exceeds %llu byte cap for '%s'",
+                     (unsigned long long)content_length, (unsigned long long)max_body, url);
+            return false;
+        }
         uint64_t rem = content_length;
         size_t init_avail = (raw.len > body_offset) ? (raw.len - body_offset) : 0;
         if (init_avail > 0 && rem > 0) {
@@ -1582,21 +1677,36 @@ static bool zr_http_read_response_on_entry(PbVM *vm, ZrNetEntry *e, const char *
             framing_clean = true;
         }
     } else {
-        /* Close-delimited response body */
+        /* Close-delimited response body (strictly bounded by max_body) */
+        uint64_t body_read = 0;
         if (raw.len > body_offset) {
-            if (!zr_http_deliver_slice(vm, sink, resp_body, (const uint8_t *)raw.data + body_offset, raw.len - body_offset)) {
+            size_t init_len = raw.len - body_offset;
+            if ((uint64_t)init_len > max_body) {
+                zr_buf_free(&raw);
+                snprintf(err_out, 256, "HTTP response body exceeds %llu byte cap for '%s'",
+                         (unsigned long long)max_body, url);
+                return false;
+            }
+            if (!zr_http_deliver_slice(vm, sink, resp_body, (const uint8_t *)raw.data + body_offset, init_len)) {
                 zr_buf_free(&raw);
                 return false;
             }
+            body_read += (uint64_t)init_len;
         }
         while (!sink->stopped_by_cb) {
             ssize_t n = zr_stream_read_some(e, rbuf, sizeof(rbuf), err_out);
             if (n <= 0) break;
+            if ((uint64_t)n > max_body || body_read > max_body - (uint64_t)n) {
+                zr_buf_free(&raw);
+                snprintf(err_out, 256, "HTTP response body exceeds %llu byte cap for '%s'",
+                         (unsigned long long)max_body, url);
+                return false;
+            }
             if (!zr_http_deliver_slice(vm, sink, resp_body, rbuf, (size_t)n)) {
                 zr_buf_free(&raw);
                 return false;
             }
-            if (!sink->has_cb && resp_body && resp_body->len > 64 * 1024 * 1024) break;
+            body_read += (uint64_t)n;
         }
         framing_clean = false;
     }
@@ -1722,11 +1832,19 @@ static bool zr_http_exchange(PbVM *vm, const char *method, const char *url,
             return false;
         }
         DWORD avail = 0;
+        uint64_t win_body_read = 0;
+        const uint64_t win_max_body = zr_http_max_body_bytes();
         while (!sink->stopped_by_cb && WinHttpQueryDataAvailable(hReq, &avail) && avail > 0) {
+            if ((uint64_t)avail > win_max_body || win_body_read > win_max_body - (uint64_t)avail) {
+                WinHttpCloseHandle(hReq); WinHttpCloseHandle(hConnect); WinHttpCloseHandle(hSession);
+                vm_raise(vm, "WinHTTP response body exceeds %llu byte cap for '%s'", (unsigned long long)win_max_body, url);
+                return false;
+            }
             uint8_t *tmp = (uint8_t *)zr_xmalloc(avail);
             DWORD got = 0;
             bool step_ok = true;
             if (WinHttpReadData(hReq, tmp, avail, &got) && got > 0) {
+                win_body_read += (uint64_t)got;
                 step_ok = zr_http_deliver_slice(vm, sink, resp_body, tmp, (size_t)got);
             }
             free(tmp);
@@ -2376,11 +2494,16 @@ static bool bi_http_upload_multipart(PbVM *vm, int argc, PbValue *argv, PbValue 
         PbMap *fm = (PbMap *)val_as_obj(argv[1]);
         for (size_t i = 0; i < fm->used; i++) {
             if (!fm->entries[i].active || !fm->entries[i].key) continue;
+            if (zr_http_has_crlf(fm->entries[i].key->chars)) {
+                zr_buf_free(&fields_buf);
+                vm_raise(vm, "http_upload_multipart(): forbidden CR/LF in form field name");
+                return false;
+            }
             char *vs = vm_value_to_cstr(vm, fm->entries[i].val, NULL);
             zr_buf_append_cstr(&fields_buf, "--");
             zr_buf_append_cstr(&fields_buf, boundary);
             zr_buf_append_cstr(&fields_buf, "\r\nContent-Disposition: form-data; name=\"");
-            zr_buf_append_cstr(&fields_buf, fm->entries[i].key->chars);
+            zr_buf_append_mp_quoted(&fields_buf, fm->entries[i].key->chars);
             zr_buf_append_cstr(&fields_buf, "\"\r\n\r\n");
             zr_buf_append_cstr(&fields_buf, vs);
             zr_buf_append_cstr(&fields_buf, "\r\n");
@@ -2479,12 +2602,33 @@ static bool bi_http_upload_multipart(PbVM *vm, int argc, PbValue *argv, PbValue 
         return false;
     }
 
+    /* Validate all multipart metadata BEFORE opening files or sockets (fail closed on CR/LF) */
+    for (size_t i = 0; i < nf; i++) {
+        if (zr_http_has_crlf(fspecs[i].field_name) ||
+            zr_http_has_crlf(fspecs[i].filename) ||
+            zr_http_has_crlf(fspecs[i].content_type)) {
+            free(fspecs);
+            zr_buf_free(&fields_buf);
+            vm_raise(vm, "http_upload_multipart(): forbidden CR/LF in multipart field_name, filename, or content_type");
+            return false;
+        }
+    }
+
     uint64_t total_len = (uint64_t)fields_buf.len;
     for (size_t i = 0; i < nf; i++) {
         if (fspecs[i].is_mem) {
             fspecs[i].fp = NULL;
             fspecs[i].fsize = (uint64_t)fspecs[i].mem_len;
         } else {
+            if (!zr_check_fs_path_allowed(vm, fspecs[i].file_path, "http_upload_multipart")) {
+                for (size_t k = 0; k < i; k++) {
+                    if (fspecs[k].fp) fclose(fspecs[k].fp);
+                    zr_buf_free(&fspecs[k].part_hdr);
+                }
+                free(fspecs);
+                zr_buf_free(&fields_buf);
+                return false;
+            }
             FILE *fp = fopen(fspecs[i].file_path, "rb");
             if (!fp) {
                 const char *bad_path = fspecs[i].file_path;
@@ -2513,11 +2657,11 @@ static bool bi_http_upload_multipart(PbVM *vm, int argc, PbValue *argv, PbValue 
         zr_buf_append_cstr(&fspecs[i].part_hdr, "--");
         zr_buf_append_cstr(&fspecs[i].part_hdr, boundary);
         zr_buf_append_cstr(&fspecs[i].part_hdr, "\r\nContent-Disposition: form-data; name=\"");
-        zr_buf_append_cstr(&fspecs[i].part_hdr, fspecs[i].field_name);
+        zr_buf_append_mp_quoted(&fspecs[i].part_hdr, fspecs[i].field_name);
         zr_buf_append_cstr(&fspecs[i].part_hdr, "\"; filename=\"");
-        zr_buf_append_cstr(&fspecs[i].part_hdr, fspecs[i].filename);
+        zr_buf_append_mp_quoted(&fspecs[i].part_hdr, fspecs[i].filename);
         zr_buf_append_cstr(&fspecs[i].part_hdr, "\"\r\nContent-Type: ");
-        zr_buf_append_cstr(&fspecs[i].part_hdr, fspecs[i].content_type);
+        zr_buf_append_mp_quoted(&fspecs[i].part_hdr, fspecs[i].content_type);
         zr_buf_append_cstr(&fspecs[i].part_hdr, "\r\n\r\n");
         total_len += (uint64_t)fspecs[i].part_hdr.len + fspecs[i].fsize + 2ULL; /* +\r\n */
     }

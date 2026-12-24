@@ -39,7 +39,7 @@
 #include <sys/resource.h>
 #endif
 
-#define PBLANG_ZR_VERSION_STR "pblang 6.6.0 (sovereign zero-rust runtime; compat 1.5.0)"
+#define PBLANG_ZR_VERSION_STR "pblang 6.7.0 (sovereign zero-rust runtime; compat 1.5.0)"
 
 static bool zr_stdin_is_tty(void) {
 #if defined(__wasi__)
@@ -90,6 +90,7 @@ static void zr_print_help(const char *prog) {
     printf("  --allow-all               Enable all host capabilities (default unless --sandbox)\n");
     printf("  --sandbox                 Restrict host I/O unless specific --allow-* flags are given\n");
     printf("  --allow-fs / --deny-fs    Allow or deny filesystem read/write operations\n");
+    printf("  --allow-fs-dir=<dir>      Restrict FS operations strictly inside canonicalized <dir> jail\n");
     printf("  --allow-net / --deny-net  Allow or deny TCP/TLS/UDP socket operations\n");
     printf("  --allow-http              Allow HTTP/HTTPS client & AI provider requests\n");
     printf("  --allow-sqlite            Allow native SQLite3 database operations\n");
@@ -180,13 +181,27 @@ static int zr_run_embedded_bundle(const char *self_exe, const uint8_t *pbck, siz
 static void zr_apply_cap_flag(ZrCaps *caps, bool *sandbox_seen, const char *arg) {
     if (strcmp(arg, "--sandbox") == 0 || strcmp(arg, "--no-allow-all") == 0) {
         if (!*sandbox_seen) {
+            zr_caps_free_lists(caps);
             zr_caps_init_default(caps);
             *sandbox_seen = true;
         }
     } else if (strcmp(arg, "--allow-all") == 0) {
+        zr_caps_free_lists(caps);
         zr_caps_allow_all(caps);
     } else if (strcmp(arg, "--allow-fs") == 0) {
         caps->allow_fs = true;
+    } else if (strncmp(arg, "--allow-fs-dir=", 15) == 0) {
+        const char *raw_dir = arg + 15;
+        char canon[4096];
+        char err[256];
+        err[0] = '\0';
+        if (raw_dir[0] && zr_resolve_canonical_for_jail(raw_dir, canon, err)) {
+            caps->allow_fs = true;
+            zr_caps_add_fs_dir(caps, canon);
+        } else {
+            fprintf(stderr, "Error: invalid --allow-fs-dir='%s': %s\n", raw_dir, err[0] ? err : "cannot resolve");
+            exit(1);
+        }
     } else if (strcmp(arg, "--allow-net") == 0) {
         caps->allow_net = true;
     } else if (strcmp(arg, "--allow-http") == 0) {
@@ -267,6 +282,7 @@ static int zr_cmd_eval_ex(const char *self_exe, const char *code_str, const ZrCa
     PbVM vm;
     vm_init(&vm);
     vm.caps = *caps;
+    zr_caps_clone_lists(&vm.caps, caps);
     if (opts && opts->strict_taint) {
         vm.taint_guard_enabled = true;
         vm.taint_guard_locked = true;
@@ -362,6 +378,7 @@ static int zr_cmd_run_file_ex(const char *self_exe, const char *target_file, con
     PbVM *vmp = (PbVM *)zr_xcalloc(1, sizeof(PbVM));
     vm_init(vmp);
     vmp->caps = *caps;
+    zr_caps_clone_lists(&vmp->caps, caps);
     if (opts && opts->strict_taint) {
         vmp->taint_guard_enabled = true;
         vmp->taint_guard_locked = true;
@@ -1175,6 +1192,7 @@ static int zr_cmd_repl_with_caps(const char *self_exe, const ZrCaps *init_caps, 
     vm_init(&vm);
     if (init_caps) {
         vm.caps = *init_caps;
+        zr_caps_clone_lists(&vm.caps, init_caps);
     } else {
         zr_caps_allow_all(&vm.caps);
     }
@@ -2246,6 +2264,7 @@ static int zr_cmd_test(const char *self_exe, int argc, char **argv) {
         PbVM vm;
         vm_init(&vm);
         vm.caps = caps;
+        zr_caps_clone_lists(&vm.caps, &caps);
         if (strict_taint) {
             vm.taint_guard_enabled = true;
             vm.taint_guard_locked = true;

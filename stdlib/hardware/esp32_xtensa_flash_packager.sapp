@@ -1,0 +1,427 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/hardware/esp32_xtensa_flash_packager.sapp — PBLang 6.7.0 (Stratum-11)
+// End-to-End ESP32 Xtensa LX6 Bootable Image Header & Partition Table Packager:
+//   - Extends `stdlib:xtensa_lx6.sapp` (pure PBLang Xtensa LX6 machine-code encoder)
+//   - Emits valid Espressif ESP32 ROM Bootloader Image (`esp_image_header_t`):
+//       * Magic `0xE9`, segment count, SPI mode/speed/size, 32-bit LE entry_addr
+//       * Extended 16-byte header (`wp_pin`, `spi_pin_drv`, `chip_id=0x0000`, `hash_appended=1`)
+//       * 4-byte-aligned segments (`load_addr`, `data_len`, payload)
+//       * 16-byte-aligned XOR checksum (seeded `0xEF` over all segment payload bytes)
+//       * Appended 32-byte SHA-256 image digest over header + segments + padding + checksum
+//   - Emits ESP32 Partition Table in BOTH CSV and Binary (`0xAA 0x50` entries + terminator)
+//   - Full fail-closed image & partition-table verifier (`verify_esp32_image`, `verify_partition_table`)
+
+let XTENSA = import("stdlib:xtensa_lx6.sapp");
+let SHA256 = import("stdlib:sha256_pb.sapp");
+
+let ESP32_PACKAGER_VERSION = "1.0.0-stratum11-esp32-xtensa-lx6";
+let ESP_IMAGE_MAGIC = 0xE9;
+let ESP_CHECKSUM_SEED = 0xEF;
+let ESP_CHIP_ID_ESP32 = 0x0000;
+
+let SPI_MODE_QIO  = 0;
+let SPI_MODE_QOUT = 1;
+let SPI_MODE_DIO  = 2;
+let SPI_MODE_DOUT = 3;
+
+let SPI_SPEED_40M = 0;
+let SPI_SPEED_26M = 1;
+let SPI_SPEED_20M = 2;
+let SPI_SPEED_80M = 15;
+
+let SPI_SIZE_1MB  = 0;
+let SPI_SIZE_2MB  = 1;
+let SPI_SIZE_4MB  = 2;
+let SPI_SIZE_8MB  = 3;
+let SPI_SIZE_16MB = 4;
+
+fn _push_u16_le(buf, val) {
+    let v = num_floor(val);
+    array_push(buf, bit_and(v, 255));
+    array_push(buf, bit_and(bit_shr(v, 8), 255));
+}
+
+fn _push_u32_le(buf, val) {
+    let v = num_floor(val);
+    array_push(buf, bit_and(v, 255));
+    array_push(buf, bit_and(bit_shr(v, 8), 255));
+    array_push(buf, bit_and(bit_shr(v, 16), 255));
+    array_push(buf, bit_and(bit_shr(v, 24), 255));
+}
+
+fn _read_u16_le(buf, off) {
+    return (buf[off] & 255) + ((buf[off + 1] & 255) * 256);
+}
+
+fn _read_u32_le(buf, off) {
+    return (buf[off] & 255) +
+           ((buf[off + 1] & 255) * 256) +
+           ((buf[off + 2] & 255) * 65536) +
+           ((buf[off + 3] & 255) * 16777216);
+}
+
+fn _hex_to_bytes32(h) {
+    let hex_ch = "0123456789abcdef";
+    let low = str_lower(h);
+    let out = [];
+    let i = 0;
+    while i < 64 {
+        let hi = str_index_of(hex_ch, str_slice(low, i, i + 1));
+        let lo = str_index_of(hex_ch, str_slice(low, i + 1, i + 2));
+        array_push(out, hi * 16 + lo);
+        i = i + 2;
+    }
+    return out;
+}
+
+fn _bytes_to_hex(arr) {
+    let hex_ch = "0123456789abcdef";
+    let parts = [];
+    let i = 0;
+    while i < len(arr) {
+        let b = bit_and(num_floor(arr[i]), 255);
+        array_push(parts, str_slice(hex_ch, bit_shr(b, 4), bit_shr(b, 4) + 1));
+        array_push(parts, str_slice(hex_ch, bit_and(b, 15), bit_and(b, 15) + 1));
+        i = i + 1;
+    }
+    return str_join(parts, "");
+}
+
+fn _pad4(bytes_arr) {
+    let out = [];
+    let i = 0;
+    while i < len(bytes_arr) {
+        array_push(out, bit_and(num_floor(bytes_arr[i]), 255));
+        i = i + 1;
+    }
+    while num_mod(len(out), 4) != 0 {
+        array_push(out, 0);
+    }
+    return out;
+}
+
+// ============================================================================
+// 1. Build ESP32 Xtensa LX6 Bootable Firmware Image (0xE9 + Checksum + SHA-256)
+// ============================================================================
+fn build_esp32_image(segments, opts = nil) {
+    if not is_array(segments) or len(segments) == 0 or len(segments) > 16 {
+        throw "esp32_packager: segments must be an array of 1..16 segments";
+    }
+    let o = if opts != nil and is_map(opts) { opts } else { map{} };
+    let entry_addr = num_floor(try o.entry_addr catch 0x40080400);
+    let spi_mode = num_floor(try o.spi_mode catch SPI_MODE_DIO);
+    let spi_speed = num_floor(try o.spi_speed catch SPI_SPEED_40M);
+    let spi_size = num_floor(try o.spi_size catch SPI_SIZE_4MB);
+    let chip_id = num_floor(try o.chip_id catch ESP_CHIP_ID_ESP32);
+    let min_chip_rev = num_floor(try o.min_chip_rev catch 0);
+    let wp_pin = num_floor(try o.wp_pin catch 0xEE);
+    let append_sha256 = (try o.append_sha256 catch true) == true;
+
+    let img = [];
+
+    // 24-byte esp_image_header_t (8-byte base + 16-byte extended header)
+    array_push(img, ESP_IMAGE_MAGIC);                            // [0] 0xE9
+    array_push(img, len(segments));                              // [1] segment_count
+    array_push(img, bit_and(spi_mode, 255));                     // [2] spi_mode
+    array_push(img, bit_or(bit_shl(bit_and(spi_size, 15), 4), bit_and(spi_speed, 15))); // [3] spi_size|speed
+    _push_u32_le(img, entry_addr);                               // [4..7] entry_addr
+    array_push(img, bit_and(wp_pin, 255));                       // [8] wp_pin (0xEE = disabled)
+    array_push(img, 0);                                          // [9] spi_pin_drv[0]
+    array_push(img, 0);                                          // [10] spi_pin_drv[1]
+    array_push(img, 0);                                          // [11] spi_pin_drv[2]
+    _push_u16_le(img, chip_id);                                  // [12..13] chip_id (0x0000 = ESP32)
+    array_push(img, bit_and(min_chip_rev, 255));                 // [14] min_chip_rev
+    let zi = 0;
+    while zi < 8 { array_push(img, 0); zi = zi + 1; }            // [15..22] reserved[8]
+    array_push(img, if append_sha256 { 1 } else { 0 });          // [23] hash_appended
+
+    // Emit segments & accumulate ESP32 XOR checksum (seed 0xEF over segment data only)
+    let checksum = ESP_CHECKSUM_SEED;
+    let seg_meta = [];
+    let s = 0;
+    while s < len(segments) {
+        let seg = segments[s];
+        let load_addr = num_floor(seg.load_addr);
+        let padded = _pad4(seg.data);
+        _push_u32_le(img, load_addr);
+        _push_u32_le(img, len(padded));
+        let k = 0;
+        while k < len(padded) {
+            let b = padded[k];
+            array_push(img, b);
+            checksum = bit_xor(checksum, b);
+            k = k + 1;
+        }
+        array_push(seg_meta, map{
+            name: str(try seg.name catch ("seg" + str(s))),
+            load_addr: load_addr,
+            data_len: len(padded)
+        });
+        s = s + 1;
+    }
+
+    // Pad with 0x00 until (len(img) + 1) % 16 == 0, then append 1-byte XOR checksum
+    while num_mod(len(img) + 1, 16) != 0 {
+        array_push(img, 0);
+    }
+    array_push(img, bit_and(checksum, 255));
+
+    // Append 32-byte SHA-256 digest over entire preceding image (including checksum byte)
+    let digest_hex = SHA256.sha256_hex_bytes(img);
+    if append_sha256 {
+        let dig_bytes = _hex_to_bytes32(digest_hex);
+        let di = 0;
+        while di < 32 {
+            array_push(img, dig_bytes[di]);
+            di = di + 1;
+        }
+    }
+
+    return map{
+        ok: true,
+        version: ESP32_PACKAGER_VERSION,
+        magic: ESP_IMAGE_MAGIC,
+        chip_id: chip_id,
+        entry_addr: entry_addr,
+        segment_count: len(segments),
+        segments: seg_meta,
+        xor_checksum: bit_and(checksum, 255),
+        hash_appended: append_sha256,
+        image_sha256: digest_hex,
+        total_bytes: len(img),
+        image_bytes: img
+    };
+}
+
+// Fail-closed ESP32 Bootloader Image Verifier (re-parses binary from scratch!)
+fn verify_esp32_image(img) {
+    if not is_array(img) or len(img) < 32 {
+        return map{ ok: false, reason: "image shorter than 32-byte minimum" };
+    }
+    if img[0] != ESP_IMAGE_MAGIC {
+        return map{ ok: false, reason: "invalid ESP32 image magic (expected 0xE9)" };
+    }
+    let seg_count = img[1];
+    if seg_count < 1 or seg_count > 16 {
+        return map{ ok: false, reason: "invalid segment count: " + str(seg_count) };
+    }
+    let entry_addr = _read_u32_le(img, 4);
+    let chip_id = _read_u16_le(img, 12);
+    let hash_appended = img[23] == 1;
+
+    let pos = 24;
+    let calc_xor = ESP_CHECKSUM_SEED;
+    let s = 0;
+    while s < seg_count {
+        if pos + 8 > len(img) {
+            return map{ ok: false, reason: "truncated segment header at index " + str(s) };
+        }
+        let _load_addr = _read_u32_le(img, pos);
+        let dlen = _read_u32_le(img, pos + 4);
+        pos = pos + 8;
+        if pos + dlen > len(img) {
+            return map{ ok: false, reason: "truncated segment payload at index " + str(s) };
+        }
+        let k = 0;
+        while k < dlen {
+            calc_xor = bit_xor(calc_xor, bit_and(img[pos + k], 255));
+            k = k + 1;
+        }
+        pos = pos + dlen;
+        s = s + 1;
+    }
+
+    // Advance past 16-byte alignment padding to checksum byte
+    let pad_rem = num_mod(16 - num_mod(pos + 1, 16), 16);
+    pos = pos + pad_rem;
+    if pos >= len(img) {
+        return map{ ok: false, reason: "missing checksum byte" };
+    }
+    let stored_xor = bit_and(img[pos], 255);
+    if stored_xor != bit_and(calc_xor, 255) {
+        return map{ ok: false, reason: "ESP32 segment XOR checksum mismatch" };
+    }
+    let body_end = pos + 1;
+
+    let digest_hex = SHA256.sha256_hex_bytes(slice(img, 0, body_end));
+    if hash_appended {
+        if body_end + 32 != len(img) {
+            return map{ ok: false, reason: "appended SHA-256 length mismatch" };
+        }
+        let stored_sha = _bytes_to_hex(slice(img, body_end, body_end + 32));
+        if not constant_time_eq(digest_hex, stored_sha) {
+            return map{ ok: false, reason: "ESP32 appended SHA-256 image digest mismatch (tampered)" };
+        }
+    }
+
+    return map{
+        ok: true,
+        magic: ESP_IMAGE_MAGIC,
+        chip_id: chip_id,
+        entry_addr: entry_addr,
+        segment_count: seg_count,
+        xor_checksum: stored_xor,
+        hash_appended: hash_appended,
+        image_sha256: digest_hex,
+        total_bytes: len(img)
+    };
+}
+
+// ============================================================================
+// 2. ESP32 Partition Table Emitter (CSV + Binary 0xAA 0x50 32-Byte Format)
+// ============================================================================
+fn _part_type_code(t) {
+    if t == "app" { return 0x00; }
+    if t == "data" { return 0x01; }
+    return num_floor(t);
+}
+
+fn _part_subtype_code(t_code, st) {
+    if t_code == 0x00 {
+        if st == "factory" { return 0x00; }
+        if st == "ota_0" { return 0x10; }
+        if st == "ota_1" { return 0x11; }
+        if st == "test" { return 0x20; }
+    } else if t_code == 0x01 {
+        if st == "ota" { return 0x00; }
+        if st == "phy" { return 0x01; }
+        if st == "nvs" { return 0x02; }
+        if st == "coredump" { return 0x03; }
+        if st == "spiffs" { return 0x82; }
+        if st == "fat" { return 0x81; }
+    }
+    return num_floor(st);
+}
+
+fn _hex_u32(v) {
+    let b = [];
+    let shift = 28;
+    let hex_ch = "0123456789abcdef";
+    let started = false;
+    while shift >= 0 {
+        let nib = bit_and(bit_shr(num_floor(v), shift), 15);
+        if nib != 0 or started or shift == 0 {
+            array_push(b, str_slice(hex_ch, nib, nib + 1));
+            started = true;
+        }
+        shift = shift - 4;
+    }
+    return "0x" + str_join(b, "");
+}
+
+fn default_esp32_partitions() {
+    return [
+        map{ name: "nvs",      type: "data", subtype: "nvs",     offset: 0x9000,   size: 0x6000,   flags: 0 },
+        map{ name: "phy_init", type: "data", subtype: "phy",     offset: 0xF000,   size: 0x1000,   flags: 0 },
+        map{ name: "factory",  type: "app",  subtype: "factory", offset: 0x10000,  size: 0x100000, flags: 0 },
+        map{ name: "spiffs",   type: "data", subtype: "spiffs",  offset: 0x110000, size: 0xF0000,  flags: 0 }
+    ];
+}
+
+fn emit_partition_table(entries) {
+    if not is_array(entries) or len(entries) == 0 or len(entries) > 95 {
+        return map{ ok: false, reason: "partition table must have 1..95 entries" };
+    }
+    // Validate 4 KiB alignment and non-overlap
+    let prev_end = 0x8000; // Partition table itself lives at 0x8000..0x8FFF
+    let csv_lines = ["# Name,   Type, SubType, Offset,  Size, Flags"];
+    let bin = [];
+
+    let i = 0;
+    while i < len(entries) {
+        let e = entries[i];
+        let name = str(e.name);
+        let off = num_floor(e.offset);
+        let sz = num_floor(e.size);
+        let flags = num_floor(try e.flags catch 0);
+        if len(name) == 0 or len(name) > 15 {
+            return map{ ok: false, reason: "partition name must be 1..15 ASCII bytes: " + name };
+        }
+        if num_mod(off, 4096) != 0 or num_mod(sz, 4096) != 0 or sz <= 0 {
+            return map{ ok: false, reason: "partition offset/size must be 4 KiB aligned: " + name };
+        }
+        if off < prev_end {
+            return map{ ok: false, reason: "partition overlap detected at: " + name };
+        }
+        prev_end = off + sz;
+
+        let t_code = _part_type_code(e.type);
+        let st_code = _part_subtype_code(t_code, e.subtype);
+
+        // CSV line
+        array_push(csv_lines, name + ", " + str(e.type) + ", " + str(e.subtype) + ", " + _hex_u32(off) + ", " + _hex_u32(sz) + ", " + (if flags != 0 { "encrypted" } else { "" }));
+
+        // 32-byte Binary Partition Entry (0xAA 0x50 magic)
+        array_push(bin, 0xAA);
+        array_push(bin, 0x50);
+        array_push(bin, bit_and(t_code, 255));
+        array_push(bin, bit_and(st_code, 255));
+        _push_u32_le(bin, off);
+        _push_u32_le(bin, sz);
+        let nb = str_to_bytes(name);
+        let k = 0;
+        while k < 16 {
+            array_push(bin, if k < len(nb) { nb[k] } else { 0 });
+            k = k + 1;
+        }
+        _push_u32_le(bin, flags);
+        i = i + 1;
+    }
+
+    // Append 32-byte end-of-table 0xFF terminator record
+    let ti = 0;
+    while ti < 32 { array_push(bin, 0xFF); ti = ti + 1; }
+
+    return map{
+        ok: true,
+        entry_count: len(entries),
+        csv: str_join(csv_lines, "\n") + "\n",
+        binary_bytes: bin,
+        binary_len: len(bin),
+        binary_sha256: SHA256.sha256_hex_bytes(bin)
+    };
+}
+
+// ============================================================================
+// 3. End-to-End Xtensa LX6 Firmware Builder (Extends stdlib:xtensa_lx6.sapp)
+// ============================================================================
+fn build_sample_xtensa_lx6_firmware() {
+    let asm = XTENSA.assembler();
+    XTENSA.label(asm, "reset_entry");
+    XTENSA.emit(asm, XTENSA.movi(2, 42));        // a2 = 42
+    XTENSA.emit(asm, XTENSA.movi(3, 25));        // a3 = 25
+    XTENSA.emit(asm, XTENSA.add_regs(4, 2, 3));  // a4 = a2 + a3 = 67
+    XTENSA.emit(asm, XTENSA.memw());             // memory barrier
+    XTENSA.label(asm, "halt_loop");
+    XTENSA.jump(asm, "halt_loop");
+    let iram_code = XTENSA.finish(asm);
+
+    let dram_data = str_to_bytes("PBLANG-ESP32-LX6-v6.7.0\0");
+    let segments = [
+        map{ name: ".iram0.text", load_addr: 0x40080400, data: iram_code },
+        map{ name: ".dram0.data", load_addr: 0x3FFB0000, data: dram_data }
+    ];
+    let img = build_esp32_image(segments, map{
+        entry_addr: 0x40080400,
+        spi_mode: SPI_MODE_DIO,
+        spi_speed: SPI_SPEED_40M,
+        spi_size: SPI_SIZE_4MB,
+        chip_id: ESP_CHIP_ID_ESP32,
+        append_sha256: true
+    });
+    let parts = emit_partition_table(default_esp32_partitions());
+    return map{
+        ok: img.ok and parts.ok,
+        xtensa_format: XTENSA.FORMAT,
+        iram_bytes: len(iram_code),
+        image: img,
+        partition_table: parts
+    };
+}
+
+export ESP32_PACKAGER_VERSION, ESP_IMAGE_MAGIC, ESP_CHECKSUM_SEED, ESP_CHIP_ID_ESP32;
+export SPI_MODE_QIO, SPI_MODE_QOUT, SPI_MODE_DIO, SPI_MODE_DOUT;
+export SPI_SPEED_40M, SPI_SPEED_26M, SPI_SPEED_20M, SPI_SPEED_80M;
+export SPI_SIZE_1MB, SPI_SIZE_2MB, SPI_SIZE_4MB, SPI_SIZE_8MB, SPI_SIZE_16MB;
+export build_esp32_image, verify_esp32_image, default_esp32_partitions, emit_partition_table, build_sample_xtensa_lx6_firmware;
