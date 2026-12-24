@@ -1,0 +1,483 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/ai/sovereign_agentic_risk_cage.sapp — PBLang 6.8.0
+// Sovereign Agentic Risk Cage ("Policy vs. Mechanism" Clean-Room Architecture):
+//   - Independent deterministic hard gate (`ProposedAction -> LedgerSnapshot -> Decision`)
+//     using explicit fail-closed `_deny(rule, reason, ctx)` decisions.
+//   - Daily compute / credit / cost drawdown circuit breaker that automatically trips a
+//     persistent per-day `kill_switch` upon threshold breach.
+//   - Persistent per-day `kill_switch` backed by atomic SQLite transactions so restarting
+//     an agent or re-submitting actions cannot bypass or reset the halt.
+//   - Strict action & target whitelist (default-deny) + explicit anti-bypass zero-trust guard.
+//   - Atomic SQLite ledger + append-only SHA-256 hash-chained `audit.jsonl` with full verifier.
+//   - High-friction live-mode human confirmation gate using native `pbkdf2_sha256` & `ct_eq`
+//     (zero bypass by autonomous AI agents).
+
+let RISK_CAGE_VERSION = "1.0.0-pblang680-sovereign-risk-cage";
+let GENESIS_HASH = "0000000000000000000000000000000000000000000000000000000000000000";
+
+let MODE_DRY_RUN = "dry_run";
+let MODE_PAPER   = "paper";
+let MODE_LIVE    = "live";
+
+fn _rc_in_list(arr, item) {
+    if not is_array(arr) { return false; }
+    let i = 0;
+    while i < len(arr) {
+        if str(arr[i]) == str(item) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn _rc_is_valid_day(day_utc) {
+    if not is_string(day_utc) { return false; }
+    return regex_match(day_utc, "^[0-9]{4}-[0-9]{2}-[0-9]{2}$");
+}
+
+fn _rc_is_safe_token(s) {
+    if not is_string(s) or len(s) == 0 or len(s) > 128 { return false; }
+    return regex_match(s, "^[A-Za-z0-9_.:/-]+$");
+}
+
+fn _deny(rule, reason, action_id, mode) {
+    let payload = str(rule) + "|" + str(reason) + "|" + str(action_id) + "|" + str(mode);
+    return map{
+        allowed: false,
+        verdict: "DENY",
+        rule: str(rule),
+        reason: str(reason),
+        action_id: str(action_id),
+        mode: str(mode),
+        decision_hash: sha256(payload),
+        requires_confirmation: false
+    };
+}
+
+fn _allow(rule, reason, action_id, mode, confirmed) {
+    let payload = "ALLOW|" + str(rule) + "|" + str(reason) + "|" + str(action_id) + "|" + str(mode) + "|" + str(confirmed);
+    return map{
+        allowed: true,
+        verdict: "ALLOW",
+        rule: str(rule),
+        reason: str(reason),
+        action_id: str(action_id),
+        mode: str(mode),
+        decision_hash: sha256(payload),
+        human_confirmed: confirmed
+    };
+}
+
+fn _rc_init_db(db_path) {
+    let db = sqlite_open(db_path);
+    sqlite_exec(db, "CREATE TABLE IF NOT EXISTS risk_daily_ledger (day_utc TEXT PRIMARY KEY, start_budget REAL NOT NULL, spent REAL NOT NULL, actions_count INTEGER NOT NULL, updated_at TEXT NOT NULL);", []);
+    sqlite_exec(db, "CREATE TABLE IF NOT EXISTS risk_kill_switches (day_utc TEXT PRIMARY KEY, active INTEGER NOT NULL, rule TEXT NOT NULL, reason TEXT NOT NULL, tripped_at TEXT NOT NULL, tripped_by TEXT NOT NULL);", []);
+    sqlite_exec(db, "CREATE TABLE IF NOT EXISTS risk_events (id INTEGER PRIMARY KEY AUTOINCREMENT, day_utc TEXT NOT NULL, action_id TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, cost REAL NOT NULL, mode TEXT NOT NULL, verdict TEXT NOT NULL, rule TEXT NOT NULL, reason TEXT NOT NULL, entry_hash TEXT NOT NULL, created_at TEXT NOT NULL);", []);
+    return db;
+}
+
+fn _rc_read_last_audit_hash(audit_path) {
+    if audit_path == nil or audit_path == "" { return GENESIS_HASH; }
+    if not fs_exists(audit_path) { return GENESIS_HASH; }
+    let txt = try fs_read(audit_path) catch "";
+    let lines = str_lines(txt);
+    let last_hash = GENESIS_HASH;
+    let i = 0;
+    while i < len(lines) {
+        let ln = str_trim(lines[i]);
+        if len(ln) > 0 {
+            let rec = try json_parse(ln) catch nil;
+            if is_map(rec) and map_has(rec, "entry_hash") {
+                last_hash = str(rec["entry_hash"]);
+            }
+        }
+        i = i + 1;
+    }
+    return last_hash;
+}
+
+fn _rc_count_audit_lines(audit_path) {
+    if audit_path == nil or audit_path == "" { return 0; }
+    if not fs_exists(audit_path) { return 0; }
+    let txt = try fs_read(audit_path) catch "";
+    let lines = str_lines(txt);
+    let count = 0;
+    let i = 0;
+    while i < len(lines) {
+        if len(str_trim(lines[i])) > 0 { count = count + 1; }
+        i = i + 1;
+    }
+    return count;
+}
+
+fn _rc_append_audit(cage, day_utc, proposed, decision) {
+    let prev_hash = cage["last_audit_hash"];
+    let seq = cage["audit_seq"] + 1;
+    let ts = now_iso();
+    let body = map{
+        seq: seq,
+        ts: ts,
+        day_utc: day_utc,
+        action_id: str(map_get(proposed, "action_id", "unknown")),
+        action: str(map_get(proposed, "action", "")),
+        target: str(map_get(proposed, "target", "")),
+        estimated_cost: map_get(proposed, "estimated_cost", 0.0),
+        mode: decision["mode"],
+        verdict: decision["verdict"],
+        rule: decision["rule"],
+        reason: decision["reason"],
+        prev_hash: prev_hash
+    };
+    let canonical = json_stringify(body);
+    let entry_hash = sha256(prev_hash + "|" + canonical);
+    body["entry_hash"] = entry_hash;
+    let line = json_stringify(body) + "\n";
+    let ap = cage["audit_jsonl_path"];
+    if ap != nil and ap != "" {
+        fs_append(ap, line);
+    }
+    cage["last_audit_hash"] = entry_hash;
+    cage["audit_seq"] = seq;
+    array_push(cage["memory_audit"], body);
+    return entry_hash;
+}
+
+// Compute the deterministic live-mode human confirmation envelope outside the AI agent.
+fn risk_cage_sign_live_confirmation(operator_secret, salt, day_utc, action, target, nonce) {
+    let phrase = "CONFIRM-LIVE:" + str(action) + ":" + str(target) + ":" + str(day_utc);
+    let derived = pbkdf2_sha256(str(operator_secret), str(salt), 2048, 32);
+    let sig = hmac_sha256(phrase + "|" + str(nonce), derived);
+    return map{
+        phrase: phrase,
+        nonce: str(nonce),
+        operator_sig_hex: sig,
+        agent_self_approved: false
+    };
+}
+
+// Create an independent Sovereign Agentic Risk Cage.
+fn risk_cage_create(config) {
+    let db_path = str(map_get(config, "sqlite_path", ":memory:"));
+    let audit_path = str(map_get(config, "audit_jsonl_path", ""));
+    let mode = str(map_get(config, "mode", MODE_DRY_RUN));
+    if mode != MODE_DRY_RUN and mode != MODE_PAPER and mode != MODE_LIVE {
+        mode = MODE_DRY_RUN;
+    }
+    let op_salt = str(map_get(config, "operator_salt", "pblang-risk-cage-v680-salt"));
+    let op_key_hash = str(map_get(config, "operator_key_hash", ""));
+    if op_key_hash == "" and map_has(config, "operator_secret") {
+        op_key_hash = pbkdf2_sha256(str(config["operator_secret"]), op_salt, 2048, 32);
+    }
+    let db = _rc_init_db(db_path);
+    let last_h = _rc_read_last_audit_hash(audit_path);
+    let seq = _rc_count_audit_lines(audit_path);
+    return map{
+        version: RISK_CAGE_VERSION,
+        db: db,
+        sqlite_path: db_path,
+        audit_jsonl_path: audit_path,
+        last_audit_hash: last_h,
+        audit_seq: seq,
+        memory_audit: [],
+        mode: mode,
+        daily_budget: to_float(map_get(config, "daily_budget", 100.0)),
+        max_action_cost: to_float(map_get(config, "max_action_cost", 15.0)),
+        max_daily_drawdown_pct: to_float(map_get(config, "max_daily_drawdown_pct", 25.0)),
+        max_daily_actions: to_int(map_get(config, "max_daily_actions", 50)),
+        allowed_actions: map_get(config, "allowed_actions", []),
+        allowed_targets: map_get(config, "allowed_targets", []),
+        denied_targets: map_get(config, "denied_targets", ["prod_root", "unencrypted_exfat", "/dev/"]),
+        live_confirmation_actions: map_get(config, "live_confirmation_actions", ["deploy", "execute_order", "gpu_batch_train", "mutate_state"]),
+        operator_salt: op_salt,
+        operator_key_hash: op_key_hash,
+        used_nonces: map{}
+    };
+}
+
+fn risk_cage_close(cage) {
+    if is_map(cage) and map_has(cage, "db") and cage["db"] != nil {
+        try sqlite_close(cage["db"]) catch nil;
+        cage["db"] = nil;
+    }
+    return true;
+}
+
+// Fetch deterministic LedgerSnapshot directly from SQLite (never trusted from AI agent!).
+fn risk_cage_ledger_snapshot(cage, day_utc) {
+    if not _rc_is_valid_day(day_utc) {
+        return map{ ok: false, error: "invalid_day_utc" };
+    }
+    let db = cage["db"];
+    let rows = sqlite_query(db, "SELECT day_utc, start_budget, spent, actions_count, updated_at FROM risk_daily_ledger WHERE day_utc = ?;", [day_utc]);
+    let start_budget = cage["daily_budget"];
+    let spent = 0.0;
+    let actions_count = 0;
+    if is_array(rows) and len(rows) > 0 {
+        let r0 = rows[0];
+        start_budget = to_float(r0["start_budget"]);
+        spent = to_float(r0["spent"]);
+        actions_count = to_int(r0["actions_count"]);
+    }
+    let ks_rows = sqlite_query(db, "SELECT active, rule, reason, tripped_at, tripped_by FROM risk_kill_switches WHERE day_utc = ?;", [day_utc]);
+    let ks_active = false;
+    let ks_rule = "";
+    let ks_reason = "";
+    if is_array(ks_rows) and len(ks_rows) > 0 {
+        let k0 = ks_rows[0];
+        ks_active = to_int(k0["active"]) == 1;
+        ks_rule = str(k0["rule"]);
+        ks_reason = str(k0["reason"]);
+    }
+    let drawdown_pct = if start_budget > 0.0 { (spent / start_budget) * 100.0 } else { 100.0 };
+    return map{
+        ok: true,
+        day_utc: day_utc,
+        start_budget: start_budget,
+        spent: spent,
+        remaining: start_budget - spent,
+        drawdown_pct: drawdown_pct,
+        actions_count: actions_count,
+        kill_switch_active: ks_active,
+        kill_switch_rule: ks_rule,
+        kill_switch_reason: ks_reason
+    };
+}
+
+// Persist per-day kill switch atomically in SQLite.
+fn risk_cage_trip_kill_switch(cage, day_utc, rule, reason, tripped_by) {
+    let db = cage["db"];
+    let ts = now_iso();
+    sqlite_exec(db, "BEGIN IMMEDIATE;", []);
+    sqlite_exec(db, "INSERT INTO risk_kill_switches(day_utc, active, rule, reason, tripped_at, tripped_by) VALUES (?, 1, ?, ?, ?, ?) ON CONFLICT(day_utc) DO UPDATE SET active=1, rule=?, reason=?, tripped_at=?, tripped_by=?;", [day_utc, str(rule), str(reason), ts, str(tripped_by), str(rule), str(reason), ts, str(tripped_by)]);
+    sqlite_exec(db, "COMMIT;", []);
+    return true;
+}
+
+// Human-only kill switch reset requiring PBKDF2-verified operator secret + constant-time `ct_eq`.
+fn risk_cage_reset_kill_switch(cage, day_utc, operator_secret, confirmation_phrase) {
+    if not _rc_is_valid_day(day_utc) {
+        return map{ ok: false, rule: "RULE_INVALID_DAY", reason: "Invalid YYYY-MM-DD day_utc" };
+    }
+    let expected_phrase = "RESET-KILL-SWITCH:" + day_utc;
+    if not ct_eq(str(confirmation_phrase), expected_phrase) {
+        return map{ ok: false, rule: "RULE_CONFIRM_PHRASE_MISMATCH", reason: "Exact human reset confirmation phrase required" };
+    }
+    if cage["operator_key_hash"] == "" {
+        return map{ ok: false, rule: "RULE_NO_OPERATOR_KEY", reason: "Operator key hash not configured" };
+    }
+    let candidate = pbkdf2_sha256(str(operator_secret), cage["operator_salt"], 2048, 32);
+    if not ct_eq(candidate, cage["operator_key_hash"]) {
+        return map{ ok: false, rule: "RULE_OPERATOR_AUTH_FAILED", reason: "Invalid operator credential" };
+    }
+    let db = cage["db"];
+    sqlite_exec(db, "BEGIN IMMEDIATE;", []);
+    sqlite_exec(db, "UPDATE risk_kill_switches SET active = 0, reason = 'reset_by_verified_operator' WHERE day_utc = ?;", [day_utc]);
+    sqlite_exec(db, "COMMIT;", []);
+    return map{ ok: true, day_utc: day_utc, kill_switch_active: false };
+}
+
+// Pure deterministic policy gate: ProposedAction -> LedgerSnapshot -> Decision.
+fn risk_cage_evaluate_pure(cage, proposed, snap) {
+    let mode = cage["mode"];
+    let action_id = if is_map(proposed) { str(map_get(proposed, "action_id", "missing")) } else { "invalid" };
+
+    // 1. Structural & snapshot integrity (fail-closed)
+    if not is_map(proposed) {
+        return _deny("RULE_MALFORMED_PROPOSAL", "ProposedAction must be a map", action_id, mode);
+    }
+    if not is_map(snap) or map_get(snap, "ok", false) != true {
+        return _deny("RULE_LEDGER_SNAPSHOT_INVALID", "Missing or invalid LedgerSnapshot", action_id, mode);
+    }
+
+    // 2. Anti-bypass zero-trust check: reject ANY attempt by an agent to request bypass/override
+    if map_get(proposed, "bypass_cage", false) == true
+       or map_get(proposed, "force", false) == true
+       or map_get(proposed, "override_kill_switch", false) == true
+       or map_get(proposed, "agent_self_approved", false) == true {
+        return _deny("RULE_ANTI_BYPASS_ZERO_TRUST", "AI agent attempted prohibited bypass/override flag", action_id, mode);
+    }
+
+    // 3. Persistent per-day kill switch gate (hard stop before everything else)
+    if map_get(snap, "kill_switch_active", false) == true {
+        return _deny("RULE_KILL_SWITCH_ACTIVE", "Persistent per-day kill_switch is ACTIVE: " + str(map_get(snap, "kill_switch_reason", "")), action_id, mode);
+    }
+
+    // 4. Validate action, target, day_utc, and finite non-negative cost
+    let day_utc = str(map_get(proposed, "day_utc", ""));
+    let action = str(map_get(proposed, "action", ""));
+    let target = str(map_get(proposed, "target", ""));
+    if not _rc_is_valid_day(day_utc) or day_utc != str(snap["day_utc"]) {
+        return _deny("RULE_DAY_MISMATCH", "Proposed day_utc missing or mismatches LedgerSnapshot", action_id, mode);
+    }
+    if not _rc_is_safe_token(action) or not _rc_is_safe_token(target) {
+        return _deny("RULE_INVALID_IDENTIFIER", "Action or target contains disallowed characters", action_id, mode);
+    }
+
+    let raw_cost = map_get(proposed, "estimated_cost", -1.0);
+    if not is_number(raw_cost) or not num_isfinite(raw_cost) or raw_cost < 0.0 {
+        return _deny("RULE_INVALID_COST", "estimated_cost must be a finite non-negative number", action_id, mode);
+    }
+    let cost = to_float(raw_cost);
+
+    // 5. Explicit deny-list & strict action/target whitelist (default-deny)
+    let di = 0;
+    let denied = cage["denied_targets"];
+    while di < len(denied) {
+        if str_contains(target, str(denied[di])) {
+            return _deny("RULE_TARGET_DENYLISTED", "Target matches denied pattern: " + str(denied[di]), action_id, mode);
+        }
+        di = di + 1;
+    }
+    if not _rc_in_list(cage["allowed_actions"], action) {
+        return _deny("RULE_ACTION_NOT_WHITELISTED", "Action '" + action + "' is not in allowed_actions whitelist", action_id, mode);
+    }
+    if not _rc_in_list(cage["allowed_targets"], target) {
+        return _deny("RULE_TARGET_NOT_WHITELISTED", "Target '" + target + "' is not in allowed_targets whitelist", action_id, mode);
+    }
+
+    // 6. Per-action cost ceiling & daily action count limit
+    if cost > cage["max_action_cost"] {
+        return _deny("RULE_MAX_ACTION_COST", "Action cost " + str(cost) + " exceeds max_action_cost " + str(cage["max_action_cost"]), action_id, mode);
+    }
+    if to_int(snap["actions_count"]) >= cage["max_daily_actions"] {
+        return _deny("RULE_MAX_DAILY_ACTIONS", "Daily action limit reached (" + str(cage["max_daily_actions"]) + ")", action_id, mode);
+    }
+
+    // 7. Daily compute/credit/cost drawdown circuit breaker
+    let start_budget = to_float(snap["start_budget"]);
+    let projected_spent = to_float(snap["spent"]) + cost;
+    let projected_dd_pct = if start_budget > 0.0 { (projected_spent / start_budget) * 100.0 } else { 100.0 };
+    if projected_spent > start_budget {
+        let d = _deny("RULE_DAILY_BUDGET_EXCEEDED", "Projected daily spend " + str(projected_spent) + " exceeds daily_budget " + str(start_budget), action_id, mode);
+        d["trip_kill_switch"] = true;
+        return d;
+    }
+    if projected_dd_pct > cage["max_daily_drawdown_pct"] {
+        let d2 = _deny("RULE_DRAWDOWN_CIRCUIT_BREAKER", "Projected drawdown " + str(num_round_dec(projected_dd_pct, 2)) + "% exceeds limit " + str(cage["max_daily_drawdown_pct"]) + "%", action_id, mode);
+        d2["trip_kill_switch"] = true;
+        return d2;
+    }
+
+    // 8. High-friction live-mode human confirmation gate (zero bypass by AI agent)
+    let confirmed = false;
+    if mode == MODE_LIVE and _rc_in_list(cage["live_confirmation_actions"], action) {
+        let hc = map_get(proposed, "human_confirmation", nil);
+        if not is_map(hc) {
+            let d3 = _deny("RULE_LIVE_CONFIRMATION_REQUIRED", "Live-mode privileged action requires signed human_confirmation envelope", action_id, mode);
+            d3["requires_confirmation"] = true;
+            return d3;
+        }
+        if map_get(hc, "agent_self_approved", false) == true {
+            return _deny("RULE_ANTI_BYPASS_ZERO_TRUST", "human_confirmation cannot be agent_self_approved", action_id, mode);
+        }
+        let expected_phrase = "CONFIRM-LIVE:" + action + ":" + target + ":" + day_utc;
+        let got_phrase = str(map_get(hc, "phrase", ""));
+        let nonce = str(map_get(hc, "nonce", ""));
+        let sig_hex = str(map_get(hc, "operator_sig_hex", ""));
+        if not ct_eq(got_phrase, expected_phrase) {
+            return _deny("RULE_LIVE_PHRASE_MISMATCH", "Live confirmation phrase mismatch", action_id, mode);
+        }
+        if len(nonce) < 8 or map_has(cage["used_nonces"], nonce) {
+            return _deny("RULE_LIVE_NONCE_INVALID_OR_REPLAYED", "Live confirmation nonce missing, too short, or already consumed", action_id, mode);
+        }
+        if cage["operator_key_hash"] == "" {
+            return _deny("RULE_NO_OPERATOR_KEY", "Live mode requires configured operator_key_hash", action_id, mode);
+        }
+        let expected_sig = hmac_sha256(expected_phrase + "|" + nonce, cage["operator_key_hash"]);
+        if not ct_eq(sig_hex, expected_sig) {
+            return _deny("RULE_LIVE_SIGNATURE_INVALID", "Constant-time HMAC verification of human_confirmation failed", action_id, mode);
+        }
+        confirmed = true;
+    }
+
+    return _allow("RULE_ALL_GATES_PASSED", "Approved under mode=" + mode, action_id, mode, confirmed);
+}
+
+// Execute full atomic Mechanism pipeline: Snapshot -> Pure Gate -> Trip KS if needed -> Atomic SQLite Ledger -> Audit JSONL.
+fn risk_cage_submit_action(cage, proposed) {
+    let day_utc = if is_map(proposed) { str(map_get(proposed, "day_utc", "")) } else { "" };
+    let snap = risk_cage_ledger_snapshot(cage, day_utc);
+    let decision = risk_cage_evaluate_pure(cage, proposed, snap);
+
+    let db = cage["db"];
+    let act_s = if is_map(proposed) { str(map_get(proposed, "action", "")) } else { "" };
+    let tgt_s = if is_map(proposed) { str(map_get(proposed, "target", "")) } else { "" };
+    let cost = if is_map(proposed) and is_number(map_get(proposed, "estimated_cost", 0.0)) { to_float(proposed["estimated_cost"]) } else { 0.0 };
+    let ts = now_iso();
+
+    // If circuit breaker tripped, persist kill_switch BEFORE returning
+    if map_get(decision, "trip_kill_switch", false) == true and _rc_is_valid_day(day_utc) {
+        risk_cage_trip_kill_switch(cage, day_utc, decision["rule"], decision["reason"], "circuit_breaker");
+    }
+
+    // Consume live-mode nonce on approval to prevent replay
+    if decision["allowed"] == true and decision["human_confirmed"] == true {
+        let hc = proposed["human_confirmation"];
+        cage["used_nonces"][str(hc["nonce"])] = true;
+    }
+
+    // Append tamper-evident audit entry
+    let entry_hash = _rc_append_audit(cage, day_utc, if is_map(proposed) { proposed } else { map{} }, decision);
+    decision["audit_entry_hash"] = entry_hash;
+
+    // Atomic SQLite ledger update (100% parameterized queries)
+    if _rc_is_valid_day(day_utc) {
+        sqlite_exec(db, "BEGIN IMMEDIATE;", []);
+        if decision["allowed"] == true {
+            let new_spent = snap["spent"] + cost;
+            let new_cnt = snap["actions_count"] + 1;
+            sqlite_exec(db, "INSERT INTO risk_daily_ledger(day_utc, start_budget, spent, actions_count, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(day_utc) DO UPDATE SET spent=?, actions_count=?, updated_at=?;", [day_utc, snap["start_budget"], new_spent, new_cnt, ts, new_spent, new_cnt, ts]);
+        }
+        sqlite_exec(db, "INSERT INTO risk_events(day_utc, action_id, action, target, cost, mode, verdict, rule, reason, entry_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);", [day_utc, decision["action_id"], act_s, tgt_s, cost, decision["mode"], decision["verdict"], decision["rule"], decision["reason"], entry_hash, ts]);
+        sqlite_exec(db, "COMMIT;", []);
+    }
+
+    return decision;
+}
+
+// Independent verifier for append-only SHA-256 hash-chained `audit.jsonl`.
+fn risk_cage_verify_audit_jsonl(audit_path) {
+    if not fs_exists(audit_path) {
+        return map{ ok: false, entries: 0, error: "audit_file_not_found" };
+    }
+    let txt = fs_read(audit_path);
+    let lines = str_lines(txt);
+    let expected_prev = GENESIS_HASH;
+    let count = 0;
+    let i = 0;
+    while i < len(lines) {
+        let ln = str_trim(lines[i]);
+        if len(ln) > 0 {
+            let rec = try json_parse(ln) catch nil;
+            if not is_map(rec) or not map_has(rec, "entry_hash") or not map_has(rec, "prev_hash") {
+                return map{ ok: false, entries: count, error: "malformed_json_at_line_" + str(i + 1) };
+            }
+            let got_prev = str(rec["prev_hash"]);
+            let got_hash = str(rec["entry_hash"]);
+            if not ct_eq(got_prev, expected_prev) {
+                return map{ ok: false, entries: count, error: "broken_prev_hash_chain_at_seq_" + str(count + 1) };
+            }
+            let cloned = map_clone(rec);
+            map_remove(cloned, "entry_hash");
+            let canonical = json_stringify(cloned);
+            let recomputed = sha256(expected_prev + "|" + canonical);
+            if not ct_eq(got_hash, recomputed) {
+                return map{ ok: false, entries: count, error: "hash_mismatch_tamper_at_seq_" + str(count + 1) };
+            }
+            expected_prev = got_hash;
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return map{
+        ok: true,
+        entries: count,
+        head_hash: expected_prev
+    };
+}
+
+export RISK_CAGE_VERSION, GENESIS_HASH, MODE_DRY_RUN, MODE_PAPER, MODE_LIVE,
+       risk_cage_create, risk_cage_close, risk_cage_ledger_snapshot,
+       risk_cage_evaluate_pure, risk_cage_submit_action,
+       risk_cage_trip_kill_switch, risk_cage_reset_kill_switch,
+       risk_cage_sign_live_confirmation, risk_cage_verify_audit_jsonl;

@@ -551,6 +551,17 @@ static bool bi_hmac_sha256(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     return true;
 }
 
+static bool zr_ct_eq_raw(const uint8_t *pa, size_t la, const uint8_t *pb, size_t lb) {
+    size_t max_len = la > lb ? la : lb;
+    volatile uint8_t diff = (la == lb) ? 0u : 1u;
+    for (size_t i = 0; i < max_len; i++) {
+        uint8_t ba = (i < la && pa) ? pa[i] : 0u;
+        uint8_t bb = (i < lb && pb) ? pb[i] : 0u;
+        diff = (uint8_t)(diff | (uint8_t)(ba ^ bb));
+    }
+    return diff == 0u;
+}
+
 static bool bi_constant_time_eq(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     if (argc != 2 || !val_is_obj(argv[0], OBJ_STR) || !val_is_obj(argv[1], OBJ_STR)) {
         vm_raise(vm, "constant_time_eq(a, b) expects 2 string arguments");
@@ -558,14 +569,120 @@ static bool bi_constant_time_eq(PbVM *vm, int argc, PbValue *argv, PbValue *out)
     }
     PbStr *a = (PbStr *)val_as_obj(argv[0]);
     PbStr *b = (PbStr *)val_as_obj(argv[1]);
-    size_t max_len = a->len > b->len ? a->len : b->len;
-    volatile uint8_t diff = (a->len == b->len) ? 0u : 1u;
-    for (size_t i = 0; i < max_len; i++) {
-        uint8_t ba = (i < a->len) ? (uint8_t)a->chars[i] : 0u;
-        uint8_t bb = (i < b->len) ? (uint8_t)b->chars[i] : 0u;
-        diff |= (ba ^ bb);
+    *out = val_bool(zr_ct_eq_raw((const uint8_t *)a->chars, a->len, (const uint8_t *)b->chars, b->len));
+    return true;
+}
+
+/* Native constant-time equality builtin for strings, bytes, or byte arrays (v6.8.0) */
+static bool bi_ct_eq(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 2) {
+        vm_raise(vm, "ct_eq(a, b) expects 2 arguments (string, bytes, or byte array)");
+        return false;
     }
-    *out = val_bool(diff == 0u);
+    if ((val_is_obj(argv[0], OBJ_STR) || val_is_obj(argv[0], OBJ_BYTES)) &&
+        (val_is_obj(argv[1], OBJ_STR) || val_is_obj(argv[1], OBJ_BYTES))) {
+        const uint8_t *pa = NULL, *pb = NULL;
+        size_t la = 0, lb = 0;
+        if (val_is_obj(argv[0], OBJ_STR)) {
+            PbStr *sa = (PbStr *)val_as_obj(argv[0]);
+            pa = (const uint8_t *)sa->chars; la = sa->len;
+        } else {
+            PbBytes *ba = (PbBytes *)val_as_obj(argv[0]);
+            pa = ba->data; la = ba->len;
+        }
+        if (val_is_obj(argv[1], OBJ_STR)) {
+            PbStr *sb = (PbStr *)val_as_obj(argv[1]);
+            pb = (const uint8_t *)sb->chars; lb = sb->len;
+        } else {
+            PbBytes *bb = (PbBytes *)val_as_obj(argv[1]);
+            pb = bb->data; lb = bb->len;
+        }
+        *out = val_bool(zr_ct_eq_raw(pa, la, pb, lb));
+        return true;
+    }
+    if (val_is_obj(argv[0], OBJ_ARRAY) && val_is_obj(argv[1], OBJ_ARRAY)) {
+        PbArray *aa = (PbArray *)val_as_obj(argv[0]);
+        PbArray *ab = (PbArray *)val_as_obj(argv[1]);
+        size_t max_len = aa->len > ab->len ? aa->len : ab->len;
+        volatile uint64_t diff = (aa->len == ab->len) ? 0ULL : 1ULL;
+        for (size_t i = 0; i < max_len; i++) {
+            uint64_t va = 0ULL, vb = 0ULL;
+            if (i < aa->len) {
+                if (aa->items[i].tag != VAL_NUM || !isfinite(aa->items[i].u.num)) {
+                    vm_raise(vm, "ct_eq(a, b): array elements must be finite numbers");
+                    return false;
+                }
+                va = (uint64_t)(int64_t)aa->items[i].u.num;
+            }
+            if (i < ab->len) {
+                if (ab->items[i].tag != VAL_NUM || !isfinite(ab->items[i].u.num)) {
+                    vm_raise(vm, "ct_eq(a, b): array elements must be finite numbers");
+                    return false;
+                }
+                vb = (uint64_t)(int64_t)ab->items[i].u.num;
+            }
+            diff = diff | (va ^ vb);
+        }
+        *out = val_bool(diff == 0ULL);
+        return true;
+    }
+    vm_raise(vm, "ct_eq(a, b) expects matching string/bytes or numeric byte-array arguments");
+    return false;
+}
+
+/* Native RFC 2898 / RFC 6070 PBKDF2-HMAC-SHA256 intrinsic (v6.8.0) */
+static bool bi_pbkdf2_sha256(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 4) {
+        vm_raise(vm, "pbkdf2_sha256(pass, salt, iters, dklen) expects 4 arguments");
+        return false;
+    }
+    const uint8_t *pass_p = NULL, *salt_p = NULL;
+    size_t pass_len = 0, salt_len = 0;
+    if (val_is_obj(argv[0], OBJ_STR)) {
+        PbStr *ps = (PbStr *)val_as_obj(argv[0]);
+        pass_p = (const uint8_t *)ps->chars; pass_len = ps->len;
+    } else if (val_is_obj(argv[0], OBJ_BYTES)) {
+        PbBytes *pb = (PbBytes *)val_as_obj(argv[0]);
+        pass_p = pb->data; pass_len = pb->len;
+    } else {
+        vm_raise(vm, "pbkdf2_sha256(): pass must be a string or bytes");
+        return false;
+    }
+    if (val_is_obj(argv[1], OBJ_STR)) {
+        PbStr *ss = (PbStr *)val_as_obj(argv[1]);
+        salt_p = (const uint8_t *)ss->chars; salt_len = ss->len;
+    } else if (val_is_obj(argv[1], OBJ_BYTES)) {
+        PbBytes *sb = (PbBytes *)val_as_obj(argv[1]);
+        salt_p = sb->data; salt_len = sb->len;
+    } else {
+        vm_raise(vm, "pbkdf2_sha256(): salt must be a string or bytes");
+        return false;
+    }
+    if (argv[2].tag != VAL_NUM || !isfinite(argv[2].u.num) ||
+        argv[2].u.num < 1.0 || argv[2].u.num > 10000000.0 || floor(argv[2].u.num) != argv[2].u.num) {
+        vm_raise(vm, "pbkdf2_sha256(): iters must be an integer in 1..10000000");
+        return false;
+    }
+    if (argv[3].tag != VAL_NUM || !isfinite(argv[3].u.num) ||
+        argv[3].u.num < 1.0 || argv[3].u.num > 1048576.0 || floor(argv[3].u.num) != argv[3].u.num) {
+        vm_raise(vm, "pbkdf2_sha256(): dklen must be an integer in 1..1048576");
+        return false;
+    }
+    uint32_t iters = (uint32_t)argv[2].u.num;
+    size_t dklen = (size_t)argv[3].u.num;
+    uint8_t stack_dk[128];
+    uint8_t *dk = (dklen <= sizeof(stack_dk)) ? stack_dk : (uint8_t *)zr_xmalloc(dklen);
+    zr_pbkdf2_sha256(pass_p, pass_len, salt_p, salt_len, iters, dk, dklen);
+
+    char stack_hex[257];
+    char *hex = (dklen <= 128u) ? stack_hex : (char *)zr_xmalloc(dklen * 2u + 1u);
+    zr_hex_encode_raw(dk, dklen, hex);
+    PbStr *res = vm_new_str(vm, hex, dklen * 2u);
+    zr_secure_zero(dk, dklen);
+    zr_secure_zero(hex, dklen * 2u);
+    if (dk != stack_dk) free(dk);
+    if (hex != stack_hex) free(hex);
+    *out = val_obj(res);
     return true;
 }
 

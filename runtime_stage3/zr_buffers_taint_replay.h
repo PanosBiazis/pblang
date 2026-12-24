@@ -1404,6 +1404,228 @@ static bool bi_bitnet_matvec(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     return true;
 }
 
+/* ---- Native Quantized 1.58-Bit True mul=0 LUT4/SIMD Dot Product (v6.8.0) ----
+ * mode 0 (default, bitnet_pack_ternary): 0 -> 0, 1 -> +1, 2 -> -1, 3 -> 0
+ * mode 1 (PBW2BIN1):                     0 -> -1, 1 -> 0, 2 -> +1, 3 -> 0
+ * Strictly ZERO floating-point multiplications (mask + add/sub only).
+ */
+static uint64_t zr_lut4_pos_mask[2][256][4];
+static uint64_t zr_lut4_neg_mask[2][256][4];
+static int8_t   zr_lut4_trit_val[2][256][4];
+static bool     zr_lut4_masks_ready = false;
+
+static void zr_lut4_init_masks(void) {
+    if (ZR_LIKELY(zr_lut4_masks_ready)) return;
+    for (int b = 0; b < 256; b++) {
+        for (int k = 0; k < 4; k++) {
+            uint8_t code = (uint8_t)((b >> (k * 2)) & 3);
+            /* mode 0: 0->0, 1->+1, 2->-1, 3->0 */
+            int8_t v0 = (code == 1u) ? 1 : ((code == 2u) ? -1 : 0);
+            zr_lut4_trit_val[0][b][k] = v0;
+            zr_lut4_pos_mask[0][b][k] = (v0 == 1)  ? ~0ULL : 0ULL;
+            zr_lut4_neg_mask[0][b][k] = (v0 == -1) ? ~0ULL : 0ULL;
+            /* mode 1: 0->-1, 1->0, 2->+1, 3->0 */
+            int8_t v1 = (code == 2u) ? 1 : ((code == 0u) ? -1 : 0);
+            zr_lut4_trit_val[1][b][k] = v1;
+            zr_lut4_pos_mask[1][b][k] = (v1 == 1)  ? ~0ULL : 0ULL;
+            zr_lut4_neg_mask[1][b][k] = (v1 == -1) ? ~0ULL : 0ULL;
+        }
+    }
+    zr_lut4_masks_ready = true;
+}
+
+static double zr_ternary_lut4_dot_scalar(const uint8_t *pbytes, const double *x_ptr, size_t n, int mode) {
+    double pos_acc = 0.0;
+    double neg_acc = 0.0;
+    size_t quads = n >> 2;
+    for (size_t q = 0; q < quads; q++) {
+        const int8_t *tv = zr_lut4_trit_val[mode][pbytes[q]];
+        const double *xq = x_ptr + (q << 2);
+        if (tv[0] > 0) pos_acc += xq[0]; else if (tv[0] < 0) neg_acc += xq[0];
+        if (tv[1] > 0) pos_acc += xq[1]; else if (tv[1] < 0) neg_acc += xq[1];
+        if (tv[2] > 0) pos_acc += xq[2]; else if (tv[2] < 0) neg_acc += xq[2];
+        if (tv[3] > 0) pos_acc += xq[3]; else if (tv[3] < 0) neg_acc += xq[3];
+    }
+    size_t rem = n & 3u;
+    if (rem > 0u) {
+        const int8_t *tv = zr_lut4_trit_val[mode][pbytes[quads]];
+        const double *xq = x_ptr + (quads << 2);
+        for (size_t k = 0; k < rem; k++) {
+            if (tv[k] > 0) pos_acc += xq[k];
+            else if (tv[k] < 0) neg_acc += xq[k];
+        }
+    }
+    return pos_acc - neg_acc;
+}
+
+#if ZR_BUF_X86_64_AVX2
+static inline __attribute__((target("avx2"))) double zr_lut4_hsum256(__m256d v) {
+    __m128d lo = _mm256_castpd256_pd128(v);
+    __m128d hi = _mm256_extractf128_pd(v, 1);
+    __m128d s2 = _mm_add_pd(lo, hi);
+    return _mm_cvtsd_f64(_mm_add_sd(s2, _mm_unpackhi_pd(s2, s2)));
+}
+
+static __attribute__((target("avx2"))) double zr_ternary_lut4_dot_avx2(
+    const uint8_t *pbytes, const double *x_ptr, size_t n, int mode)
+{
+    size_t quads = n >> 2;
+    const uint64_t (*pmask)[4] = zr_lut4_pos_mask[mode];
+    const uint64_t (*nmask)[4] = zr_lut4_neg_mask[mode];
+
+    __m256d pos0 = _mm256_setzero_pd();
+    __m256d neg0 = _mm256_setzero_pd();
+    __m256d pos1 = _mm256_setzero_pd();
+    __m256d neg1 = _mm256_setzero_pd();
+
+    size_t q = 0;
+    for (; q + 1u < quads; q += 2u) {
+        uint8_t b0 = pbytes[q];
+        uint8_t b1 = pbytes[q + 1u];
+        __m256d vx0 = _mm256_loadu_pd(x_ptr + (q << 2));
+        __m256d vx1 = _mm256_loadu_pd(x_ptr + ((q + 1u) << 2));
+        __m256d mp0 = _mm256_castsi256_pd(_mm256_loadu_si256((const __m256i *)pmask[b0]));
+        __m256d mn0 = _mm256_castsi256_pd(_mm256_loadu_si256((const __m256i *)nmask[b0]));
+        __m256d mp1 = _mm256_castsi256_pd(_mm256_loadu_si256((const __m256i *)pmask[b1]));
+        __m256d mn1 = _mm256_castsi256_pd(_mm256_loadu_si256((const __m256i *)nmask[b1]));
+        pos0 = _mm256_add_pd(pos0, _mm256_and_pd(vx0, mp0));
+        neg0 = _mm256_add_pd(neg0, _mm256_and_pd(vx0, mn0));
+        pos1 = _mm256_add_pd(pos1, _mm256_and_pd(vx1, mp1));
+        neg1 = _mm256_add_pd(neg1, _mm256_and_pd(vx1, mn1));
+    }
+    for (; q < quads; q++) {
+        uint8_t b = pbytes[q];
+        __m256d vx = _mm256_loadu_pd(x_ptr + (q << 2));
+        __m256d mp = _mm256_castsi256_pd(_mm256_loadu_si256((const __m256i *)pmask[b]));
+        __m256d mn = _mm256_castsi256_pd(_mm256_loadu_si256((const __m256i *)nmask[b]));
+        pos0 = _mm256_add_pd(pos0, _mm256_and_pd(vx, mp));
+        neg0 = _mm256_add_pd(neg0, _mm256_and_pd(vx, mn));
+    }
+
+    __m256d net = _mm256_sub_pd(_mm256_add_pd(pos0, pos1), _mm256_add_pd(neg0, neg1));
+    double total = zr_lut4_hsum256(net);
+
+    size_t rem = n & 3u;
+    if (rem > 0u) {
+        const int8_t *tv = zr_lut4_trit_val[mode][pbytes[quads]];
+        const double *xq = x_ptr + (quads << 2);
+        for (size_t k = 0; k < rem; k++) {
+            if (tv[k] > 0) total += xq[k];
+            else if (tv[k] < 0) total -= xq[k];
+        }
+    }
+    return total;
+}
+#endif
+
+static bool bi_ternary_lut4_dot(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
+    if (argc != 3 && argc != 4) {
+        return vm_error(vm, "ternary_lut4_dot(packed_bytes, act_floats, n [, mode]) expects 3 or 4 arguments");
+    }
+    if (!IS_NUM(argv[2]) || !isfinite(argv[2].as.num) || argv[2].as.num < 0.0 || floor(argv[2].as.num) != argv[2].as.num) {
+        return vm_error(vm, "ternary_lut4_dot(): n must be a non-negative integer");
+    }
+    int mode = 0;
+    if (argc == 4) {
+        if (!IS_NUM(argv[3]) || (argv[3].as.num != 0.0 && argv[3].as.num != 1.0)) {
+            return vm_error(vm, "ternary_lut4_dot(): optional mode must be 0 (bitnet) or 1 (pbw)");
+        }
+        mode = (int)argv[3].as.num;
+    }
+    size_t n = (size_t)argv[2].as.num;
+    if (n > 67108864u) {
+        return vm_error(vm, "ternary_lut4_dot(): n exceeds limit (67108864)");
+    }
+    size_t need_bytes = (n + 3u) >> 2;
+
+    uint8_t stack_pb[512];
+    const uint8_t *pbytes = NULL;
+    uint8_t *heap_pb = NULL;
+    if (IS_BYTES(argv[0])) {
+        PbBytes *pb = AS_BYTES(argv[0]);
+        if (pb->len < need_bytes) {
+            return vm_error(vm, "ternary_lut4_dot(): packed_bytes length %zu < %zu", pb->len, need_bytes);
+        }
+        pbytes = pb->data;
+    } else if (IS_STR(argv[0])) {
+        PbStr *ps = AS_STR(argv[0]);
+        if (ps->len < need_bytes) {
+            return vm_error(vm, "ternary_lut4_dot(): packed string length %zu < %zu", ps->len, need_bytes);
+        }
+        pbytes = (const uint8_t *)ps->chars;
+    } else if (IS_ARRAY(argv[0])) {
+        PbArray *pa = AS_ARRAY(argv[0]);
+        if (pa->len < need_bytes) {
+            return vm_error(vm, "ternary_lut4_dot(): packed array length %zu < %zu", pa->len, need_bytes);
+        }
+        uint8_t *dst_pb = (need_bytes <= sizeof(stack_pb)) ? stack_pb : (heap_pb = (uint8_t *)zr_xmalloc(need_bytes ? need_bytes : 1u));
+        for (size_t i = 0; i < need_bytes; i++) {
+            if (!IS_NUM(pa->items[i]) || pa->items[i].as.num < 0.0 || pa->items[i].as.num > 255.0) {
+                free(heap_pb);
+                return vm_error(vm, "ternary_lut4_dot(): packed_bytes[%zu] must be a byte 0..255", i);
+            }
+            dst_pb[i] = (uint8_t)pa->items[i].as.num;
+        }
+        pbytes = dst_pb;
+    } else {
+        return vm_error(vm, "ternary_lut4_dot(): packed_bytes must be bytes, string, or byte array");
+    }
+
+    double stack_x[1024];
+    const double *x_ptr = NULL;
+    double *heap_x = NULL;
+    if (IS_F64BUF(argv[1])) {
+        PbF64Buf *xf = AS_F64BUF(argv[1]);
+        if (xf->len < n) {
+            free(heap_pb);
+            return vm_error(vm, "ternary_lut4_dot(): act_floats f64buf length %zu < %zu", xf->len, n);
+        }
+        x_ptr = xf->data;
+    } else if (IS_ARRAY(argv[1])) {
+        PbArray *xa = AS_ARRAY(argv[1]);
+        if (xa->len < n) {
+            free(heap_pb);
+            return vm_error(vm, "ternary_lut4_dot(): act_floats array length %zu < %zu", xa->len, n);
+        }
+        double *dst_x = (n <= 1024u) ? stack_x : (heap_x = (double *)zr_xmalloc((n ? n : 1u) * sizeof(double)));
+        for (size_t i = 0; i < n; i++) {
+            if (!IS_NUM(xa->items[i])) {
+                free(heap_pb);
+                free(heap_x);
+                return vm_error(vm, "ternary_lut4_dot(): act_floats[%zu] is not numeric", i);
+            }
+            dst_x[i] = xa->items[i].as.num;
+        }
+        x_ptr = dst_x;
+    } else {
+        free(heap_pb);
+        return vm_error(vm, "ternary_lut4_dot(): act_floats must be f64buf or array");
+    }
+
+    if (n == 0u) {
+        free(heap_pb);
+        free(heap_x);
+        *out = val_num(0.0);
+        return true;
+    }
+
+    zr_lut4_init_masks();
+    double dot = 0.0;
+#if ZR_BUF_X86_64_AVX2
+    if (zr_matvec_use_avx2_fma()) {
+        dot = zr_ternary_lut4_dot_avx2(pbytes, x_ptr, n, mode);
+    } else
+#endif
+    {
+        dot = zr_ternary_lut4_dot_scalar(pbytes, x_ptr, n, mode);
+    }
+
+    free(heap_pb);
+    free(heap_x);
+    *out = val_num(dot);
+    return true;
+}
+
 /* ============================================================================
  * 2. VM-Level Taint Tracking (`TAINT_SECRET`, `TAINT_PII`)
  * ============================================================================ */

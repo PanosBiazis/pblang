@@ -1,0 +1,617 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/web/sovereign_mvc_router_and_ui.sapp — PBLang 6.8.0
+// Clean-Room Expressive MVC URL Router & Zero-JS Declarative UI Transitions:
+//   1. MVC URL Router:
+//      - Required `{param}`, optional `{param?}`, and typed `{id:int}` / `{slug:slug}` /
+//        `{uuid:uuid}` / `{alpha:alpha}` / `{hex:hex}` route captures with automatic coercion.
+//      - Route groups (`router_group`) with shared prefix + ordered middleware pipeline.
+//      - Reverse URL generation (`router_url`) + clean 404 Not Found vs 405 Method Not Allowed.
+//   2. Declarative Zero-JS UI Transitions:
+//      - Pure state-machine & CSS transition bindings (`toggle`, `fade`, `slide`, `accordion`).
+//      - Deterministic state dispatch, ARIA/data-* attribute snapshots, prefers-reduced-motion
+//        accessibility, HTML XSS escaping, and strict CSP (`script-src 'none'`) output.
+
+let MVC_UI_VERSION = "1.0.0-pblang680-mvc-router-and-ui";
+
+// =============================================================================
+// SECTION 1: HTML ESCAPING & PATH NORMALIZATION UTILITIES
+// =============================================================================
+
+fn html_escape(raw) {
+    let s = str(raw);
+    s = str_replace_all(s, "&", "&amp;");
+    s = str_replace_all(s, "<", "&lt;");
+    s = str_replace_all(s, ">", "&gt;");
+    s = str_replace_all(s, "\"", "&quot;");
+    s = str_replace_all(s, "'", "&#39;");
+    return s;
+}
+
+fn _normalize_pattern(raw_pat) {
+    let p = str_trim(str(raw_pat));
+    if p == "" { return "/"; }
+    if not str_starts_with(p, "/") { p = "/" + p; }
+    while len(p) > 1 and str_ends_with(p, "/") {
+        p = str_slice(p, 0, len(p) - 1);
+    }
+    return p;
+}
+
+fn _normalize_path(raw_path) {
+    let p = str_trim(str(raw_path));
+    if p == "" { return "/"; }
+    let q_idx = str_index_of(p, "?");
+    if q_idx >= 0 { p = str_slice(p, 0, q_idx); }
+    if not str_starts_with(p, "/") { p = "/" + p; }
+    while len(p) > 1 and str_ends_with(p, "/") {
+        p = str_slice(p, 0, len(p) - 1);
+    }
+    return p;
+}
+
+fn _split_segments(norm) {
+    if norm == "/" { return []; }
+    let raw = str_split(str_slice(norm, 1, len(norm)), "/");
+    let out = [];
+    let i = 0;
+    while i < len(raw) {
+        if raw[i] != "" { array_push(out, raw[i]); }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn _parse_segment_spec(seg) {
+    if len(seg) >= 3 and str_starts_with(seg, "{") and str_ends_with(seg, "}") {
+        let inner = str_slice(seg, 1, len(seg) - 1);
+        let optional = false;
+        if str_ends_with(inner, "?") {
+            optional = true;
+            inner = str_slice(inner, 0, len(inner) - 1);
+        }
+        let param_name = inner;
+        let param_type = "str";
+        let colon = str_index_of(inner, ":");
+        if colon > 0 {
+            param_name = str_slice(inner, 0, colon);
+            param_type = str_lower(str_slice(inner, colon + 1, len(inner)));
+            if str_ends_with(param_name, "?") {
+                optional = true;
+                param_name = str_slice(param_name, 0, len(param_name) - 1);
+            }
+        }
+        return map{
+            kind: "param",
+            name: param_name,
+            ptype: param_type,
+            optional: optional
+        };
+    }
+    return map{
+        kind: "static",
+        literal: seg,
+        optional: false
+    };
+}
+
+fn _validate_and_coerce(val, ptype, custom_pattern) {
+    if custom_pattern != nil and custom_pattern != "" {
+        if not regex_match(val, custom_pattern) {
+            return map{ ok: false, value: nil };
+        }
+    }
+    if ptype == "int" {
+        if not regex_match(val, "^-?[0-9]+$") { return map{ ok: false, value: nil }; }
+        return map{ ok: true, value: to_int(parse_number(val)) };
+    }
+    if ptype == "uint" {
+        if not regex_match(val, "^[0-9]+$") { return map{ ok: false, value: nil }; }
+        return map{ ok: true, value: to_int(parse_number(val)) };
+    }
+    if ptype == "slug" {
+        if not regex_match(val, "^[a-z0-9]+(?:-[a-z0-9]+)*$") { return map{ ok: false, value: nil }; }
+        return map{ ok: true, value: val };
+    }
+    if ptype == "alpha" {
+        if not regex_match(val, "^[A-Za-z]+$") { return map{ ok: false, value: nil }; }
+        return map{ ok: true, value: val };
+    }
+    if ptype == "hex" {
+        if not regex_match(val, "^[0-9a-fA-F]+$") { return map{ ok: false, value: nil }; }
+        return map{ ok: true, value: val };
+    }
+    if ptype == "uuid" {
+        if not regex_match(val, "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$") {
+            return map{ ok: false, value: nil };
+        }
+        return map{ ok: true, value: str_lower(val) };
+    }
+    // Default "str": non-empty segment without control chars
+    if len(val) == 0 { return map{ ok: false, value: nil }; }
+    return map{ ok: true, value: val };
+}
+
+// =============================================================================
+// SECTION 2: EXPRESSIVE MVC URL ROUTER (`{param}`, `{param?}`, TYPED, MIDDLEWARE)
+// =============================================================================
+
+fn router_create() {
+    return map{
+        version: MVC_UI_VERSION,
+        routes: [],
+        named: map{},
+        global_middleware: [],
+        prefix_stack: [],
+        mw_stack: []
+    };
+}
+
+fn router_use(router, mw_fn) {
+    array_push(router["global_middleware"], mw_fn);
+    return router;
+}
+
+fn _current_prefix(router) {
+    let out = "";
+    let i = 0;
+    let ps = router["prefix_stack"];
+    while i < len(ps) {
+        let seg = _normalize_pattern(ps[i]);
+        if seg != "/" { out = out + seg; }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn _current_group_mw(router) {
+    let out = [];
+    let i = 0;
+    let ms = router["mw_stack"];
+    while i < len(ms) {
+        let grp = ms[i];
+        let j = 0;
+        while j < len(grp) {
+            array_push(out, grp[j]);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn router_group(router, opts, register_fn) {
+    let pfx = str(map_get(opts, "prefix", ""));
+    let mws = map_get(opts, "middleware", []);
+    array_push(router["prefix_stack"], pfx);
+    array_push(router["mw_stack"], mws);
+    register_fn(router);
+    pop(router["prefix_stack"]);
+    pop(router["mw_stack"]);
+    return router;
+}
+
+fn router_add(router, method, pattern, handler, opts) {
+    let opt_map = if is_map(opts) { opts } else { map{} };
+    let full_pat = _normalize_pattern(_current_prefix(router) + _normalize_pattern(pattern));
+    let segs_raw = _split_segments(full_pat);
+    let specs = [];
+    let seen_optional = false;
+    let i = 0;
+    while i < len(segs_raw) {
+        let sp = _parse_segment_spec(segs_raw[i]);
+        if sp["optional"] == true {
+            seen_optional = true;
+        } else if seen_optional {
+            throw "Required route segment cannot follow optional segment in pattern: " + full_pat;
+        }
+        array_push(specs, sp);
+        i = i + 1;
+    }
+
+    let route_mw = [];
+    let gmw = _current_group_mw(router);
+    i = 0;
+    while i < len(gmw) { array_push(route_mw, gmw[i]); i = i + 1; }
+    let local_mw = map_get(opt_map, "middleware", []);
+    i = 0;
+    while i < len(local_mw) { array_push(route_mw, local_mw[i]); i = i + 1; }
+
+    let route = map{
+        method: str_upper(str(method)),
+        pattern: full_pat,
+        specs: specs,
+        handler: handler,
+        name: str(map_get(opt_map, "name", "")),
+        defaults: map_get(opt_map, "defaults", map{}),
+        where_map: map_get(opt_map, "where", map{}),
+        middleware: route_mw
+    };
+    array_push(router["routes"], route);
+    if route["name"] != "" {
+        router["named"][route["name"]] = route;
+    }
+    return route;
+}
+
+fn router_get(router, pattern, handler, opts) { return router_add(router, "GET", pattern, handler, opts); }
+fn router_post(router, pattern, handler, opts) { return router_add(router, "POST", pattern, handler, opts); }
+fn router_put(router, pattern, handler, opts) { return router_add(router, "PUT", pattern, handler, opts); }
+fn router_delete(router, pattern, handler, opts) { return router_add(router, "DELETE", pattern, handler, opts); }
+
+fn _match_route_specs(route, req_segs) {
+    let specs = route["specs"];
+    let n_spec = len(specs);
+    let n_req = len(req_segs);
+    if n_req > n_spec {
+        return map{ matched: false, params: map{} };
+    }
+    let params = map{};
+    let defaults = route["defaults"];
+    let where_map = route["where_map"];
+    let i = 0;
+    while i < n_spec {
+        let sp = specs[i];
+        if i < n_req {
+            let actual = req_segs[i];
+            if sp["kind"] == "static" {
+                if actual != sp["literal"] {
+                    return map{ matched: false, params: map{} };
+                }
+            } else {
+                let pname = sp["name"];
+                let custom_pat = map_get(where_map, pname, "");
+                let coerced = _validate_and_coerce(actual, sp["ptype"], custom_pat);
+                if not coerced["ok"] {
+                    return map{ matched: false, params: map{} };
+                }
+                params[pname] = coerced["value"];
+            }
+        } else {
+            if sp["optional"] == true {
+                let pname2 = sp["name"];
+                params[pname2] = map_get(defaults, pname2, nil);
+            } else {
+                return map{ matched: false, params: map{} };
+            }
+        }
+        i = i + 1;
+    }
+    return map{ matched: true, params: params };
+}
+
+fn router_match(router, method, raw_path) {
+    let req_method = str_upper(str(method));
+    let norm = _normalize_path(raw_path);
+    let req_segs = _split_segments(norm);
+    let routes = router["routes"];
+    let allowed_methods = [];
+    let i = 0;
+    while i < len(routes) {
+        let rt = routes[i];
+        let m = _match_route_specs(rt, req_segs);
+        if m["matched"] == true {
+            if rt["method"] == req_method or rt["method"] == "ANY" {
+                return map{
+                    matched: true,
+                    status: 200,
+                    route: rt,
+                    params: m["params"],
+                    path: norm
+                };
+            }
+            if not array_contains(allowed_methods, rt["method"]) {
+                array_push(allowed_methods, rt["method"]);
+            }
+        }
+        i = i + 1;
+    }
+    if len(allowed_methods) > 0 {
+        return map{
+            matched: false,
+            status: 405,
+            allowed_methods: allowed_methods,
+            path: norm
+        };
+    }
+    return map{ matched: false, status: 404, path: norm };
+}
+
+fn router_dispatch(router, req) {
+    let method = str_upper(str(map_get(req, "method", "GET")));
+    let path = str(map_get(req, "path", "/"));
+    let m = router_match(router, method, path);
+    if not m["matched"] {
+        if m["status"] == 405 {
+            return map{
+                status: 405,
+                headers: map{ "Allow": str_join(m["allowed_methods"], ", ") },
+                body: "405 Method Not Allowed"
+            };
+        }
+        return map{
+            status: 404,
+            headers: map{},
+            body: "404 Not Found"
+        };
+    }
+
+    let rt = m["route"];
+    let ctx_req = map_clone(req);
+    ctx_req["method"] = method;
+    ctx_req["path"] = m["path"];
+    ctx_req["params"] = m["params"];
+    ctx_req["route_name"] = rt["name"];
+    if not map_has(ctx_req, "context") { ctx_req["context"] = map{}; }
+    if not map_has(ctx_req, "headers") { ctx_req["headers"] = map{}; }
+
+    // Execute global + group + route middleware chain
+    let chain = [];
+    let gi = 0;
+    let g_all = router["global_middleware"];
+    while gi < len(g_all) { array_push(chain, g_all[gi]); gi = gi + 1; }
+    let ri = 0;
+    let r_all = rt["middleware"];
+    while ri < len(r_all) { array_push(chain, r_all[ri]); ri = ri + 1; }
+
+    let post_headers = map{};
+    let ci = 0;
+    while ci < len(chain) {
+        let mw = chain[ci];
+        let mw_res = mw(ctx_req);
+        if is_map(mw_res) {
+            if map_get(mw_res, "halt", false) == true {
+                return map{
+                    status: to_int(map_get(mw_res, "status", 403)),
+                    headers: map_get(mw_res, "headers", map{}),
+                    body: str(map_get(mw_res, "body", "Blocked by middleware"))
+                };
+            }
+            if map_has(mw_res, "set_headers") and is_map(mw_res["set_headers"]) {
+                post_headers = map_merge(post_headers, mw_res["set_headers"]);
+            }
+        }
+        ci = ci + 1;
+    }
+
+    let handler = rt["handler"];
+    let resp = handler(ctx_req);
+    if not is_map(resp) {
+        resp = map{ status: 200, headers: map{}, body: str(resp) };
+    }
+    let final_hdrs = map_merge(post_headers, map_get(resp, "headers", map{}));
+    resp["headers"] = final_hdrs;
+    return resp;
+}
+
+// Reverse URL generator: produces canonical URL from named route + params.
+fn router_url(router, route_name, params) {
+    if not map_has(router["named"], route_name) {
+        return map{ ok: false, error: "unknown_route:" + str(route_name) };
+    }
+    let rt = router["named"][route_name];
+    let pmap = if is_map(params) { params } else { map{} };
+    let specs = rt["specs"];
+    let parts = [];
+    let i = 0;
+    while i < len(specs) {
+        let sp = specs[i];
+        if sp["kind"] == "static" {
+            array_push(parts, sp["literal"]);
+        } else {
+            let pname = sp["name"];
+            if map_has(pmap, pname) and pmap[pname] != nil {
+                let raw_val = str(pmap[pname]);
+                let custom_pat = map_get(rt["where_map"], pname, "");
+                let chk = _validate_and_coerce(raw_val, sp["ptype"], custom_pat);
+                if not chk["ok"] {
+                    return map{ ok: false, error: "param_type_mismatch:" + pname };
+                }
+                array_push(parts, raw_val);
+            } else if sp["optional"] == true {
+                break;
+            } else {
+                return map{ ok: false, error: "missing_required_param:" + pname };
+            }
+        }
+        i = i + 1;
+    }
+    if len(parts) == 0 {
+        return map{ ok: true, url: "/" };
+    }
+    return map{ ok: true, url: "/" + str_join(parts, "/") };
+}
+
+// =============================================================================
+// SECTION 3: ZERO-JS DECLARATIVE UI TRANSITIONS (TOGGLE, FADE, SLIDE, ACCORDION)
+// =============================================================================
+
+fn ui_transition_create_store(initial_state) {
+    let st = if is_map(initial_state) { map_clone(initial_state) } else { map{} };
+    return map{
+        version: MVC_UI_VERSION,
+        state: st,
+        bindings: [],
+        accordions: map{},
+        history: []
+    };
+}
+
+fn ui_bind_toggle(store, id, selector, state_key, opts) {
+    let opt = if is_map(opts) { opts } else { map{} };
+    let b = map{
+        id: str(id),
+        kind: "toggle",
+        selector: str(selector),
+        state_key: str(state_key),
+        active_class: str(map_get(opt, "active_class", "is-open")),
+        duration_ms: to_int(map_get(opt, "duration_ms", 160)),
+        easing: str(map_get(opt, "easing", "ease-in-out"))
+    };
+    array_push(store["bindings"], b);
+    return b;
+}
+
+fn ui_bind_fade(store, id, selector, state_key, duration_ms, easing) {
+    let b = map{
+        id: str(id),
+        kind: "fade",
+        selector: str(selector),
+        state_key: str(state_key),
+        duration_ms: to_int(duration_ms),
+        easing: str(if easing != nil and easing != "" { easing } else { "cubic-bezier(0.22, 1, 0.36, 1)" })
+    };
+    array_push(store["bindings"], b);
+    return b;
+}
+
+fn ui_bind_slide(store, id, selector, state_key, axis, distance_px, duration_ms) {
+    let ax = if str_upper(str(axis)) == "X" { "X" } else { "Y" };
+    let b = map{
+        id: str(id),
+        kind: "slide",
+        selector: str(selector),
+        state_key: str(state_key),
+        axis: ax,
+        distance_px: to_int(distance_px),
+        duration_ms: to_int(duration_ms)
+    };
+    array_push(store["bindings"], b);
+    return b;
+}
+
+fn ui_bind_accordion(store, group_name, panel_ids, default_open) {
+    let gn = str(group_name);
+    store["accordions"][gn] = map{
+        group: gn,
+        panels: panel_ids,
+        active: str(if default_open != nil { default_open } else { "" })
+    };
+    store["state"]["accordion:" + gn] = store["accordions"][gn]["active"];
+    return store["accordions"][gn];
+}
+
+fn ui_dispatch_action(store, action_type, payload) {
+    let act = str(action_type);
+    let pl = if is_map(payload) { payload } else { map{} };
+    let changed = [];
+
+    if act == "toggle" {
+        let key = str(map_get(pl, "key", ""));
+        let cur = map_get(store["state"], key, false) == true;
+        let nxt = not cur;
+        store["state"][key] = nxt;
+        array_push(changed, map{ key: key, prev: cur, next: nxt });
+    } else if act == "set" {
+        let key2 = str(map_get(pl, "key", ""));
+        let prev2 = map_get(store["state"], key2, nil);
+        let nxt2 = map_get(pl, "value", nil);
+        store["state"][key2] = nxt2;
+        array_push(changed, map{ key: key2, prev: prev2, next: nxt2 });
+    } else if act == "accordion_select" {
+        let gn = str(map_get(pl, "group", ""));
+        let pid = str(map_get(pl, "panel", ""));
+        if map_has(store["accordions"], gn) {
+            let acc = store["accordions"][gn];
+            let prev_open = acc["active"];
+            let next_open = if prev_open == pid { "" } else if array_contains(acc["panels"], pid) { pid } else { prev_open };
+            acc["active"] = next_open;
+            store["state"]["accordion:" + gn] = next_open;
+            array_push(changed, map{ key: "accordion:" + gn, prev: prev_open, next: next_open });
+        }
+    }
+
+    let snap = ui_compute_dom_attributes(store);
+    let rec = map{ action: act, changed: changed, state_hash: sha256(json_stringify(store["state"])) };
+    array_push(store["history"], rec);
+    return map{
+        ok: true,
+        changed: changed,
+        attributes: snap,
+        state_hash: rec["state_hash"]
+    };
+}
+
+fn ui_compute_dom_attributes(store) {
+    let out = map{};
+    let i = 0;
+    let bs = store["bindings"];
+    while i < len(bs) {
+        let b = bs[i];
+        let active = map_get(store["state"], b["state_key"], false) == true;
+        out[b["id"]] = map{
+            selector: b["selector"],
+            kind: b["kind"],
+            "data-state": if active { "open" } else { "closed" },
+            "aria-expanded": if active { "true" } else { "false" },
+            "aria-hidden": if active { "false" } else { "true" }
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// Emit pure declarative CSS (zero JavaScript, prefers-reduced-motion compliant).
+fn ui_render_css(store) {
+    let lines = [];
+    array_push(lines, "/* PBLang 6.8.0 Zero-JS Declarative UI Transitions */");
+    let i = 0;
+    let bs = store["bindings"];
+    while i < len(bs) {
+        let b = bs[i];
+        let sel = b["selector"];
+        let kind = b["kind"];
+        let dur = str(b["duration_ms"]) + "ms";
+        if kind == "toggle" {
+            array_push(lines, sel + "[data-state='closed'] { display: none; }");
+            array_push(lines, sel + "[data-state='open'] { display: block; transition: all " + dur + " " + b["easing"] + "; }");
+        } else if kind == "fade" {
+            array_push(lines, sel + " { transition: opacity " + dur + " " + b["easing"] + ", visibility " + dur + " " + b["easing"] + "; }");
+            array_push(lines, sel + "[data-state='closed'] { opacity: 0; visibility: hidden; pointer-events: none; }");
+            array_push(lines, sel + "[data-state='open'] { opacity: 1; visibility: visible; pointer-events: auto; }");
+        } else if kind == "slide" {
+            let fn_name = "translate" + b["axis"] + "(" + str(b["distance_px"]) + "px)";
+            array_push(lines, sel + " { transition: transform " + dur + " ease-out, opacity " + dur + " ease-out; }");
+            array_push(lines, sel + "[data-state='closed'] { opacity: 0; transform: " + fn_name + "; pointer-events: none; }");
+            array_push(lines, sel + "[data-state='open'] { opacity: 1; transform: translate" + b["axis"] + "(0); pointer-events: auto; }");
+        }
+        i = i + 1;
+    }
+    array_push(lines, "@media (prefers-reduced-motion: reduce) { * { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; } }");
+    return str_join(lines, "\n");
+}
+
+// Render complete zero-JS HTML document with strict CSP & HTML-escaped content.
+fn ui_render_html(store, title, body_items) {
+    let css = ui_render_css(store);
+    let attrs = ui_compute_dom_attributes(store);
+    let parts = [];
+    array_push(parts, "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">");
+    array_push(parts, "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self'; script-src 'none'; style-src 'unsafe-inline'\">");
+    array_push(parts, "<title>" + html_escape(title) + "</title>");
+    array_push(parts, "<style>" + css + "</style></head><body>");
+    let i = 0;
+    while i < len(body_items) {
+        let item = body_items[i];
+        let bid = str(map_get(item, "binding_id", ""));
+        let tag = str(map_get(item, "tag", "section"));
+        let text = html_escape(map_get(item, "text", ""));
+        if bid != "" and map_has(attrs, bid) {
+            let a = attrs[bid];
+            array_push(parts, "<" + tag + " id=\"" + html_escape(bid) + "\" data-state=\"" + a["data-state"] + "\" aria-expanded=\"" + a["aria-expanded"] + "\" aria-hidden=\"" + a["aria-hidden"] + "\">" + text + "</" + tag + ">");
+        } else {
+            array_push(parts, "<" + tag + ">" + text + "</" + tag + ">");
+        }
+        i = i + 1;
+    }
+    array_push(parts, "</body></html>");
+    return str_join(parts, "\n");
+}
+
+export MVC_UI_VERSION, html_escape,
+       router_create, router_use, router_group, router_add,
+       router_get, router_post, router_put, router_delete,
+       router_match, router_dispatch, router_url,
+       ui_transition_create_store, ui_bind_toggle, ui_bind_fade, ui_bind_slide,
+       ui_bind_accordion, ui_dispatch_action, ui_compute_dom_attributes,
+       ui_render_css, ui_render_html;

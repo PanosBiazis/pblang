@@ -1,0 +1,468 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/security/sovereign_luks_container_helper.sapp — PBLang 6.8.0
+// Non-Destructive Encrypted Vault / LUKS2 & VeraCrypt Container Provisioner:
+//   - Generates verified, shell-injection-free `cryptsetup luksFormat` (LUKS2 + Argon2id/PBKDF2)
+//     and cross-platform `veracrypt` container plans so sensitive keys and commercial repos
+//     never live on unencrypted `exFAT`/`vFAT`/`NTFS` removable media.
+//   - STRICTLY DRY-RUN & NON-DESTRUCTIVE: NEVER touches real partitions, block devices,
+//     or executes `cryptsetup`/`mkfs`/`dd`. Explicitly rejects `/dev/*` targets.
+//   - Includes key-hygiene auditor (flags sensitive files on unencrypted filesystems or
+//     overly permissive Unix modes) + PBKDF2-SHA256 / `ct_eq` passphrase verification tokens.
+
+let VAULT_HELPER_VERSION = "1.0.0-pblang680-luks-veracrypt-helper";
+
+let ALLOWED_CIPHERS = ["aes-xts-plain64", "serpent-xts-plain64", "twofish-xts-plain64"];
+let ALLOWED_KDFS    = ["argon2id", "pbkdf2"];
+let ALLOWED_FS      = ["ext4", "btrfs", "xfs"];
+let UNENCRYPTED_RISK_FS = ["exfat", "vfat", "fat32", "fat16", "ntfs", "tmpfs"];
+
+let SENSITIVE_EXTS = [".pem", ".key", ".p12", ".pfx", ".kdbx", ".env", ".secret", ".gpg", ".age", ".jks"];
+let SENSITIVE_NAMES = ["id_rsa", "id_ed25519", "id_ecdsa", ".netrc", "credentials.json", "secrets.toml", "secrets.yaml"];
+
+fn _vh_in_list(arr, item) {
+    let i = 0;
+    while i < len(arr) {
+        if arr[i] == item { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn _vh_has_shell_meta(s) {
+    let bad = [";", "|", "&", "$", "`", "(", ")", "<", ">", "\n", "\r", "\"", "'", "\\", "*", "?", "~"];
+    let i = 0;
+    while i < len(bad) {
+        if str_contains(s, bad[i]) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn _vh_is_raw_device_path(p) {
+    let lp = str_lower(str_trim(p));
+    if str_starts_with(lp, "/dev/") { return true; }
+    if str_starts_with(lp, "\\\\.\\") { return true; }
+    if regex_match(lp, "^/sys/block/") { return true; }
+    return false;
+}
+
+// Fail-closed validation of container specification (never permits raw block devices or traversal).
+fn vault_validate_spec(spec) {
+    let errors = [];
+    if not is_map(spec) {
+        return map{ ok: false, errors: ["spec must be a map"] };
+    }
+    let container_path = str_trim(str(map_get(spec, "container_path", "")));
+    let mapper_name = str_trim(str(map_get(spec, "mapper_name", "sovereign_vault")));
+    let mount_point = str_trim(str(map_get(spec, "mount_point", "/mnt/sovereign_vault")));
+    let label = str_trim(str(map_get(spec, "label", "SOVEREIGN_VAULT")));
+    let size_mib = to_int(map_get(spec, "size_mib", 512));
+    let cipher = str_lower(str(map_get(spec, "cipher", "aes-xts-plain64")));
+    let key_size = to_int(map_get(spec, "key_size", 512));
+    let kdf = str_lower(str(map_get(spec, "kdf", "argon2id")));
+    let fs_type = str_lower(str(map_get(spec, "fs_type", "ext4")));
+    let pbkdf_memory_kib = to_int(map_get(spec, "pbkdf_memory_kib", 524288));
+    let iter_time_ms = to_int(map_get(spec, "iter_time_ms", 3000));
+
+    if container_path == "" {
+        array_push(errors, "container_path is required");
+    } else {
+        if _vh_is_raw_device_path(container_path) {
+            array_push(errors, "SAFETY_BLOCK: raw block device paths (/dev/*) are forbidden; use a regular image file");
+        }
+        if str_contains(container_path, "..") {
+            array_push(errors, "container_path must not contain '..' traversal");
+        }
+        if _vh_has_shell_meta(container_path) {
+            array_push(errors, "container_path contains forbidden shell metacharacters");
+        }
+        if not (str_ends_with(container_path, ".luks") or str_ends_with(container_path, ".img") or str_ends_with(container_path, ".hc") or str_ends_with(container_path, ".vault")) {
+            array_push(errors, "container_path must end with .luks, .img, .hc, or .vault");
+        }
+    }
+
+    if not regex_match(mapper_name, "^[a-zA-Z][a-zA-Z0-9_-]{2,31}$") {
+        array_push(errors, "mapper_name must match ^[a-zA-Z][a-zA-Z0-9_-]{2,31}$");
+    }
+    if not regex_match(label, "^[A-Z0-9_-]{2,16}$") {
+        array_push(errors, "label must match ^[A-Z0-9_-]{2,16}$");
+    }
+    if mount_point == "" or _vh_is_raw_device_path(mount_point) or str_contains(mount_point, "..") or _vh_has_shell_meta(mount_point) {
+        array_push(errors, "invalid or unsafe mount_point");
+    }
+    if size_mib < 32 or size_mib > 2097152 {
+        array_push(errors, "size_mib must be between 32 MiB and 2097152 MiB (2 TiB)");
+    }
+    if not _vh_in_list(ALLOWED_CIPHERS, cipher) {
+        array_push(errors, "unsupported cipher: " + cipher);
+    }
+    if key_size != 512 {
+        array_push(errors, "XTS mode requires key_size=512 (256-bit effective cipher key)");
+    }
+    if not _vh_in_list(ALLOWED_KDFS, kdf) {
+        array_push(errors, "unsupported kdf: " + kdf);
+    }
+    if not _vh_in_list(ALLOWED_FS, fs_type) {
+        array_push(errors, "unsupported inner filesystem: " + fs_type);
+    }
+    if kdf == "argon2id" and pbkdf_memory_kib < 65536 {
+        array_push(errors, "argon2id requires pbkdf_memory_kib >= 65536 (64 MiB)");
+    }
+    if iter_time_ms < 1000 or iter_time_ms > 30000 {
+        array_push(errors, "iter_time_ms must be between 1000 and 30000");
+    }
+
+    return map{
+        ok: len(errors) == 0,
+        errors: errors,
+        normalized: map{
+            container_path: container_path,
+            mapper_name: mapper_name,
+            mount_point: mount_point,
+            label: label,
+            size_mib: size_mib,
+            cipher: cipher,
+            key_size: key_size,
+            kdf: kdf,
+            fs_type: fs_type,
+            pbkdf_memory_kib: pbkdf_memory_kib,
+            iter_time_ms: iter_time_ms
+        }
+    };
+}
+
+// Generate strictly non-destructive LUKS2 container provisioning & lifecycle plan.
+fn vault_generate_luks2_plan(spec) {
+    let val = vault_validate_spec(spec);
+    if not val["ok"] {
+        return map{
+            ok: false,
+            dry_run: true,
+            executes_destructive_ops: false,
+            errors: val["errors"]
+        };
+    }
+    let n = val["normalized"];
+    let cpath = n["container_path"];
+    let mname = n["mapper_name"];
+    let mpt = n["mount_point"];
+    let mapper_dev = "/dev/mapper/" + mname;
+    let header_bak = cpath + ".header.bak";
+
+    let format_argv = [
+        "cryptsetup", "luksFormat",
+        "--type", "luks2",
+        "--cipher", n["cipher"],
+        "--key-size", str(n["key_size"]),
+        "--hash", "sha512",
+        "--pbkdf", n["kdf"],
+        "--iter-time", str(n["iter_time_ms"]),
+        "--verify-passphrase"
+    ];
+    if n["kdf"] == "argon2id" {
+        array_push(format_argv, "--pbkdf-memory");
+        array_push(format_argv, str(n["pbkdf_memory_kib"]));
+        array_push(format_argv, "--pbkdf-parallel");
+        array_push(format_argv, "4");
+    }
+    array_push(format_argv, cpath);
+
+    let mkfs_argv = if n["fs_type"] == "ext4" {
+        ["mkfs.ext4", "-m", "0", "-L", n["label"], mapper_dev]
+    } else if n["fs_type"] == "btrfs" {
+        ["mkfs.btrfs", "-L", n["label"], mapper_dev]
+    } else {
+        ["mkfs.xfs", "-L", n["label"], mapper_dev]
+    };
+
+    let steps = [
+        map{
+            id: "1_allocate_container",
+            summary: "Allocate regular container image file (never touches raw partitions)",
+            argv: ["fallocate", "-l", str(n["size_mib"]) + "M", cpath]
+        },
+        map{
+            id: "2_restrict_container_perms",
+            summary: "Restrict container file permissions to owner read/write (0600)",
+            argv: ["chmod", "0600", cpath]
+        },
+        map{
+            id: "3_luks2_format",
+            summary: "Format container as LUKS2 (" + n["cipher"] + ", " + n["kdf"] + ")",
+            argv: format_argv
+        },
+        map{
+            id: "4_backup_luks_header",
+            summary: "Create detached LUKS2 header backup for disaster recovery",
+            argv: ["cryptsetup", "luksHeaderBackup", cpath, "--header-backup-file", header_bak]
+        },
+        map{
+            id: "5_open_mapper",
+            summary: "Unlock LUKS2 container via device-mapper",
+            argv: ["cryptsetup", "open", cpath, mname]
+        },
+        map{
+            id: "6_create_inner_fs",
+            summary: "Create POSIX filesystem (" + n["fs_type"] + ") inside encrypted mapper (supports 0600/0700 perms unlike exFAT)",
+            argv: mkfs_argv
+        },
+        map{
+            id: "7_mount_hardened",
+            summary: "Mount encrypted filesystem with nodev,nosuid options",
+            argv: ["mount", "-o", "nodev,nosuid", mapper_dev, mpt]
+        },
+        map{
+            id: "8_lock_mount_perms",
+            summary: "Restrict mounted vault root directory to 0700",
+            argv: ["chmod", "0700", mpt]
+        }
+    ];
+
+    let close_steps = [
+        map{ id: "c1_sync", argv: ["sync"] },
+        map{ id: "c2_umount", argv: ["umount", mpt] },
+        map{ id: "c3_close", argv: ["cryptsetup", "close", mname] }
+    ];
+
+    let plan = map{
+        ok: true,
+        backend: "luks2",
+        version: VAULT_HELPER_VERSION,
+        dry_run: true,
+        executes_destructive_ops: false,
+        spec: n,
+        steps: steps,
+        close_steps: close_steps,
+        header_backup_path: header_bak
+    };
+    plan["plan_sha256"] = sha256(json_stringify(steps));
+    return plan;
+}
+
+// Generate strictly non-destructive cross-platform VeraCrypt container plan.
+fn vault_generate_veracrypt_plan(spec) {
+    let val = vault_validate_spec(spec);
+    if not val["ok"] {
+        return map{
+            ok: false,
+            dry_run: true,
+            executes_destructive_ops: false,
+            errors: val["errors"]
+        };
+    }
+    let n = val["normalized"];
+    let cpath = n["container_path"];
+    let mpt = n["mount_point"];
+    let size_bytes = n["size_mib"] * 1048576;
+
+    let steps = [
+        map{
+            id: "1_veracrypt_create",
+            summary: "Create VeraCrypt AES-256 + SHA-512 encrypted file container (interactive passphrase)",
+            argv: [
+                "veracrypt", "--text", "--create", cpath,
+                "--volume-type=normal",
+                "--size=" + str(size_bytes),
+                "--encryption=AES",
+                "--hash=sha-512",
+                "--filesystem=" + n["fs_type"],
+                "--pim=0",
+                "--random-source=/dev/urandom"
+            ]
+        },
+        map{
+            id: "2_restrict_container_perms",
+            summary: "Restrict VeraCrypt container image permissions to 0600",
+            argv: ["chmod", "0600", cpath]
+        },
+        map{
+            id: "3_veracrypt_mount",
+            summary: "Mount VeraCrypt container interactively",
+            argv: ["veracrypt", "--text", "--mount", cpath, mpt]
+        }
+    ];
+
+    let close_steps = [
+        map{ id: "c1_sync", argv: ["sync"] },
+        map{ id: "c2_dismount", argv: ["veracrypt", "--text", "--dismount", cpath] }
+    ];
+
+    let plan = map{
+        ok: true,
+        backend: "veracrypt",
+        version: VAULT_HELPER_VERSION,
+        dry_run: true,
+        executes_destructive_ops: false,
+        spec: n,
+        steps: steps,
+        close_steps: close_steps
+    };
+    plan["plan_sha256"] = sha256(json_stringify(steps));
+    return plan;
+}
+
+// Render dry-run-by-default operator shell script (prints commands unless run with --execute).
+fn vault_render_dryrun_script(plan) {
+    if not is_map(plan) or map_get(plan, "ok", false) != true {
+        return "";
+    }
+    let lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        "# Generated by PBLang 6.8.0 Sovereign Vault Helper (" + str(plan["backend"]) + ")",
+        "# Plan SHA-256: " + str(plan["plan_sha256"]),
+        "# DRY-RUN BY DEFAULT: pass --execute only after manual inspection.",
+        "DRY_RUN=1",
+        "if [[ \"${1:-}\" == \"--execute\" ]]; then DRY_RUN=0; fi",
+        "run_step() {",
+        "  if [[ \"$DRY_RUN\" -eq 1 ]]; then",
+        "    printf '[DRY-RUN]'; printf ' %q' \"$@\"; printf '\\n'",
+        "  else",
+        "    \"$@\"",
+        "  fi",
+        "}"
+    ];
+    let steps = plan["steps"];
+    let i = 0;
+    while i < len(steps) {
+        let st = steps[i];
+        array_push(lines, "# " + str(st["id"]) + ": " + str(st["summary"]));
+        let argv = st["argv"];
+        let quoted = [];
+        let j = 0;
+        while j < len(argv) {
+            array_push(quoted, "'" + str(argv[j]) + "'");
+            j = j + 1;
+        }
+        array_push(lines, "run_step " + str_join(quoted, " "));
+        i = i + 1;
+    }
+    return str_join(lines, "\n") + "\n";
+}
+
+// Key & storage hygiene auditor: ensures secrets & commercial repos never live on unencrypted exFAT.
+fn _vh_is_sensitive_entry(entry) {
+    let kind = str_lower(str(map_get(entry, "kind", "")));
+    if kind == "private_key" or kind == "secret" or kind == "commercial_repo" or kind == "credential_store" {
+        return true;
+    }
+    let p = str_lower(str(map_get(entry, "path", "")));
+    let base = path_basename(p);
+    if _vh_in_list(SENSITIVE_NAMES, base) { return true; }
+    let i = 0;
+    while i < len(SENSITIVE_EXTS) {
+        if str_ends_with(p, SENSITIVE_EXTS[i]) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn vault_audit_key_hygiene(entries) {
+    let findings = [];
+    let critical = 0;
+    let high = 0;
+    let medium = 0;
+    let i = 0;
+    while i < len(entries) {
+        let e = entries[i];
+        let p = str(map_get(e, "path", ""));
+        let fs_t = str_lower(str(map_get(e, "fs_type", "")));
+        let encrypted = map_get(e, "encrypted", false) == true;
+        let mode_oct = str(map_get(e, "mode_octal", "0600"));
+        let sensitive = _vh_is_sensitive_entry(e);
+
+        if sensitive and (not encrypted) and _vh_in_list(UNENCRYPTED_RISK_FS, fs_t) {
+            critical = critical + 1;
+            array_push(findings, map{
+                severity: "CRITICAL",
+                rule: "KEY_ON_UNENCRYPTED_REMOVABLE_FS",
+                path: p,
+                fs_type: fs_t,
+                remediation: "Relocate into a LUKS2 (ext4) or VeraCrypt encrypted container immediately"
+            });
+        } else if sensitive and (not encrypted) {
+            high = high + 1;
+            array_push(findings, map{
+                severity: "HIGH",
+                rule: "SENSITIVE_ASSET_UNENCRYPTED",
+                path: p,
+                fs_type: fs_t,
+                remediation: "Encrypt at rest using LUKS2/dm-crypt or VeraCrypt container"
+            });
+        }
+
+        if sensitive and mode_oct != "0600" and mode_oct != "0700" and mode_oct != "0400" {
+            high = high + 1;
+            array_push(findings, map{
+                severity: "HIGH",
+                rule: "PERMISSIVE_UNIX_MODE",
+                path: p,
+                mode_octal: mode_oct,
+                remediation: "Tighten permissions to 0600 (files) or 0700 (directories)"
+            });
+        }
+
+        if map_get(e, "has_header_backup", true) == false and encrypted {
+            medium = medium + 1;
+            array_push(findings, map{
+                severity: "MEDIUM",
+                rule: "MISSING_LUKS_HEADER_BACKUP",
+                path: p,
+                remediation: "Export detached LUKS2 header backup to offline recovery media"
+            });
+        }
+        i = i + 1;
+    }
+
+    return map{
+        ok: critical == 0 and high == 0,
+        scanned: len(entries),
+        critical: critical,
+        high: high,
+        medium: medium,
+        findings: findings
+    };
+}
+
+// Passphrase entropy check + constant-time PBKDF2-SHA256 verification token (never stores plaintext).
+fn vault_evaluate_passphrase(passphrase) {
+    let s = str(passphrase);
+    let n = len(s);
+    let has_lower = regex_match(s, "[a-z]");
+    let has_upper = regex_match(s, "[A-Z]");
+    let has_digit = regex_match(s, "[0-9]");
+    let has_sym   = regex_match(s, "[^A-Za-z0-9]");
+    let classes = (if has_lower { 1 } else { 0 }) + (if has_upper { 1 } else { 0 }) + (if has_digit { 1 } else { 0 }) + (if has_sym { 1 } else { 0 });
+    let pool = (if has_lower { 26 } else { 0 }) + (if has_upper { 26 } else { 0 }) + (if has_digit { 10 } else { 0 }) + (if has_sym { 32 } else { 0 });
+    let bits = if pool > 1 { to_float(n) * num_log2(to_float(pool)) } else { 0.0 };
+    let strong = n >= 16 and classes >= 3 and bits >= 80.0;
+    return map{
+        strong: strong,
+        length: n,
+        char_classes: classes,
+        estimated_entropy_bits: num_round_dec(bits, 1)
+    };
+}
+
+fn vault_create_passphrase_verifier(passphrase, salt_hex, iters) {
+    let k_iters = if to_int(iters) >= 4096 { to_int(iters) } else { 4096 };
+    let dk = pbkdf2_sha256(str(passphrase), str(salt_hex), k_iters, 32);
+    return map{
+        kdf: "pbkdf2-hmac-sha256",
+        iterations: k_iters,
+        salt_hex: str(salt_hex),
+        verifier_hex: dk
+    };
+}
+
+fn vault_verify_passphrase_token(passphrase, verifier_record) {
+    if not is_map(verifier_record) { return false; }
+    let dk = pbkdf2_sha256(str(passphrase), str(verifier_record["salt_hex"]), to_int(verifier_record["iterations"]), 32);
+    return ct_eq(dk, str(verifier_record["verifier_hex"]));
+}
+
+export VAULT_HELPER_VERSION, ALLOWED_CIPHERS, ALLOWED_KDFS, ALLOWED_FS,
+       vault_validate_spec, vault_generate_luks2_plan, vault_generate_veracrypt_plan,
+       vault_render_dryrun_script, vault_audit_key_hygiene,
+       vault_evaluate_passphrase, vault_create_passphrase_verifier, vault_verify_passphrase_token;

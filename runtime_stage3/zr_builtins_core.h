@@ -6516,6 +6516,8 @@ static void zr_register_all_builtins(PbVM *vm) {
         {"sha512", bi_sha512},
         {"hmac_sha256", bi_hmac_sha256},
         {"constant_time_eq", bi_constant_time_eq},
+        {"ct_eq", bi_ct_eq},
+        {"pbkdf2_sha256", bi_pbkdf2_sha256},
         {"random_bytes", bi_random_bytes},
         {"random_float", bi_random_float},
         {"rand_float", bi_random_float},
@@ -6874,7 +6876,8 @@ static void zr_register_all_builtins(PbVM *vm) {
         {"bytes_index_of", bi_bytes_index_of},
         {"bytes_to_array", bi_bytes_to_array},
         {"bitnet_pack_ternary", bi_bitnet_pack_ternary},
-        {"bitnet_matvec", bi_bitnet_matvec}
+        {"bitnet_matvec", bi_bitnet_matvec},
+        {"ternary_lut4_dot", bi_ternary_lut4_dot}
     };
 
     for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {

@@ -97,8 +97,8 @@ typedef int zr_sock_t;
 #include <string.h>
 #include <time.h>
 
-#define PBLANG_ZR_VERSION "6.7.0"
-#define PBLANG_ZR_BANNER  "pblang 6.7.0 (sovereign zero-rust runtime)"
+#define PBLANG_ZR_VERSION "6.8.0"
+#define PBLANG_ZR_BANNER  "pblang 6.8.0 (sovereign zero-rust runtime)"
 
 #if defined(__GNUC__) || defined(__clang__)
 #define ZR_LIKELY(x)   __builtin_expect(!!(x), 1)
@@ -1067,6 +1067,125 @@ static void zr_hmac_sha256(const uint8_t *key, size_t klen, const uint8_t *msg, 
     zr_sha256_update(&octx, o_pad, 64);
     zr_sha256_update(&octx, inner_hash, 32);
     zr_sha256_final(&octx, out);
+}
+
+static void zr_pbkdf2_wipe(void *ptr, size_t len) {
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    for (size_t i = 0; i < len; i++) {
+        p[i] = 0u;
+    }
+}
+
+/* RFC 2898 / RFC 6070 PBKDF2-HMAC-SHA256 (pre-hashed ipad/opad + single-block fast loop) */
+static void zr_pbkdf2_sha256(
+    const uint8_t *pass, size_t pass_len,
+    const uint8_t *salt, size_t salt_len,
+    uint32_t iterations,
+    uint8_t *dk, size_t dklen)
+{
+    if (dklen == 0 || iterations == 0) return;
+
+    uint8_t kblock[64];
+    memset(kblock, 0, sizeof(kblock));
+    if (pass_len > 64u) {
+        zr_sha256(pass, pass_len, kblock);
+    } else if (pass_len > 0u && pass) {
+        memcpy(kblock, pass, pass_len);
+    }
+
+    uint8_t i_pad[64], o_pad[64];
+    for (size_t i = 0; i < 64u; i++) {
+        i_pad[i] = (uint8_t)(kblock[i] ^ 0x36u);
+        o_pad[i] = (uint8_t)(kblock[i] ^ 0x5Cu);
+    }
+
+    /* Pre-compress ipad and opad blocks once for the entire derivation */
+    ZrSha256Ctx ictx_base, octx_base;
+    zr_sha256_init(&ictx_base);
+    zr_sha256_update(&ictx_base, i_pad, 64u);
+    zr_sha256_init(&octx_base);
+    zr_sha256_update(&octx_base, o_pad, 64u);
+
+    /* Reusable 64-byte padded blocks for 32-byte U_j and 32-byte inner_hash:
+     * total_len = 64 + 32 = 96 bytes = 768 bits = 0x0300. */
+    uint8_t iblk[64];
+    uint8_t oblk[64];
+    memset(iblk, 0, sizeof(iblk));
+    memset(oblk, 0, sizeof(oblk));
+    iblk[32] = 0x80u; iblk[62] = 0x03u; iblk[63] = 0x00u;
+    oblk[32] = 0x80u; oblk[62] = 0x03u; oblk[63] = 0x00u;
+
+    uint8_t u[32], t[32], inner[32];
+    size_t offset = 0u;
+    uint32_t block_idx = 1u;
+
+    while (offset < dklen) {
+        uint8_t be_cnt[4];
+        be_cnt[0] = (uint8_t)((block_idx >> 24) & 0xFFu);
+        be_cnt[1] = (uint8_t)((block_idx >> 16) & 0xFFu);
+        be_cnt[2] = (uint8_t)((block_idx >>  8) & 0xFFu);
+        be_cnt[3] = (uint8_t)( block_idx        & 0xFFu);
+
+        /* U_1 = HMAC-SHA256(pass, salt || INT_32_BE(block_idx)) */
+        ZrSha256Ctx ictx = ictx_base;
+        if (salt_len > 0u && salt) zr_sha256_update(&ictx, salt, salt_len);
+        zr_sha256_update(&ictx, be_cnt, 4u);
+        zr_sha256_final(&ictx, inner);
+
+        uint32_t oh[8];
+        memcpy(oh, octx_base.h, sizeof(oh));
+        memcpy(oblk, inner, 32u);
+        zr_sha256_compress(oh, oblk, 1u);
+        for (int w = 0; w < 8; w++) {
+            u[w * 4 + 0] = (uint8_t)(oh[w] >> 24);
+            u[w * 4 + 1] = (uint8_t)(oh[w] >> 16);
+            u[w * 4 + 2] = (uint8_t)(oh[w] >> 8);
+            u[w * 4 + 3] = (uint8_t)(oh[w]);
+        }
+        memcpy(t, u, 32u);
+
+        /* U_2 .. U_c: direct single-block SHA-256 compress (SHA-NI accelerated when available) */
+        for (uint32_t it = 1u; it < iterations; it++) {
+            uint32_t ih[8];
+            memcpy(ih, ictx_base.h, sizeof(ih));
+            memcpy(iblk, u, 32u);
+            zr_sha256_compress(ih, iblk, 1u);
+            for (int w = 0; w < 8; w++) {
+                oblk[w * 4 + 0] = (uint8_t)(ih[w] >> 24);
+                oblk[w * 4 + 1] = (uint8_t)(ih[w] >> 16);
+                oblk[w * 4 + 2] = (uint8_t)(ih[w] >> 8);
+                oblk[w * 4 + 3] = (uint8_t)(ih[w]);
+            }
+            memcpy(oh, octx_base.h, sizeof(oh));
+            zr_sha256_compress(oh, oblk, 1u);
+            for (int w = 0; w < 8; w++) {
+                u[w * 4 + 0] = (uint8_t)(oh[w] >> 24);
+                u[w * 4 + 1] = (uint8_t)(oh[w] >> 16);
+                u[w * 4 + 2] = (uint8_t)(oh[w] >> 8);
+                u[w * 4 + 3] = (uint8_t)(oh[w]);
+            }
+            for (size_t k = 0; k < 32u; k++) {
+                t[k] ^= u[k];
+            }
+        }
+
+        size_t take = dklen - offset;
+        if (take > 32u) take = 32u;
+        memcpy(dk + offset, t, take);
+        offset += take;
+        block_idx++;
+    }
+
+    zr_pbkdf2_wipe(kblock, sizeof(kblock));
+    zr_pbkdf2_wipe(i_pad, sizeof(i_pad));
+    zr_pbkdf2_wipe(o_pad, sizeof(o_pad));
+    zr_pbkdf2_wipe(&ictx_base, sizeof(ictx_base));
+    zr_pbkdf2_wipe(&octx_base, sizeof(octx_base));
+    zr_pbkdf2_wipe(iblk, sizeof(iblk));
+    zr_pbkdf2_wipe(oblk, sizeof(oblk));
+    zr_pbkdf2_wipe(u, sizeof(u));
+    zr_pbkdf2_wipe(t, sizeof(t));
+    zr_pbkdf2_wipe(inner, sizeof(inner));
 }
 
 /* ---- SHA-512 (FIPS 180-4) ---- */

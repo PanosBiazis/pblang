@@ -1,0 +1,120 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// tests/sovereign_luks_container_helper_test.sapp — PBLang 6.8.0 Verification Suite
+// Verifies non-destructive LUKS2 & VeraCrypt container plan generation, strict raw-device
+// safety blocking, key-hygiene auditing on exFAT/permissive modes, and PBKDF2+ct_eq verifiers.
+
+let V = import("stdlib:security/sovereign_luks_container_helper.sapp");
+
+let _passed = 0;
+let _failed = 0;
+
+fn check(name, cond, detail) {
+    if cond {
+        _passed = _passed + 1;
+        println("  [PASS] " + name + " :: " + str(detail));
+    } else {
+        _failed = _failed + 1;
+        println("  [FAIL] " + name + " :: " + str(detail));
+    }
+}
+
+println("=========================================================================");
+println(" PBLang 6.8.0 — Encrypted Vault / LUKS2 Container Helper Suite");
+println("=========================================================================");
+
+// 1. Strictly reject raw block devices (/dev/sda, /dev/nvme0n1), traversal, and shell injection
+let bad_dev = V.vault_validate_spec(map{ container_path: "/dev/sda1", size_mib: 1024 });
+check("1. Rejects raw /dev/sda1 block device fail-closed",
+    not bad_dev["ok"] and str_contains(str_join(bad_dev["errors"], " "), "SAFETY_BLOCK"),
+    str_join(bad_dev["errors"], "; "));
+
+let bad_inj = V.vault_validate_spec(map{ container_path: "/tmp/vault.luks; rm -rf /", size_mib: 512 });
+check("2. Rejects shell metacharacter injection in container_path",
+    not bad_inj["ok"] and str_contains(str_join(bad_inj["errors"], " "), "shell metacharacters"),
+    "blocked=true");
+
+let bad_trav = V.vault_validate_spec(map{ container_path: "/mnt/vault/../escape.luks", size_mib: 512 });
+check("3. Rejects path traversal '..' in container_path", not bad_trav["ok"], "blocked=true");
+
+// 2. Generate verified LUKS2 dry-run plan (non-destructive)
+let luks_plan = V.vault_generate_luks2_plan(map{
+    container_path: "/var/vaults/sovereign_keys.luks",
+    mapper_name: "sov_keys",
+    mount_point: "/mnt/sov_keys",
+    label: "SOV_KEYS",
+    size_mib: 2048,
+    cipher: "aes-xts-plain64",
+    key_size: 512,
+    kdf: "argon2id",
+    pbkdf_memory_kib: 524288,
+    iter_time_ms: 3000,
+    fs_type: "ext4"
+});
+check("4. Generates valid LUKS2 dry-run plan with 8 steps and SHA-256 digest",
+    luks_plan["ok"] and luks_plan["dry_run"] == true and luks_plan["executes_destructive_ops"] == false
+    and len(luks_plan["steps"]) == 8 and len(luks_plan["plan_sha256"]) == 64,
+    "sha256=" + str_slice(luks_plan["plan_sha256"], 0, 16) + "...");
+
+// Verify exact cryptsetup luksFormat argv
+let fmt_argv = luks_plan["steps"][2]["argv"];
+check("5. LUKS2 format argv enforces luks2, aes-xts-plain64, 512-bit, argon2id, verify-passphrase",
+    fmt_argv[0] == "cryptsetup" and fmt_argv[1] == "luksFormat"
+    and array_contains(fmt_argv, "luks2") and array_contains(fmt_argv, "aes-xts-plain64")
+    and array_contains(fmt_argv, "argon2id") and array_contains(fmt_argv, "--verify-passphrase"),
+    str_join(fmt_argv, " "));
+
+// 3. Generate verified cross-platform VeraCrypt dry-run plan
+let vc_plan = V.vault_generate_veracrypt_plan(map{
+    container_path: "/var/vaults/portable_repo.hc",
+    mapper_name: "port_repo",
+    mount_point: "/mnt/port_repo",
+    label: "PORT_REPO",
+    size_mib: 1024,
+    fs_type: "ext4"
+});
+check("6. Generates valid VeraCrypt cross-platform dry-run plan",
+    vc_plan["ok"] and vc_plan["backend"] == "veracrypt" and vc_plan["dry_run"] == true and len(vc_plan["steps"]) == 3,
+    "steps=" + str(len(vc_plan["steps"])));
+
+// 4. Dry-run script defaults to DRY_RUN=1
+let sh = V.vault_render_dryrun_script(luks_plan);
+check("7. Rendered operator script enforces set -euo pipefail and DRY_RUN=1 default",
+    str_contains(sh, "set -euo pipefail") and str_contains(sh, "DRY_RUN=1") and str_contains(sh, "cryptsetup") and str_contains(sh, "luksHeaderBackup"),
+    "script_bytes=" + str(len(sh)));
+
+// 5. Key & storage hygiene audit catches unencrypted exFAT secrets and permissive modes
+let audit_bad = V.vault_audit_key_hygiene([
+    map{ path: "/mnt/removable/keys/id_ed25519", fs_type: "exfat", encrypted: false, mode_octal: "0777", kind: "private_key" },
+    map{ path: "/mnt/removable/commercial/app.env", fs_type: "exfat", encrypted: false, mode_octal: "0644", kind: "commercial_repo" },
+    map{ path: "/mnt/sov_keys/prod.pem", fs_type: "ext4", encrypted: true, mode_octal: "0600", kind: "private_key", has_header_backup: false }
+]);
+check("8. Key-hygiene audit flags CRITICAL exFAT keys, HIGH permissive modes, MEDIUM missing header backup",
+    not audit_bad["ok"] and audit_bad["critical"] == 2 and audit_bad["high"] == 2 and audit_bad["medium"] == 1,
+    "crit=" + str(audit_bad["critical"]) + " high=" + str(audit_bad["high"]) + " med=" + str(audit_bad["medium"]));
+
+let audit_clean = V.vault_audit_key_hygiene([
+    map{ path: "/mnt/sov_keys/id_ed25519", fs_type: "ext4", encrypted: true, mode_octal: "0600", kind: "private_key", has_header_backup: true },
+    map{ path: "/mnt/sov_keys/commercial_repo", fs_type: "ext4", encrypted: true, mode_octal: "0700", kind: "commercial_repo", has_header_backup: true }
+]);
+check("9. Key-hygiene audit passes clean encrypted LUKS2 ext4 vault layout",
+    audit_clean["ok"] and audit_clean["critical"] == 0 and audit_clean["high"] == 0,
+    "scanned=" + str(audit_clean["scanned"]));
+
+// 6. Passphrase entropy + PBKDF2-SHA256 / ct_eq constant-time verification token
+let weak_p = V.vault_evaluate_passphrase("password123");
+let strong_p = V.vault_evaluate_passphrase("Sovereign#Vault-2026!Entropy");
+let salt = csprng_hex(16);
+let tok = V.vault_create_passphrase_verifier("Sovereign#Vault-2026!Entropy", salt, 4096);
+check("10. Passphrase strength + PBKDF2-SHA256 & ct_eq verifier works cleanly",
+    not weak_p["strong"] and strong_p["strong"]
+    and V.vault_verify_passphrase_token("Sovereign#Vault-2026!Entropy", tok) == true
+    and V.vault_verify_passphrase_token("Sovereign#Vault-2026!Wrong!!", tok) == false,
+    "entropy_bits=" + str(strong_p["estimated_entropy_bits"]));
+
+println("=========================================================================");
+println(" SUMMARY: passed=" + str(_passed) + " failed=" + str(_failed));
+println("=========================================================================");
+if _failed > 0 {
+    throw "Encrypted Vault / LUKS2 Helper suite failed (" + str(_failed) + " failures)";
+}

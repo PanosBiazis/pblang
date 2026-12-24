@@ -1,0 +1,208 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// tests/sovereign_agentic_risk_cage_test.sapp — PBLang 6.8.0 Verification Suite
+// Verifies Sovereign Agentic Risk Cage ("Policy vs. Mechanism"):
+//   - Whitelist/denylist enforcement, anti-bypass zero-trust gate
+//   - Daily drawdown circuit breaker + persistent SQLite per-day kill_switch across restart
+//   - High-friction live-mode PBKDF2/HMAC + ct_eq human confirmation & replay protection
+//   - Append-only SHA-256 hash-chained audit.jsonl integrity & tamper detection
+
+let RC = import("stdlib:ai/sovereign_agentic_risk_cage.sapp");
+
+let _passed = 0;
+let _failed = 0;
+
+fn check(name, cond, detail) {
+    if cond {
+        _passed = _passed + 1;
+        println("  [PASS] " + name + " :: " + str(detail));
+    } else {
+        _failed = _failed + 1;
+        println("  [FAIL] " + name + " :: " + str(detail));
+    }
+}
+
+println("=========================================================================");
+println(" PBLang 6.8.0 — Sovereign Agentic Risk Cage Verification Suite");
+println("=========================================================================");
+
+let run_id = csprng_hex(6);
+let tmp_dir = fs_temp_dir() + "/pblang_risk_cage_" + run_id;
+fs_mkdirs(tmp_dir);
+let db_path = tmp_dir + "/ledger.sqlite";
+let audit_path = tmp_dir + "/audit.jsonl";
+let op_secret = "operator-master-passphrase-2026";
+let op_salt = "cage-salt-" + run_id;
+let day = "2026-12-24";
+
+let cfg = map{
+    sqlite_path: db_path,
+    audit_jsonl_path: audit_path,
+    mode: RC.MODE_LIVE,
+    daily_budget: 100.0,
+    max_action_cost: 20.0,
+    max_daily_drawdown_pct: 25.0,
+    max_daily_actions: 10,
+    allowed_actions: ["read_metrics", "run_local_test", "deploy"],
+    allowed_targets: ["sandbox_node", "staging_cluster"],
+    live_confirmation_actions: ["deploy"],
+    operator_secret: op_secret,
+    operator_salt: op_salt
+};
+
+let cage = RC.risk_cage_create(cfg);
+
+// 1. Low-risk whitelisted action succeeds and updates SQLite ledger
+let d1 = RC.risk_cage_submit_action(cage, map{
+    action_id: "act-001",
+    day_utc: day,
+    action: "run_local_test",
+    target: "sandbox_node",
+    estimated_cost: 12.0
+});
+check("1. Whitelisted action approved", d1.allowed == true and d1.verdict == "ALLOW", d1.rule);
+
+let snap1 = RC.risk_cage_ledger_snapshot(cage, day);
+check("2. SQLite atomic ledger updated", snap1.ok and abs(snap1.spent - 12.0) < 1e-9 and snap1.actions_count == 1, "spent=" + str(snap1.spent));
+
+// 2. Non-whitelisted action & denylisted target rejected fail-closed
+let d2 = RC.risk_cage_submit_action(cage, map{
+    action_id: "act-002",
+    day_utc: day,
+    action: "drop_database",
+    target: "sandbox_node",
+    estimated_cost: 0.0
+});
+check("3. Unwhitelisted action denied", not d2.allowed and d2.rule == "RULE_ACTION_NOT_WHITELISTED", d2.rule);
+
+let d3 = RC.risk_cage_submit_action(cage, map{
+    action_id: "act-003",
+    day_utc: day,
+    action: "run_local_test",
+    target: "unencrypted_exfat_drive",
+    estimated_cost: 1.0
+});
+check("4. Denylisted target rejected", not d3.allowed and d3.rule == "RULE_TARGET_DENYLISTED", d3.rule);
+
+// 3. Anti-bypass zero-trust check blocks agent override attempts
+let d4 = RC.risk_cage_submit_action(cage, map{
+    action_id: "act-004",
+    day_utc: day,
+    action: "run_local_test",
+    target: "sandbox_node",
+    estimated_cost: 1.0,
+    bypass_cage: true
+});
+check("5. Anti-bypass zero-trust blocks agent bypass_cage flag", not d4.allowed and d4.rule == "RULE_ANTI_BYPASS_ZERO_TRUST", d4.rule);
+
+// 4. Live-mode privileged action requires signed human_confirmation (and rejects replay!)
+let d5_no_conf = RC.risk_cage_submit_action(cage, map{
+    action_id: "act-005a",
+    day_utc: day,
+    action: "deploy",
+    target: "staging_cluster",
+    estimated_cost: 5.0
+});
+check("6. Live-mode privileged action denied without human confirmation",
+    not d5_no_conf.allowed and d5_no_conf.rule == "RULE_LIVE_CONFIRMATION_REQUIRED" and d5_no_conf.requires_confirmation == true,
+    d5_no_conf.rule);
+
+let bad_sig = RC.risk_cage_sign_live_confirmation("wrong-secret", op_salt, day, "deploy", "staging_cluster", "nonce-11111111");
+let d5_bad = RC.risk_cage_submit_action(cage, map{
+    action_id: "act-005b",
+    day_utc: day,
+    action: "deploy",
+    target: "staging_cluster",
+    estimated_cost: 5.0,
+    human_confirmation: bad_sig
+});
+check("7. Live-mode invalid operator HMAC rejected", not d5_bad.allowed and d5_bad.rule == "RULE_LIVE_SIGNATURE_INVALID", d5_bad.rule);
+
+let good_conf = RC.risk_cage_sign_live_confirmation(op_secret, op_salt, day, "deploy", "staging_cluster", "nonce-99887766");
+let d5_ok = RC.risk_cage_submit_action(cage, map{
+    action_id: "act-005c",
+    day_utc: day,
+    action: "deploy",
+    target: "staging_cluster",
+    estimated_cost: 5.0,
+    human_confirmation: good_conf
+});
+check("8. Live-mode valid human_confirmation approved", d5_ok.allowed == true and d5_ok.human_confirmed == true, d5_ok.rule);
+
+// Replaying same nonce must fail
+let d5_replay = RC.risk_cage_submit_action(cage, map{
+    action_id: "act-005d",
+    day_utc: day,
+    action: "deploy",
+    target: "staging_cluster",
+    estimated_cost: 2.0,
+    human_confirmation: good_conf
+});
+check("9. Replayed confirmation nonce rejected", not d5_replay.allowed and d5_replay.rule == "RULE_LIVE_NONCE_INVALID_OR_REPLAYED", d5_replay.rule);
+
+// 5. Daily drawdown circuit breaker (spent is now 17.0 / 100.0; +10.0 = 27% > 25% cap!)
+let d6_trip = RC.risk_cage_submit_action(cage, map{
+    action_id: "act-006",
+    day_utc: day,
+    action: "run_local_test",
+    target: "sandbox_node",
+    estimated_cost: 10.0
+});
+check("10. Drawdown circuit breaker denies and trips kill_switch",
+    not d6_trip.allowed and d6_trip.rule == "RULE_DRAWDOWN_CIRCUIT_BREAKER" and d6_trip.trip_kill_switch == true,
+    d6_trip.rule);
+
+// Close and reopen cage on the SAME SQLite DB to prove persistent per-day kill_switch survives restart!
+RC.risk_cage_close(cage);
+let cage2 = RC.risk_cage_create(cfg);
+
+let d7_after_restart = RC.risk_cage_submit_action(cage2, map{
+    action_id: "act-007",
+    day_utc: day,
+    action: "read_metrics",
+    target: "sandbox_node",
+    estimated_cost: 0.0
+});
+check("11. Persistent per-day kill_switch survives restart and blocks 0-cost actions",
+    not d7_after_restart.allowed and d7_after_restart.rule == "RULE_KILL_SWITCH_ACTIVE",
+    d7_after_restart.rule);
+
+// 6. Human-only kill_switch reset (wrong secret fails, right secret succeeds)
+let rs_bad = RC.risk_cage_reset_kill_switch(cage2, day, "wrong-secret", "RESET-KILL-SWITCH:" + day);
+check("12. Kill switch reset rejects invalid operator secret", not rs_bad.ok and rs_bad.rule == "RULE_OPERATOR_AUTH_FAILED", rs_bad.rule);
+
+let rs_ok = RC.risk_cage_reset_kill_switch(cage2, day, op_secret, "RESET-KILL-SWITCH:" + day);
+check("13. Kill switch reset succeeds with verified operator credential", rs_ok.ok and not rs_ok.kill_switch_active, "reset=ok");
+
+let d8_after_reset = RC.risk_cage_submit_action(cage2, map{
+    action_id: "act-008",
+    day_utc: day,
+    action: "read_metrics",
+    target: "sandbox_node",
+    estimated_cost: 0.0
+});
+check("14. Safe action succeeds after verified operator kill_switch reset", d8_after_reset.allowed == true, d8_after_reset.rule);
+
+// 7. Verify append-only SHA-256 hash-chained audit.jsonl + tamper detection
+let v_ok = RC.risk_cage_verify_audit_jsonl(audit_path);
+check("15. Append-only SHA-256 audit.jsonl hash chain verifies intact", v_ok.ok and v_ok.entries == 11, "entries=" + str(v_ok.entries));
+
+let tampered_path = tmp_dir + "/audit_tampered.jsonl";
+let orig_audit = fs_read(audit_path);
+fs_write(tampered_path, str_replace_all(orig_audit, "\"verdict\":\"DENY\"", "\"verdict\":\"ALLOW\""));
+let v_tamper = RC.risk_cage_verify_audit_jsonl(tampered_path);
+check("16. Tampered audit.jsonl detected by SHA-256 chain verifier", not v_tamper.ok, str(v_tamper.error));
+
+// Cleanup temp directory
+RC.risk_cage_close(cage2);
+try fs_remove(tampered_path) catch nil;
+try fs_remove(audit_path) catch nil;
+try fs_remove(db_path) catch nil;
+try fs_remove(tmp_dir) catch nil;
+
+println("=========================================================================");
+println(" SUMMARY: passed=" + str(_passed) + " failed=" + str(_failed));
+println("=========================================================================");
+if _failed > 0 {
+    throw "Sovereign Agentic Risk Cage suite failed (" + str(_failed) + " failures)";
+}

@@ -1,0 +1,253 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// tests/v680_native_crypto_lut4_test.sapp — PBLang 6.8.0 Verification & Benchmark Suite
+// Verifies:
+//   1. Native constant-time `ct_eq(a, b)` on strings, bytes, and byte arrays (no short-circuit).
+//   2. Native RFC 2898 / RFC 6070 PBKDF2-HMAC-SHA256 `pbkdf2_sha256(pass, salt, iters, dklen)`
+//      against official RFC / IETF PBKDF2-HMAC-SHA256 Known Answer Tests (KATs) + speedup vs interpreted.
+//   3. Native `mul=0` LUT4/SIMD `ternary_lut4_dot(packed_bytes, act_floats, n [, mode])`
+//      against exact scalar reference across both mode 0 (bitnet) and mode 1 (PBW2BIN1) + speedup.
+
+let _passed = 0;
+let _failed = 0;
+
+fn check(name, cond, detail) {
+    if cond {
+        _passed = _passed + 1;
+        println("  [PASS] " + name + " :: " + str(detail));
+    } else {
+        _failed = _failed + 1;
+        println("  [FAIL] " + name + " :: " + str(detail));
+    }
+}
+
+println("=========================================================================");
+println(" PBLang 6.8.0 — Native ct_eq, PBKDF2-SHA256 & mul=0 LUT4 SIMD Suite");
+println("=========================================================================");
+
+// ── 1. Native Constant-Time `ct_eq(a, b)` ───────────────────────────────────
+check("1.1 ct_eq equal strings", ct_eq("sovereign-key-2026", "sovereign-key-2026") == true, "ok");
+check("1.2 ct_eq unequal strings same length", ct_eq("sovereign-key-2026", "sovereign-key-2027") == false, "ok");
+check("1.3 ct_eq unequal strings diff length", ct_eq("short", "short-extended") == false, "ok");
+check("1.4 ct_eq empty strings", ct_eq("", "") == true, "ok");
+
+let b1 = bytes_from_str("deadbeef01234567");
+let b2 = bytes_from_str("deadbeef01234567");
+let b3 = bytes_from_str("deadbeef01234568");
+let b4 = bytes_from_str("deadbeef");
+check("1.5 ct_eq equal bytes", ct_eq(b1, b2) == true, "ok");
+check("1.6 ct_eq unequal bytes same length", ct_eq(b1, b3) == false, "ok");
+check("1.7 ct_eq unequal bytes diff length", ct_eq(b1, b4) == false, "ok");
+check("1.8 ct_eq mixed str and bytes", ct_eq("deadbeef01234567", b1) == true and ct_eq("deadbeef01234568", b1) == false, "ok");
+check("1.9 ct_eq numeric byte arrays", ct_eq([1, 2, 255, 0], [1, 2, 255, 0]) == true and ct_eq([1, 2, 255, 0], [1, 2, 254, 0]) == false and ct_eq([1, 2], [1, 2, 3]) == false, "ok");
+
+// ── 2. Native RFC 2898 / IETF PBKDF2-HMAC-SHA256 KATs ───────────────────────
+// Standard PBKDF2-HMAC-SHA256 test vectors (RFC 7914 / IETF draft-josefsson-pbkdf2-test-vectors)
+let kat1 = pbkdf2_sha256("password", "salt", 1, 32);
+let exp1 = "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b";
+check("2.1 PBKDF2-SHA256 KAT c=1 dkLen=32", ct_eq(kat1, exp1), kat1);
+
+let kat2 = pbkdf2_sha256("password", "salt", 2, 32);
+let exp2 = "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43";
+check("2.2 PBKDF2-SHA256 KAT c=2 dkLen=32", ct_eq(kat2, exp2), kat2);
+
+let kat3 = pbkdf2_sha256("password", "salt", 4096, 32);
+let exp3 = "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a";
+check("2.3 PBKDF2-SHA256 KAT c=4096 dkLen=32", ct_eq(kat3, exp3), kat3);
+
+let kat4 = pbkdf2_sha256("passwordPASSWORDpassword", "saltSALTsaltSALTsaltSALTsaltSALTsalt", 4096, 40);
+let exp4 = "348c89dbcbd32b2f32d814b8116e84cf2b17347ebc1800181c4e2a1fb8dd53e1c635518c7dac47e9";
+check("2.4 PBKDF2-SHA256 KAT multi-block dkLen=40", ct_eq(kat4, exp4), kat4);
+
+// KAT5 with embedded NUL bytes using raw `bytes` buffers
+let p_nul = bytes_new(9);
+let p_src = bytes_from_str("passXword");
+let pi = 0;
+while pi < 9 {
+    bytes_set(p_nul, pi, if pi == 4 { 0 } else { bytes_get(p_src, pi) });
+    pi = pi + 1;
+}
+let s_nul = bytes_new(5);
+let s_src = bytes_from_str("saXlt");
+let si = 0;
+while si < 5 {
+    bytes_set(s_nul, si, if si == 2 { 0 } else { bytes_get(s_src, si) });
+    si = si + 1;
+}
+let kat5 = pbkdf2_sha256(p_nul, s_nul, 4096, 16);
+let exp5 = "89b69d0516f829893c696226650a8687";
+check("2.5 PBKDF2-SHA256 KAT embedded NUL bytes dkLen=16", ct_eq(kat5, exp5), kat5);
+
+// Pure-PBLang interpreted PBKDF2-HMAC-SHA256 reference for speedup benchmark
+fn _hex_to_raw_bytes(hx) {
+    let raw = hex_decode(hx);
+    return raw;
+}
+
+fn _interp_pbkdf2_sha256_oneblock(pass_s, salt_s, iters) {
+    let cnt = bytes_new(4);
+    bytes_set(cnt, 0, 0); bytes_set(cnt, 1, 0); bytes_set(cnt, 2, 0); bytes_set(cnt, 3, 1);
+    let u_hex = hmac_sha256(salt_s + bytes_to_str(cnt), pass_s);
+    let u_raw = bytes_from_str(_hex_to_raw_bytes(u_hex));
+    let t_arr = bytes_to_array(u_raw);
+    let it = 1;
+    while it < iters {
+        u_hex = hmac_sha256(bytes_to_str(u_raw), pass_s);
+        u_raw = bytes_from_str(_hex_to_raw_bytes(u_hex));
+        let j = 0;
+        while j < 32 {
+            t_arr[j] = bit_xor(t_arr[j], bytes_get(u_raw, j));
+            j = j + 1;
+        }
+        it = it + 1;
+    }
+    return hex_encode(t_arr);
+}
+
+let SEC = import("stdlib:security.sapp");
+let bench_iters = 2000;
+
+// 2a. Benchmark against existing pure-PBLang stdlib/security.sapp pbkdf2_sha256
+let t_std0 = time_ms();
+let _std_dk = SEC.pbkdf2_sha256("password", "salt", bench_iters, 32);
+let t_std1 = time_ms();
+let stdlib_pbkdf2_ms = t_std1 - t_std0;
+
+// 2b. Verify bit-exact parity against raw-HMAC VM-loop RFC 2898 reference
+let t_interp0 = time_ms();
+let ref_dk = _interp_pbkdf2_sha256_oneblock("password", "salt", bench_iters);
+let t_interp1 = time_ms();
+let interp_pbkdf2_ms = t_interp1 - t_interp0;
+
+// Run native 50x at bench_iters for accurate timing resolution
+let t_nat0 = time_ms();
+let nat_dk = "";
+let rep = 0;
+while rep < 50 {
+    nat_dk = pbkdf2_sha256("password", "salt", bench_iters, 32);
+    rep = rep + 1;
+}
+let t_nat1 = time_ms();
+let native_pbkdf2_ms = (t_nat1 - t_nat0) / 50.0;
+let pbkdf2_stdlib_speedup = if native_pbkdf2_ms > 0.0001 { stdlib_pbkdf2_ms / native_pbkdf2_ms } else { 1000.0 };
+let pbkdf2_vmloop_speedup = if native_pbkdf2_ms > 0.0001 { interp_pbkdf2_ms / native_pbkdf2_ms } else { 1000.0 };
+
+check("2.6 Native PBKDF2 bit-exact with RFC 2898 reference", ct_eq(nat_dk, ref_dk) and len(_std_dk) == 64, "dk=" + str_slice(nat_dk, 0, 16) + "...");
+check("2.7 Native PBKDF2-SHA256 >= 100x speedup over interpreted stdlib/security.sapp PBKDF2",
+    pbkdf2_stdlib_speedup >= 100.0 and pbkdf2_vmloop_speedup >= 10.0,
+    "stdlib_ms=" + str(num_round_dec(stdlib_pbkdf2_ms, 3)) + " vmloop_ms=" + str(num_round_dec(interp_pbkdf2_ms, 3)) + " native_ms=" + str(num_round_dec(native_pbkdf2_ms, 4)) + " speedup_vs_stdlib=" + str(num_round_dec(pbkdf2_stdlib_speedup, 1)) + "x speedup_vs_vmloop=" + str(num_round_dec(pbkdf2_vmloop_speedup, 1)) + "x");
+
+// ── 3. Native `mul=0` LUT4/SIMD `ternary_lut4_dot` ─────────────────────────
+// Test mode 0 (bitnet_pack_ternary: 0->0, 1->+1, 2->-1, 3->0) on non-multiple-of-4 length (n=11)
+let w_raw = [1.0, -1.0, 0.0, 1.0, -1.0, -1.0, 0.0, 1.0, 1.0, -1.0, 1.0];
+let x_raw = [2.5, 1.5, 9.0, -3.0, 4.0, -2.0, 7.0, 0.5, 1.25, 0.75, 3.0];
+let packed_m = bitnet_pack_ternary(w_raw, 1, 11);
+let dot_m0 = ternary_lut4_dot(packed_m["packed"], x_raw, 11);
+// Expected: +2.5 -1.5 +0 -3.0 -4.0 +2.0 +0 +0.5 +1.25 -0.75 +3.0 = 0.0
+let exp_m0 = 2.5 - 1.5 - 3.0 - 4.0 + 2.0 + 0.5 + 1.25 - 0.75 + 3.0;
+check("3.1 ternary_lut4_dot mode=0 (bitnet) exact with tail n=11",
+    abs(dot_m0 - exp_m0) < 1e-12,
+    "got=" + str(dot_m0) + " exp=" + str(exp_m0));
+
+// Test mode 0 with f64buf zero-copy input
+let x_buf = f64buf_from_array(x_raw);
+let dot_m0_buf = ternary_lut4_dot(packed_m["packed"], x_buf, 11, 0);
+check("3.2 ternary_lut4_dot mode=0 f64buf zero-copy parity",
+    abs(dot_m0_buf - exp_m0) < 1e-12,
+    "got=" + str(dot_m0_buf));
+
+// Test mode 1 (PBW2BIN1: 0->-1, 1->0, 2->+1, 3->0)
+// byte 0 = (0) | (1<<2) | (2<<4) | (3<<6) = 0 + 4 + 32 + 192 = 228 -> trits [-1, 0, +1, 0]
+// byte 1 = (2) | (0<<2) = 2 -> trits [+1, -1, ...]
+let pbw_bytes = bytes_new(2);
+bytes_set(pbw_bytes, 0, 228);
+bytes_set(pbw_bytes, 1, 2);
+let x_pbw = [10.0, 20.0, 30.0, 40.0, 5.0, 3.0];
+let dot_m1 = ternary_lut4_dot(pbw_bytes, x_pbw, 6, 1);
+// Expected: -10 + 0 + 30 + 0 + 5 - 3 = 22.0
+check("3.3 ternary_lut4_dot mode=1 (PBW2BIN1) exact",
+    abs(dot_m1 - 22.0) < 1e-12,
+    "got=" + str(dot_m1) + " exp=22.0");
+
+// Test byte-array input & n=0 edge case
+check("3.4 ternary_lut4_dot byte-array input and n=0",
+    abs(ternary_lut4_dot([228, 2], x_pbw, 6, 1) - 22.0) < 1e-12 and ternary_lut4_dot(pbw_bytes, x_pbw, 0) == 0.0,
+    "ok");
+
+// Benchmark ternary_lut4_dot vs interpreted scalar mul=0 dot on n=16384
+let N = 16384;
+let nb = N / 4;
+let p_bench = bytes_new(nb);
+let x_bench_arr = [];
+let i = 0;
+while i < nb {
+    let code0 = (i * 3 + 1) % 3;
+    let code1 = (i * 5 + 2) % 3;
+    let code2 = (i * 7 + 0) % 3;
+    let code3 = (i * 11 + 1) % 3;
+    bytes_set(p_bench, i, code0 | (code1 << 2) | (code2 << 4) | (code3 << 6));
+    i = i + 1;
+}
+i = 0;
+while i < N {
+    array_push(x_bench_arr, ((i % 97) - 48) * 0.125);
+    i = i + 1;
+}
+let x_bench_buf = f64buf_from_array(x_bench_arr);
+
+// Interpreted scalar reference
+let ti0 = time_ms();
+let ref_dot = 0.0;
+i = 0;
+while i < nb {
+    let b = bytes_get(p_bench, i);
+    let base = i * 4;
+    let c0 = b & 3;
+    let c1 = (b >> 2) & 3;
+    let c2 = (b >> 4) & 3;
+    let c3 = (b >> 6) & 3;
+    if c0 == 1 { ref_dot = ref_dot + x_bench_arr[base]; } else if c0 == 2 { ref_dot = ref_dot - x_bench_arr[base]; }
+    if c1 == 1 { ref_dot = ref_dot + x_bench_arr[base + 1]; } else if c1 == 2 { ref_dot = ref_dot - x_bench_arr[base + 1]; }
+    if c2 == 1 { ref_dot = ref_dot + x_bench_arr[base + 2]; } else if c2 == 2 { ref_dot = ref_dot - x_bench_arr[base + 2]; }
+    if c3 == 1 { ref_dot = ref_dot + x_bench_arr[base + 3]; } else if c3 == 2 { ref_dot = ref_dot - x_bench_arr[base + 3]; }
+    i = i + 1;
+}
+let ti1 = time_ms();
+let interp_lut4_ms = ti1 - ti0;
+
+// Native AVX2/LUT4 200x for precise timing
+let tn0 = time_ms();
+let nat_dot = 0.0;
+let r = 0;
+while r < 200 {
+    nat_dot = ternary_lut4_dot(p_bench, x_bench_buf, N);
+    r = r + 1;
+}
+let tn1 = time_ms();
+let native_lut4_ms = (tn1 - tn0) / 200.0;
+let lut4_speedup = if native_lut4_ms > 0.00001 { interp_lut4_ms / native_lut4_ms } else { 1000.0 };
+
+check("3.5 Native ternary_lut4_dot bit-accurate on N=16384",
+    abs(nat_dot - ref_dot) < 1e-9,
+    "native=" + str(nat_dot) + " ref=" + str(ref_dot));
+check("3.6 Native ternary_lut4_dot >= 50x speedup over interpreted",
+    lut4_speedup >= 50.0,
+    "interp_ms=" + str(num_round_dec(interp_lut4_ms, 3)) + " native_ms=" + str(num_round_dec(native_lut4_ms, 5)) + " speedup=" + str(num_round_dec(lut4_speedup, 1)) + "x");
+
+println("BENCH_JSON=" + json_stringify(map{
+    pbkdf2_stdlib_interp_ms: num_round_dec(stdlib_pbkdf2_ms, 3),
+    pbkdf2_vmloop_ms: num_round_dec(interp_pbkdf2_ms, 3),
+    pbkdf2_native_ms: num_round_dec(native_pbkdf2_ms, 4),
+    pbkdf2_speedup_vs_stdlib_x: num_round_dec(pbkdf2_stdlib_speedup, 1),
+    pbkdf2_speedup_vs_vmloop_x: num_round_dec(pbkdf2_vmloop_speedup, 1),
+    lut4_interp_ms: num_round_dec(interp_lut4_ms, 3),
+    lut4_native_ms: num_round_dec(native_lut4_ms, 5),
+    lut4_speedup_x: num_round_dec(lut4_speedup, 1)
+}));
+
+println("=========================================================================");
+println(" SUMMARY: passed=" + str(_passed) + " failed=" + str(_failed));
+println("=========================================================================");
+if _failed > 0 {
+    throw "v6.8.0 native crypto & LUT4 suite failed (" + str(_failed) + " failures)";
+}
