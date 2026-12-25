@@ -720,13 +720,20 @@ static void zr_draw_line(uint32_t *buf, size_t w, size_t h, int64_t ix0, int64_t
 /* ---- Builtins ---- */
 static bool bi_gfxcreatewindow(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     if (!vm_check_cap(vm, vm_effective_cap(vm, CAP_GFX), "gfxcreatewindow", "gfx")) return false;
-    if ((argc != 3 && argc != 4) || !val_is_obj(argv[0], OBJ_STR) || argv[1].tag != VAL_NUM || argv[2].tag != VAL_NUM) {
-        vm_raise(vm, "gfxcreatewindow(title, width, height[, headless_or_opts]) expects (string, number, number[, bool|map])");
+    const char *title = NULL;
+    int64_t iw = 0, ih = 0;
+    if ((argc == 3 || argc == 4) && val_is_obj(argv[0], OBJ_STR) && argv[1].tag == VAL_NUM && argv[2].tag == VAL_NUM) {
+        title = ((PbStr *)val_as_obj(argv[0]))->chars;
+        iw = (int64_t)argv[1].u.num;
+        ih = (int64_t)argv[2].u.num;
+    } else if ((argc == 3 || argc == 4) && argv[0].tag == VAL_NUM && argv[1].tag == VAL_NUM && val_is_obj(argv[2], OBJ_STR)) {
+        iw = (int64_t)argv[0].u.num;
+        ih = (int64_t)argv[1].u.num;
+        title = ((PbStr *)val_as_obj(argv[2]))->chars;
+    } else {
+        vm_raise(vm, "gfxcreatewindow(title, width, height[, headless_or_opts]) expects (string, number, number[, bool|map]) or legacy (number, number, string[, bool|map])");
         return false;
     }
-    const char *title = ((PbStr *)val_as_obj(argv[0]))->chars;
-    int64_t iw = (int64_t)argv[1].u.num;
-    int64_t ih = (int64_t)argv[2].u.num;
     if (iw <= 0 || ih <= 0 || iw > ZR_MAX_FB_DIM || ih > ZR_MAX_FB_DIM) {
         vm_raise(vm, "gfxcreatewindow: dimensions (%lldx%lld) out of range 1..%d",
                  (long long)iw, (long long)ih, ZR_MAX_FB_DIM);
@@ -1314,7 +1321,7 @@ static bool bi_gfxdrawtextaa(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
     PbStr  *text   = (PbStr *)val_as_obj(argv[3]);
     int     px     = (int)(argv[5].u.num < 6.0 ? 6.0 : (argv[5].u.num > 256.0 ? 256.0 : argv[5].u.num));
     const char *req_font = ((PbStr *)val_as_obj(argv[6]))->chars;
-    double  extra_adv    = argv[7].u.num;
+    double  fixed_adv    = argv[7].u.num;
 
     const char *resolved_font = zr_resolve_font_file(req_font);
     int baseline_y = (int)base_y + (px * 8) / 10;
@@ -1351,7 +1358,7 @@ static bool bi_gfxdrawtextaa(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
                 }
             }
         }
-        pen_x += (double)ge->advance + extra_adv;
+        pen_x += (fixed_adv > 0.0) ? fixed_adv : (double)ge->advance;
     }
 
     double total_w = pen_x > (double)base_x ? (pen_x - (double)base_x) : 0.0;

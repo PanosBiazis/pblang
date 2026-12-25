@@ -3025,16 +3025,40 @@ int main(int argc, char **argv) {
         ide_path[0] = '\0';
         if (zr_file_exists_reg("editors/ide/pbide.sapp")) {
             snprintf(ide_path, sizeof(ide_path), "editors/ide/pbide.sapp");
-        } else if (self_exe && *self_exe) {
+        }
+        if (!ide_path[0]) {
+            const char *native_root = getenv("PBIDE_NATIVE_ROOT");
+            if (native_root && *native_root) {
+                char cand[4160];
+                snprintf(cand, sizeof(cand), "%.4000s/editors/ide/pbide.sapp", native_root);
+                if (zr_file_exists_reg(cand)) snprintf(ide_path, sizeof(ide_path), "%.4090s", cand);
+            }
+        }
+        if (!ide_path[0]) {
+            const char *env_std = getenv("PBLANG_STDLIB");
+            if (env_std && *env_std) {
+                char cand[4160];
+                snprintf(cand, sizeof(cand), "%.4000s/../editors/ide/pbide.sapp", env_std);
+                if (zr_file_exists_reg(cand)) snprintf(ide_path, sizeof(ide_path), "%.4090s", cand);
+            }
+        }
+        if (!ide_path[0] && self_exe && *self_exe) {
             char dir[4096];
             snprintf(dir, sizeof(dir), "%.4000s", self_exe);
             char *sl = strrchr(dir, '/');
             char *bsl = strrchr(dir, '\\');
             if (bsl && (!sl || bsl > sl)) sl = bsl;
             if (sl) *sl = '\0';
-            char cand[4160];
-            snprintf(cand, sizeof(cand), "%s/../editors/ide/pbide.sapp", dir);
-            if (zr_file_exists_reg(cand)) snprintf(ide_path, sizeof(ide_path), "%.4090s", cand);
+            const char *rels[3] = {
+                "../editors/ide/pbide.sapp",
+                "../share/pbide/editors/ide/pbide.sapp",
+                "../share/pblang/editors/ide/pbide.sapp"
+            };
+            for (int ri = 0; ri < 3 && !ide_path[0]; ri++) {
+                char cand[4160];
+                snprintf(cand, sizeof(cand), "%s/%s", dir, rels[ri]);
+                if (zr_file_exists_reg(cand)) snprintf(ide_path, sizeof(ide_path), "%.4090s", cand);
+            }
         }
         if (!ide_path[0]) {
             fprintf(stderr, "pblang --ide: editors/ide/pbide.sapp not found; launching Sovereign Studio UI instead.\n");
