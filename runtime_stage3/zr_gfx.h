@@ -1081,12 +1081,37 @@ static bool bi_gfxpollevents(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
             map_set(m, vm_const_str(vm, "x"), val_num((double)mx));
             map_set(m, vm_const_str(vm, "y"), val_num((double)my));
             arr_push(events, val_obj(m));
-        } else if (msg.message == WM_LBUTTONDOWN || msg.message == WM_LBUTTONUP) {
-            PbMap *m = vm_new_map(vm, 4);
-            map_set(m, vm_const_str(vm, "type"), val_obj(vm_const_str(vm, msg.message == WM_LBUTTONDOWN ? "mousedown" : "mouseup")));
-            map_set(m, vm_const_str(vm, "button"), val_obj(vm_const_str(vm, "Left")));
+        } else if (msg.message == WM_LBUTTONDOWN || msg.message == WM_LBUTTONUP ||
+                   msg.message == WM_RBUTTONDOWN || msg.message == WM_RBUTTONUP ||
+                   msg.message == WM_MBUTTONDOWN || msg.message == WM_MBUTTONUP) {
+            bool is_down = (msg.message == WM_LBUTTONDOWN || msg.message == WM_RBUTTONDOWN || msg.message == WM_MBUTTONDOWN);
+            const char *btn = (msg.message == WM_RBUTTONDOWN || msg.message == WM_RBUTTONUP) ? "Right" :
+                              (msg.message == WM_MBUTTONDOWN || msg.message == WM_MBUTTONUP) ? "Middle" : "Left";
+            PbMap *m = vm_new_map(vm, 8);
+            map_set(m, vm_const_str(vm, "type"), val_obj(vm_const_str(vm, is_down ? "mousedown" : "mouseup")));
+            map_set(m, vm_const_str(vm, "button"), val_obj(vm_const_str(vm, btn)));
             map_set(m, vm_const_str(vm, "x"), val_num((double)(short)LOWORD(msg.lParam)));
             map_set(m, vm_const_str(vm, "y"), val_num((double)(short)HIWORD(msg.lParam)));
+            map_set(m, vm_const_str(vm, "shift"), val_bool((GetKeyState(VK_SHIFT) & 0x8000) != 0));
+            map_set(m, vm_const_str(vm, "ctrl"), val_bool((GetKeyState(VK_CONTROL) & 0x8000) != 0));
+            map_set(m, vm_const_str(vm, "alt"), val_bool((GetKeyState(VK_MENU) & 0x8000) != 0));
+            arr_push(events, val_obj(m));
+        } else if (msg.message == 0x020A /* WM_MOUSEWHEEL */ || msg.message == 0x020E /* WM_MOUSEHWHEEL */) {
+            double steps = (double)((short)HIWORD(msg.wParam)) / 120.0;
+            POINT pt;
+            pt.x = (short)LOWORD(msg.lParam);
+            pt.y = (short)HIWORD(msg.lParam);
+            ScreenToClient(gw->hwnd, &pt);
+            bool is_h = (msg.message == 0x020E);
+            PbMap *m = vm_new_map(vm, 8);
+            map_set(m, vm_const_str(vm, "type"), val_obj(vm_const_str(vm, "scroll")));
+            map_set(m, vm_const_str(vm, "dx"), val_num(is_h ? -steps : 0.0));
+            map_set(m, vm_const_str(vm, "dy"), val_num(is_h ? 0.0 : steps));
+            map_set(m, vm_const_str(vm, "x"), val_num((double)pt.x));
+            map_set(m, vm_const_str(vm, "y"), val_num((double)pt.y));
+            map_set(m, vm_const_str(vm, "shift"), val_bool((GetKeyState(VK_SHIFT) & 0x8000) != 0));
+            map_set(m, vm_const_str(vm, "ctrl"), val_bool((GetKeyState(VK_CONTROL) & 0x8000) != 0));
+            map_set(m, vm_const_str(vm, "alt"), val_bool((GetKeyState(VK_MENU) & 0x8000) != 0));
             arr_push(events, val_obj(m));
         }
     }
@@ -1137,20 +1162,32 @@ static bool bi_gfxpollevents(PbVM *vm, int argc, PbValue *argv, PbValue *out) {
                 map_set(m, vm_const_str(vm, "y"), val_num((double)ev.xmotion.y));
                 arr_push(events, val_obj(m));
             } else if (ev.type == ZR_X_ButtonPress || ev.type == ZR_X_ButtonRelease) {
-                if (ev.xbutton.button == 4 || ev.xbutton.button == 5) {
+                unsigned int btn = ev.xbutton.button;
+                if (btn == 4 || btn == 5 || btn == 6 || btn == 7) {
                     if (ev.type == ZR_X_ButtonPress) {
-                        PbMap *m = vm_new_map(vm, 4);
+                        double dx = (btn == 6) ? 1.0 : ((btn == 7) ? -1.0 : 0.0);
+                        double dy = (btn == 4) ? 1.0 : ((btn == 5) ? -1.0 : 0.0);
+                        PbMap *m = vm_new_map(vm, 8);
                         map_set(m, vm_const_str(vm, "type"), val_obj(vm_const_str(vm, "scroll")));
-                        map_set(m, vm_const_str(vm, "dx"), val_num(0.0));
-                        map_set(m, vm_const_str(vm, "dy"), val_num(ev.xbutton.button == 4 ? 1.0 : -1.0));
+                        map_set(m, vm_const_str(vm, "dx"), val_num(dx));
+                        map_set(m, vm_const_str(vm, "dy"), val_num(dy));
+                        map_set(m, vm_const_str(vm, "x"), val_num((double)ev.xbutton.x));
+                        map_set(m, vm_const_str(vm, "y"), val_num((double)ev.xbutton.y));
+                        map_set(m, vm_const_str(vm, "shift"), val_bool((ev.xbutton.state & 1u) != 0));
+                        map_set(m, vm_const_str(vm, "ctrl"), val_bool((ev.xbutton.state & 4u) != 0));
+                        map_set(m, vm_const_str(vm, "alt"), val_bool((ev.xbutton.state & 8u) != 0));
                         arr_push(events, val_obj(m));
                     }
                 } else {
-                    PbMap *m = vm_new_map(vm, 4);
+                    const char *bname = (btn == 3) ? "Right" : ((btn == 2) ? "Middle" : "Left");
+                    PbMap *m = vm_new_map(vm, 8);
                     map_set(m, vm_const_str(vm, "type"), val_obj(vm_const_str(vm, ev.type == ZR_X_ButtonPress ? "mousedown" : "mouseup")));
-                    map_set(m, vm_const_str(vm, "button"), val_obj(vm_const_str(vm, ev.xbutton.button == 3 ? "Right" : "Left")));
+                    map_set(m, vm_const_str(vm, "button"), val_obj(vm_const_str(vm, bname)));
                     map_set(m, vm_const_str(vm, "x"), val_num((double)ev.xbutton.x));
                     map_set(m, vm_const_str(vm, "y"), val_num((double)ev.xbutton.y));
+                    map_set(m, vm_const_str(vm, "shift"), val_bool((ev.xbutton.state & 1u) != 0));
+                    map_set(m, vm_const_str(vm, "ctrl"), val_bool((ev.xbutton.state & 4u) != 0));
+                    map_set(m, vm_const_str(vm, "alt"), val_bool((ev.xbutton.state & 8u) != 0));
                     arr_push(events, val_obj(m));
                 }
             } else if (ev.type == ZR_X_KeyPress || ev.type == ZR_X_KeyRelease) {
