@@ -1,0 +1,443 @@
+// stdlib/safe_http_guard.sapp — 100% Pure PBLang Safe HTTPS Client & Anti-SSRF Redirect Guard
+// Enforces:
+//   1. Strict HTTPS-only (blocks http://, file://, javascript:, data:, arbitrary ports, userinfo @)
+//   2. Anti-SSRF host guard (blocks loopback, RFC1918, CGNAT, link-local 169.254.169.254, IPv6, .local/.internal)
+//   3. Hop-by-hop 3xx redirect validation (blocks HTTPS->HTTP downgrade, SSRF-via-redirect, off-allowlist redirects)
+//   4. Content-Type & extension guard (blocks raw binary/media/executable payloads by default)
+//   5. Bounded streaming read cap (default 64 KiB) to prevent memory exhaustion on edge devices
+
+let DEFAULT_MAX_BYTES = 65536;
+let DEFAULT_MAX_REDIRECTS = 3;
+
+let BANNED_BINARY_EXTS = [
+    ".mp4", ".mp3", ".wav", ".ogg", ".webm", ".avi", ".mkv", ".mov",
+    ".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".rar",
+    ".pdf", ".exe", ".dll", ".so", ".elf", ".bin", ".dmg", ".apk", ".msi",
+    ".sh", ".bat", ".ps1", ".wasm"
+];
+
+let SAFE_TEXT_CT_PREFIXES = [
+    "application/json",
+    "application/ld+json",
+    "application/problem+json",
+    "application/xml",
+    "application/atom+xml",
+    "application/rss+xml",
+    "application/rdf+xml",
+    "text/xml",
+    "text/plain",
+    "text/csv"
+];
+
+fn _mget(m, k, def_val) {
+    if m == nil or type(m) != "map" { return def_val; }
+    if not map_has(m, k) { return def_val; }
+    let v = m[k];
+    if v == nil { return def_val; }
+    return v;
+}
+
+fn _is_ascii_digits(s) {
+    if len(s) == 0 { return false; }
+    let i = 0;
+    while i < len(s) {
+        let c = strcharcodeat(s, i);
+        if c < 48 or c > 57 { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn _parse_nonneg_int(s) {
+    let t = str_trim(str(s));
+    if not _is_ascii_digits(t) { return -1; }
+    let v = 0;
+    let i = 0;
+    while i < len(t) {
+        v = v * 10 + (strcharcodeat(t, i) - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn _parse_hex_int(s) {
+    let t = str_lower(str_trim(str(s)));
+    let semi = str_index_of(t, ";");
+    if semi >= 0 { t = str_trim(str_slice(t, 0, semi)); }
+    if len(t) == 0 or len(t) > 8 { return -1; }
+    let v = 0;
+    let i = 0;
+    while i < len(t) {
+        let c = strcharcodeat(t, i);
+        let d = -1;
+        if c >= 48 and c <= 57 { d = c - 48; }
+        else if c >= 97 and c <= 102 { d = 10 + (c - 97); }
+        else { return -1; }
+        v = v * 16 + d;
+        i = i + 1;
+    }
+    return v;
+}
+
+fn is_private_or_unsafe_host(host) {
+    if type(host) != "string" { return true; }
+    let h = str_lower(str_trim(host));
+    if len(h) == 0 or len(h) > 253 { return true; }
+    if str_contains(h, ":") or str_contains(h, "[") or str_contains(h, "]") or
+       str_contains(h, "@") or str_contains(h, "/") or str_contains(h, "\\") or
+       str_contains(h, " ") or str_contains(h, "\r") or str_contains(h, "\n") or
+       str_contains(h, "..") {
+        return true;
+    }
+    if h == "localhost" or str_ends_with(h, ".localhost") or
+       str_ends_with(h, ".local") or str_ends_with(h, ".internal") or
+       str_ends_with(h, ".lan") or str_ends_with(h, ".home.arpa") or
+       h == "metadata.google.internal" {
+        return true;
+    }
+    // Reject all raw numeric IPv4 / integer / hex IP literals (including 127.0.0.1, 169.254.169.254, 10.x, 192.168.x, 172.16-31.x, 100.64-127.x)
+    if _is_ascii_digits(h) or str_starts_with(h, "0x") { return true; }
+    let parts = str_split(h, ".");
+    if len(parts) < 2 { return true; }
+    if len(parts) == 4 {
+        let all_num = true;
+        let pi = 0;
+        while pi < 4 {
+            if not _is_ascii_digits(parts[pi]) { all_num = false; }
+            pi = pi + 1;
+        }
+        if all_num { return true; }
+    }
+    // Ensure every DNS label has valid characters only
+    let li = 0;
+    while li < len(parts) {
+        let lbl = parts[li];
+        if len(lbl) == 0 or len(lbl) > 63 { return true; }
+        if str_starts_with(lbl, "-") or str_ends_with(lbl, "-") { return true; }
+        let ci = 0;
+        while ci < len(lbl) {
+            let cc = strcharcodeat(lbl, ci);
+            let ok_c = (cc >= 97 and cc <= 122) or (cc >= 48 and cc <= 57) or (cc == 45);
+            if not ok_c { return true; }
+            ci = ci + 1;
+        }
+        li = li + 1;
+    }
+    return false;
+}
+
+fn parse_https_url(url) {
+    if type(url) != "string" {
+        return map{ ok: false, reason: "INVALID_URL_TYPE" };
+    }
+    if str_contains(url, "\r") or str_contains(url, "\n") or str_contains(url, " ") {
+        return map{ ok: false, reason: "URL_CONTROL_CHAR_BLOCKED" };
+    }
+    let low = str_lower(url);
+    if str_starts_with(low, "http://") {
+        return map{ ok: false, reason: "HTTPS_REQUIRED_HTTP_BLOCKED" };
+    }
+    if not str_starts_with(low, "https://") {
+        return map{ ok: false, reason: "NON_HTTPS_SCHEME_BLOCKED" };
+    }
+    let rest = str_slice(url, 8, len(url));
+    let slash = str_index_of(rest, "/");
+    let qmark = str_index_of(rest, "?");
+    let cut = -1;
+    if slash >= 0 and qmark >= 0 {
+        cut = if slash < qmark { slash } else { qmark };
+    } else if slash >= 0 {
+        cut = slash;
+    } else if qmark >= 0 {
+        cut = qmark;
+    }
+    let authority = if cut >= 0 { str_slice(rest, 0, cut) } else { rest };
+    let path_q = if cut >= 0 { str_slice(rest, cut, len(rest)) } else { "/" };
+    if not str_starts_with(path_q, "/") { path_q = "/" + path_q; }
+    // Strip URL fragment
+    let hash_i = str_index_of(path_q, "#");
+    if hash_i >= 0 { path_q = str_slice(path_q, 0, hash_i); }
+
+    if str_contains(authority, "@") {
+        return map{ ok: false, reason: "URL_USERINFO_BLOCKED" };
+    }
+    if str_contains(authority, ":") {
+        return map{ ok: false, reason: "NON_DEFAULT_PORT_BLOCKED" };
+    }
+    let host = str_lower(authority);
+    if is_private_or_unsafe_host(host) {
+        return map{ ok: false, reason: "SSRF_PRIVATE_OR_UNSAFE_HOST_BLOCKED", host: host };
+    }
+    return map{ ok: true, scheme: "https", host: host, port: 443, path: path_q, url: "https://" + host + path_q };
+}
+
+fn _host_allowed(host, opts) {
+    let allowed = _mget(opts, "allowed_hosts", nil);
+    let suffixes = _mget(opts, "allowed_host_suffixes", nil);
+    if allowed == nil and suffixes == nil { return true; }
+    if is_array(allowed) {
+        let i = 0;
+        while i < len(allowed) {
+            if host == str_lower(str(allowed[i])) { return true; }
+            i = i + 1;
+        }
+    }
+    if is_array(suffixes) {
+        let j = 0;
+        while j < len(suffixes) {
+            let suf = str_lower(str(suffixes[j]));
+            if str_starts_with(suf, ".") and str_ends_with(host, suf) and len(host) > len(suf) {
+                return true;
+            }
+            j = j + 1;
+        }
+    }
+    return false;
+}
+
+fn validate_https_url(url, opts = nil) {
+    let p = parse_https_url(url);
+    if not p["ok"] { return p; }
+    let low_path = str_lower(p["path"]);
+    if str_contains(low_path, "..") {
+        return map{ ok: false, reason: "PATH_TRAVERSAL_BLOCKED" };
+    }
+    let ban_random = _mget(opts, "ban_random_wiki", true);
+    if ban_random and str_contains(low_path, "/page/random/") {
+        return map{ ok: false, reason: "RANDOM_TRIVIA_ENDPOINT_BLOCKED" };
+    }
+    let allow_bin = _mget(opts, "allow_binary", false);
+    if not allow_bin {
+        let qpos = str_index_of(low_path, "?");
+        let clean_p = if qpos >= 0 { str_slice(low_path, 0, qpos) } else { low_path };
+        let bi = 0;
+        while bi < len(BANNED_BINARY_EXTS) {
+            if str_ends_with(clean_p, BANNED_BINARY_EXTS[bi]) {
+                return map{ ok: false, reason: "BANNED_BINARY_EXTENSION_BLOCKED", ext: BANNED_BINARY_EXTS[bi] };
+            }
+            bi = bi + 1;
+        }
+    }
+    if not _host_allowed(p["host"], opts) {
+        return map{ ok: false, reason: "HOST_NOT_IN_ALLOWLIST", host: p["host"] };
+    }
+    return p;
+}
+
+fn validate_redirect_target(current_url, location, opts = nil) {
+    let cur = parse_https_url(current_url);
+    if not cur["ok"] { return map{ ok: false, reason: "INVALID_ORIGIN_URL" }; }
+    let loc = str_trim(str(location));
+    if len(loc) == 0 { return map{ ok: false, reason: "EMPTY_REDIRECT_LOCATION" }; }
+    let low = str_lower(loc);
+    if str_starts_with(low, "http://") {
+        return map{ ok: false, reason: "HTTPS_DOWNGRADE_REDIRECT_BLOCKED", location: loc };
+    }
+    if str_starts_with(low, "//") {
+        loc = "https:" + loc;
+    } else if str_starts_with(loc, "/") {
+        loc = "https://" + cur["host"] + loc;
+    } else if not str_starts_with(low, "https://") {
+        if str_contains(loc, ":") {
+            return map{ ok: false, reason: "UNSAFE_REDIRECT_SCHEME_BLOCKED", location: loc };
+        }
+        loc = "https://" + cur["host"] + "/" + loc;
+    }
+    let chk = validate_https_url(loc, opts);
+    if not chk["ok"] {
+        let r = chk["reason"];
+        if r == "SSRF_PRIVATE_OR_UNSAFE_HOST_BLOCKED" {
+            return map{ ok: false, reason: "SSRF_REDIRECT_BLOCKED", location: loc };
+        }
+        if r == "HOST_NOT_IN_ALLOWLIST" {
+            return map{ ok: false, reason: "OFF_ALLOWLIST_REDIRECT_BLOCKED", location: loc };
+        }
+        return map{ ok: false, reason: "REDIRECT_" + r, location: loc };
+    }
+    return chk;
+}
+
+fn is_safe_content_type(ct_header, opts = nil) {
+    if _mget(opts, "allow_binary", false) == true { return true; }
+    let low = str_lower(str_trim(str(ct_header)));
+    if len(low) == 0 { return true; }
+    let semi = str_index_of(low, ";");
+    let mime = if semi >= 0 { str_trim(str_slice(low, 0, semi)) } else { low };
+    if _mget(opts, "allow_html", false) == true and (mime == "text/html" or mime == "application/xhtml+xml") {
+        return true;
+    }
+    let i = 0;
+    while i < len(SAFE_TEXT_CT_PREFIXES) {
+        if mime == SAFE_TEXT_CT_PREFIXES[i] { return true; }
+        i = i + 1;
+    }
+    if str_ends_with(mime, "+json") or str_ends_with(mime, "+xml") { return true; }
+    return false;
+}
+
+fn decode_chunked_bounded(raw, max_bytes) {
+    let out = "";
+    let pos = 0;
+    let n = len(raw);
+    while pos < n {
+        let crlf = str_index_of(str_slice(raw, pos, n), "\r\n");
+        if crlf < 0 { break; }
+        let sz_line = str_slice(raw, pos, pos + crlf);
+        let csz = _parse_hex_int(sz_line);
+        if csz < 0 { return map{ ok: false, reason: "MALFORMED_CHUNK_SIZE", body: out }; }
+        pos = pos + crlf + 2;
+        if csz == 0 { return map{ ok: true, body: out }; }
+        if len(out) + csz > max_bytes {
+            return map{ ok: false, reason: "CHUNKED_BODY_EXCEEDS_CAP", body: out };
+        }
+        if pos + csz > n {
+            out = out + str_slice(raw, pos, n);
+            return map{ ok: true, body: out };
+        }
+        out = out + str_slice(raw, pos, pos + csz);
+        pos = pos + csz + 2;
+    }
+    return map{ ok: true, body: out };
+}
+
+fn parse_http_head(raw_head) {
+    let lines = str_split(raw_head, "\r\n");
+    let status = 0;
+    if len(lines) > 0 {
+        let sp = str_split(lines[0], " ");
+        if len(sp) >= 2 { status = _parse_nonneg_int(sp[1]); }
+    }
+    let headers = map{};
+    let i = 1;
+    while i < len(lines) {
+        let ln = lines[i];
+        let col = str_index_of(ln, ":");
+        if col > 0 {
+            let k = str_lower(str_trim(str_slice(ln, 0, col)));
+            let v = str_trim(str_slice(ln, col + 1, len(ln)));
+            headers[k] = v;
+        }
+        i = i + 1;
+    }
+    return map{ status: status, headers: headers };
+}
+
+fn safe_https_get(url, opts = nil) {
+    let max_bytes = _mget(opts, "max_bytes", DEFAULT_MAX_BYTES);
+    let max_redirects = _mget(opts, "max_redirects", DEFAULT_MAX_REDIRECTS);
+    let ua = str(_mget(opts, "user_agent", "PBLang-SafeHttpGuard/1.0"));
+    let accept_hdr = str(_mget(opts, "accept", "application/json, application/xml, text/plain;q=0.8"));
+    let cur_url = str(url);
+    let redirects = 0;
+
+    while redirects <= max_redirects {
+        let v = validate_https_url(cur_url, opts);
+        if not v["ok"] {
+            return map{ ok: false, status: 0, url: cur_url, body: "", bytes: 0, redirects: redirects, blocked_reason: v["reason"] };
+        }
+        let host = v["host"];
+        let path = v["path"];
+        let conn = try tcp_connect_tls(host, 443) catch nil;
+        if conn == nil {
+            return map{ ok: false, status: 0, url: cur_url, host: host, body: "", bytes: 0, redirects: redirects, blocked_reason: "TLS_CONNECT_FAILED" };
+        }
+        let req = "GET " + path + " HTTP/1.1\r\n" +
+                  "Host: " + host + "\r\n" +
+                  "User-Agent: " + ua + "\r\n" +
+                  "Accept: " + accept_hdr + "\r\n" +
+                  "Accept-Encoding: identity\r\n" +
+                  "Connection: close\r\n\r\n";
+        let wr = try tcp_write(conn, req) catch -1;
+        let wrote = (wr != -1);
+        if not wrote {
+            try tcp_close(conn) catch nil;
+            return map{ ok: false, status: 0, url: cur_url, host: host, body: "", bytes: 0, redirects: redirects, blocked_reason: "TLS_WRITE_FAILED" };
+        }
+        let head_raw = try tcp_read_until(conn, "\r\n\r\n", 16384) catch "";
+        if len(head_raw) == 0 {
+            try tcp_close(conn) catch nil;
+            return map{ ok: false, status: 0, url: cur_url, host: host, body: "", bytes: 0, redirects: redirects, blocked_reason: "EMPTY_HTTP_HEADERS" };
+        }
+        let sep = str_index_of(head_raw, "\r\n\r\n");
+        let head_only = if sep >= 0 { str_slice(head_raw, 0, sep) } else { head_raw };
+        let body_buf = if sep >= 0 { str_slice(head_raw, sep + 4, len(head_raw)) } else { "" };
+        let parsed = parse_http_head(head_only);
+        let status = parsed["status"];
+        let hdrs = parsed["headers"];
+
+        // Hop-by-hop 3xx redirect validation (NEVER downgrade to http://, NEVER SSRF, NEVER leave allowlist!)
+        if status == 301 or status == 302 or status == 303 or status == 307 or status == 308 {
+            try tcp_close(conn) catch nil;
+            if redirects >= max_redirects {
+                return map{ ok: false, status: status, url: cur_url, host: host, body: "", bytes: 0, redirects: redirects, blocked_reason: "MAX_REDIRECTS_EXCEEDED" };
+            }
+            let loc = _mget(hdrs, "location", "");
+            let next_v = validate_redirect_target(cur_url, loc, opts);
+            if not next_v["ok"] {
+                return map{ ok: false, status: status, url: cur_url, host: host, body: "", bytes: 0, redirects: redirects, blocked_reason: next_v["reason"], rejected_location: loc };
+            }
+            cur_url = next_v["url"];
+            redirects = redirects + 1;
+            continue;
+        }
+
+        let ct = _mget(hdrs, "content-type", "");
+        if not is_safe_content_type(ct, opts) {
+            try tcp_close(conn) catch nil;
+            return map{ ok: false, status: status, url: cur_url, host: host, content_type: ct, body: "", bytes: 0, redirects: redirects, blocked_reason: "UNSAFE_CONTENT_TYPE_BLOCKED" };
+        }
+
+        let cl_s = _mget(hdrs, "content-length", "");
+        let cl_n = if len(cl_s) > 0 { _parse_nonneg_int(cl_s) } else { -1 };
+        if cl_n > max_bytes {
+            try tcp_close(conn) catch nil;
+            return map{ ok: false, status: status, url: cur_url, host: host, content_type: ct, body: "", bytes: cl_n, redirects: redirects, blocked_reason: "CONTENT_LENGTH_EXCEEDS_CAP" };
+        }
+
+        let raw_cap = max_bytes + 4096;
+        let overflow = false;
+        let reads = 0;
+        while len(body_buf) <= raw_cap and reads < 64 {
+            let chunk = try tcp_read(conn, 4096) catch "";
+            if chunk == nil or len(chunk) == 0 { break; }
+            body_buf = body_buf + chunk;
+            reads = reads + 1;
+            if len(body_buf) > raw_cap {
+                overflow = true;
+                break;
+            }
+        }
+        try tcp_close(conn) catch nil;
+
+        if overflow {
+            return map{ ok: false, status: status, url: cur_url, host: host, content_type: ct, body: "", bytes: len(body_buf), redirects: redirects, blocked_reason: "STREAM_BODY_EXCEEDS_CAP" };
+        }
+
+        let te = str_lower(_mget(hdrs, "transfer-encoding", ""));
+        let final_body = body_buf;
+        if str_contains(te, "chunked") {
+            let dec = decode_chunked_bounded(body_buf, max_bytes);
+            if not dec["ok"] {
+                return map{ ok: false, status: status, url: cur_url, host: host, content_type: ct, body: "", bytes: len(body_buf), redirects: redirects, blocked_reason: dec["reason"] };
+            }
+            final_body = dec["body"];
+        }
+        if len(final_body) > max_bytes {
+            return map{ ok: false, status: status, url: cur_url, host: host, content_type: ct, body: "", bytes: len(final_body), redirects: redirects, blocked_reason: "BODY_EXCEEDS_CAP" };
+        }
+        return map{
+            ok: status >= 200 and status < 300,
+            status: status,
+            url: cur_url,
+            host: host,
+            content_type: ct,
+            body: final_body,
+            bytes: len(final_body),
+            redirects: redirects,
+            blocked_reason: if status >= 200 and status < 300 { "" } else { "HTTP_STATUS_" + str(status) }
+        };
+    }
+    return map{ ok: false, status: 0, url: cur_url, body: "", bytes: 0, redirects: redirects, blocked_reason: "MAX_REDIRECTS_EXCEEDED" };
+}
+
+export DEFAULT_MAX_BYTES, DEFAULT_MAX_REDIRECTS, is_private_or_unsafe_host, parse_https_url, validate_https_url, validate_redirect_target, is_safe_content_type, decode_chunked_bounded, parse_http_head, safe_https_get;
