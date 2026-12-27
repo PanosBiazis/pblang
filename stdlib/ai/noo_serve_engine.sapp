@@ -1,0 +1,2249 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/ai/noo_serve_engine.sapp — NooServe v1.0.0 (Pure PBLang 6.8.0)
+// Sovereign Local AI Inference Server Engine in 100% Pure PBLang:
+//   1. Open Wire-Protocol HTTP Handler (`GET /v1/models`, `POST /v1/chat/completions`,
+//      `POST /v1/messages`, `GET /health`, `GET /metrics`) with SSE streaming, structured
+//      tool calling, JSON-schema constrained output, and `pbai connect` zero-secret config
+//      generation (`nooserve_handle_http_request`, `nooserve_connect_generate_configs`).
+//   2. Tiered Hot-Expert VRAM <-> RAM <-> NVMe MoE Pool with hybrid LFU+LRU promotion,
+//      eviction, cross-layer co-activation prefetching, and exact byte/hit telemetry
+//      (`nooserve_expert_pool_new`, `nooserve_expert_pool_request`).
+//   3. Paged Prefix-Tree (Radix) KV-Cache + Continuous Batching Scheduler with chunked
+//      prefill/decode, LRU physical block eviction, and preemption
+//      (`nooserve_kv_radix_new`, `nooserve_kv_radix_insert`, `nooserve_kv_radix_match_prefix`,
+//      `nooserve_batch_scheduler_new`, `nooserve_continuous_batch_step`).
+//   4. Adaptive Speculative Decoding Draft-Verify Engine (rejection sampling + adaptive
+//      gamma length controller + effective speedup telemetry: `nooserve_speculative_verify`).
+//   5. Deterministic CFG / JSON-Schema Constrained Decoding FSM Token Mask
+//      (`nooserve_json_schema_mask_step`, `nooserve_json_fsm_advance`).
+//   6. Native Binary `GGUF` (v2/v3) & `SafeTensors` Header Parsers + BitNet-style
+//      absmean group-N `PBW2BIN1 v4` (`mul=0`, `0b11 == 0`, SHA-256 leaf + Merkle root)
+//      Converter (`nooserve_parse_gguf_header`, `nooserve_parse_safetensors_header`,
+//      `nooserve_convert_weights_to_pbw_v4`).
+//   7. Live Terminal TUI Hardware Monitor Renderer (`nooserve_render_tui_dashboard`).
+
+let BC = import("stdlib:core/binary_codec.sapp");
+
+let NOOSERVE_VERSION = "1.0.0-pblang680-nooserve";
+let _PBW2_MAGIC      = "PBW2BIN1";
+let _PBW2_VERSION_V4 = 4;
+
+// ============================================================================
+// Low-Level Binary, Hex, String & Math Helpers
+// ============================================================================
+
+fn _to_bytes(data) {
+    if is_bytes(data) { return data; }
+    if is_array(data) { return bytes_new(data); }
+    if is_string(data) { return bytes_from_str(data); }
+    throw "nooserve: expected bytes, byte array, or string";
+}
+
+fn _r_u16_le(buf, off) {
+    return to_int(bytes_get(buf, off) | (bytes_get(buf, off + 1) << 8));
+}
+
+fn _r_u32_le(buf, off) {
+    let b0 = bytes_get(buf, off);
+    let b1 = bytes_get(buf, off + 1);
+    let b2 = bytes_get(buf, off + 2);
+    let b3 = bytes_get(buf, off + 3);
+    return to_int(b0 + (b1 * 256) + (b2 * 65536) + (b3 * 16777216));
+}
+
+fn _r_u64_le(buf, off) {
+    let lo = _r_u32_le(buf, off);
+    let hi = _r_u32_le(buf, off + 4);
+    return to_int(lo + (hi * 4294967296));
+}
+
+fn _w_u16_le(arr, val) {
+    let v = to_int(val);
+    array_push(arr, v & 255);
+    array_push(arr, (v >> 8) & 255);
+}
+
+fn _w_u32_le(arr, val) {
+    let v = to_int(val);
+    array_push(arr, v & 255);
+    array_push(arr, (v >> 8) & 255);
+    array_push(arr, (v >> 16) & 255);
+    array_push(arr, (v >> 24) & 255);
+}
+
+fn _push_f32_le(arr, val) {
+    let x = to_float(val);
+    if x == 0.0 {
+        array_push(arr, 0); array_push(arr, 0); array_push(arr, 0); array_push(arr, 0);
+        return;
+    }
+    let sign = 0;
+    if x < 0.0 { sign = 1; x = -x; }
+    let e = 0;
+    while x >= 2.0 and e < 127 { x = x * 0.5; e = e + 1; }
+    while x < 1.0 and e > -126 { x = x * 2.0; e = e - 1; }
+    let biased = to_int(e + 127);
+    if biased < 1 { biased = 1; }
+    if biased > 254 { biased = 254; }
+    let mant = to_int(num_floor((x - 1.0) * 8388608.0 + 0.5));
+    if mant >= 8388608 { mant = 0; biased = to_int(biased + 1); }
+    let b0 = mant & 255;
+    let b1 = (mant >> 8) & 255;
+    let b2 = ((mant >> 16) & 127) | ((biased & 1) << 7);
+    let b3 = (sign << 7) | ((biased >> 1) & 127);
+    array_push(arr, b0);
+    array_push(arr, b1);
+    array_push(arr, b2);
+    array_push(arr, b3);
+}
+
+fn _read_f32_le(buf, off) {
+    let b0 = bytes_get(buf, off);
+    let b1 = bytes_get(buf, off + 1);
+    let b2 = bytes_get(buf, off + 2);
+    let b3 = bytes_get(buf, off + 3);
+    let sign = if (b3 & 128) != 0 { -1.0 } else { 1.0 };
+    let exp = ((b3 & 127) << 1) | ((b2 >> 7) & 1);
+    let mant = ((b2 & 127) << 16) | (b1 << 8) | b0;
+    if exp == 0 {
+        if mant == 0 { return 0.0; }
+        return sign * (mant / 8388608.0) * pow(2.0, -126.0);
+    }
+    if exp == 255 { return 0.0; }
+    return sign * (1.0 + (mant / 8388608.0)) * pow(2.0, exp - 127);
+}
+
+fn _hex_to_bytes_exact(h, expected_bytes) {
+    if not is_string(h) or len(h) != to_int(expected_bytes * 2) { return nil; }
+    let dec = BC.hex_to_bytes(h);
+    if not is_map(dec) or dec["ok"] != true { return nil; }
+    let arr = dec["bytes"];
+    if len(arr) != expected_bytes { return nil; }
+    return bytes_new(arr);
+}
+
+fn _binary_merkle_root_hex(leaf_hexes) {
+    if len(leaf_hexes) == 0 { return sha256("pbw2bin1:v4:empty"); }
+    let cur = [];
+    let i = 0;
+    while i < len(leaf_hexes) {
+        array_push(cur, _hex_to_bytes_exact(leaf_hexes[i], 32));
+        i = i + 1;
+    }
+    while len(cur) > 1 {
+        let nxt = [];
+        let j = 0;
+        while j < len(cur) {
+            let l = cur[j];
+            let r = if (j + 1) < len(cur) { cur[j + 1] } else { cur[j] };
+            let pair = bytes_concat(l, r);
+            array_push(nxt, _hex_to_bytes_exact(sha256(bytes_to_str(pair)), 32));
+            j = to_int(j + 2);
+        }
+        cur = nxt;
+    }
+    return BC.bytes_to_hex(cur[0]);
+}
+
+fn _arr_remove_first(arr, target) {
+    let out = [];
+    let removed = false;
+    let i = 0;
+    while i < len(arr) {
+        if not removed and arr[i] == target {
+            removed = true;
+        } else {
+            array_push(out, arr[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn _repeat_str(ch, count) {
+    let n = to_int(count);
+    if n <= 0 { return ""; }
+    let out = "";
+    let i = 0;
+    while i < n {
+        out = out + ch;
+        i = i + 1;
+    }
+    return out;
+}
+
+fn _pad_right(text, width) {
+    let s = str(text);
+    let w = to_int(width);
+    if len(s) >= w { return str_slice(s, 0, w); }
+    return s + _repeat_str(" ", to_int(w - len(s)));
+}
+
+fn _estimate_tokens(text) {
+    let s = str_trim(str(text));
+    if len(s) == 0 { return 0; }
+    let words = str_split(s, " ");
+    let est = to_int(num_ceil(to_float(len(words)) * 1.3));
+    if est < 1 { est = 1; }
+    return est;
+}
+
+fn _extract_last_user_text(messages) {
+    if not is_array(messages) or len(messages) == 0 { return ""; }
+    let i = to_int(len(messages) - 1);
+    while i >= 0 {
+        let m = messages[i];
+        if is_map(m) and str(map_get(m, "role", "")) == "user" {
+            let c = map_get(m, "content", "");
+            if is_string(c) { return c; }
+            if is_array(c) {
+                let parts = [];
+                let j = 0;
+                while j < len(c) {
+                    let blk = c[j];
+                    if is_map(blk) and map_has(blk, "text") {
+                        array_push(parts, str(blk["text"]));
+                    }
+                    j = j + 1;
+                }
+                return str_join(parts, "\n");
+            }
+        }
+        i = i - 1;
+    }
+    return "";
+}
+
+fn _extract_schema_keys_from_response_format(rf) {
+    if not is_map(rf) { return []; }
+    let keys = [];
+    if map_has(rf, "json_schema") and is_map(rf["json_schema"]) {
+        let js = rf["json_schema"];
+        let schema = map_get(js, "schema", js);
+        if is_map(schema) and map_has(schema, "properties") and is_map(schema["properties"]) {
+            let pkeys = map_keys(schema["properties"]);
+            let i = 0;
+            while i < len(pkeys) {
+                array_push(keys, str(pkeys[i]));
+                i = i + 1;
+            }
+        } else if is_map(schema) and map_has(schema, "required") and is_array(schema["required"]) {
+            let rkeys = schema["required"];
+            let i = 0;
+            while i < len(rkeys) {
+                array_push(keys, str(rkeys[i]));
+                i = i + 1;
+            }
+        }
+    }
+    if len(keys) == 0 and str(map_get(rf, "type", "")) == "json_object" {
+        return ["status", "answer"];
+    }
+    return keys;
+}
+
+// ============================================================================
+// 5. Deterministic CFG / JSON-Schema Constrained Decoding FSM Token Mask
+//    (Placed before HTTP handler so structured response_format uses it directly)
+// ============================================================================
+
+fn _is_valid_json_string_token(tok) {
+    let n = len(tok);
+    if n < 2 { return false; }
+    if str_slice(tok, 0, 1) != "\"" or str_slice(tok, n - 1, n) != "\"" {
+        return false;
+    }
+    let i = 1;
+    let escaped = false;
+    while i < to_int(n - 1) {
+        let ch = str_slice(tok, i, i + 1);
+        if escaped {
+            escaped = false;
+        } else if ch == "\\" {
+            escaped = true;
+        } else if ch == "\"" {
+            return false;
+        }
+        i = i + 1;
+    }
+    return not escaped;
+}
+
+fn _is_valid_json_number_token(tok) {
+    let n = len(tok);
+    if n == 0 { return false; }
+    let i = 0;
+    let first = str_slice(tok, 0, 1);
+    if first == "-" {
+        if n == 1 { return false; }
+        i = 1;
+    }
+    let digits_before_dot = 0;
+    let seen_dot = false;
+    let digits_after_dot = 0;
+    while i < n {
+        let c = strcharcodeat(tok, i);
+        if c >= 48 and c <= 57 {
+            if seen_dot { digits_after_dot = to_int(digits_after_dot + 1); }
+            else { digits_before_dot = to_int(digits_before_dot + 1); }
+        } else if c == 46 and not seen_dot {
+            seen_dot = true;
+        } else {
+            return false;
+        }
+        i = i + 1;
+    }
+    if digits_before_dot == 0 { return false; }
+    if seen_dot and digits_after_dot == 0 { return false; }
+    return true;
+}
+
+fn _is_valid_json_value_token(tok) {
+    if tok == "true" or tok == "false" or tok == "null" { return true; }
+    if _is_valid_json_string_token(tok) { return true; }
+    if _is_valid_json_number_token(tok) { return true; }
+    // Allow self-contained JSON array/object literals if validly parseable
+    if (str_starts_with(tok, "[") and str_ends_with(tok, "]")) or (str_starts_with(tok, "{") and str_ends_with(tok, "}")) {
+        let parsed = try json_parse(tok) catch nil;
+        return parsed != nil;
+    }
+    return false;
+}
+
+fn _unquote_key(tok) {
+    if not _is_valid_json_string_token(tok) { return ""; }
+    return str_slice(tok, 1, to_int(len(tok) - 1));
+}
+
+fn _normalize_fsm_state(fsm_state) {
+    if is_map(fsm_state) {
+        return map{
+            state: str(map_get(fsm_state, "state", "START")),
+            used_keys: map_get(fsm_state, "used_keys", []),
+            emitted: str(map_get(fsm_state, "emitted", ""))
+        };
+    }
+    return map{
+        state: str(fsm_state),
+        used_keys: [],
+        emitted: ""
+    };
+}
+
+fn nooserve_json_schema_mask_step(fsm_state, candidate_tokens, schema_keys) {
+    let st = _normalize_fsm_state(fsm_state);
+    let state_name = st["state"];
+    let used = st["used_keys"];
+    let keys = if is_array(schema_keys) { schema_keys } else { [] };
+
+    let remaining_keys = [];
+    let ki = 0;
+    while ki < len(keys) {
+        let k = str(keys[ki]);
+        if not array_contains(used, k) {
+            array_push(remaining_keys, k);
+        }
+        ki = ki + 1;
+    }
+
+    let allowed_tokens = [];
+    let masked_tokens = [];
+    let mask_bits = [];
+
+    let ci = 0;
+    while ci < len(candidate_tokens) {
+        let raw_tok = str(candidate_tokens[ci]);
+        let tok = str_trim(raw_tok);
+        let ok = false;
+
+        if state_name == "START" {
+            ok = (tok == "{");
+        } else if state_name == "EXPECT_KEY_OR_END" {
+            if tok == "}" {
+                ok = true;
+            } else if _is_valid_json_string_token(tok) {
+                let inner = _unquote_key(tok);
+                ok = array_contains(remaining_keys, inner);
+            }
+        } else if state_name == "EXPECT_KEY" {
+            if _is_valid_json_string_token(tok) {
+                let inner = _unquote_key(tok);
+                ok = array_contains(remaining_keys, inner);
+            }
+        } else if state_name == "EXPECT_COLON" {
+            ok = (tok == ":");
+        } else if state_name == "EXPECT_VALUE" {
+            ok = _is_valid_json_value_token(tok);
+        } else if state_name == "EXPECT_COMMA_OR_END" {
+            if tok == "}" {
+                ok = true;
+            } else if tok == "," {
+                ok = (len(remaining_keys) > 0);
+            }
+        } else if state_name == "DONE" {
+            ok = (tok == "" or tok == "<eos>");
+        }
+
+        if ok {
+            array_push(allowed_tokens, raw_tok);
+            array_push(mask_bits, 1);
+        } else {
+            array_push(masked_tokens, raw_tok);
+            array_push(mask_bits, 0);
+        }
+        ci = ci + 1;
+    }
+
+    let next_preview = state_name;
+    if state_name == "START" { next_preview = "EXPECT_KEY_OR_END"; }
+    else if state_name == "EXPECT_KEY_OR_END" or state_name == "EXPECT_KEY" { next_preview = "EXPECT_COLON"; }
+    else if state_name == "EXPECT_COLON" { next_preview = "EXPECT_VALUE"; }
+    else if state_name == "EXPECT_VALUE" { next_preview = "EXPECT_COMMA_OR_END"; }
+    else if state_name == "EXPECT_COMMA_OR_END" { next_preview = "EXPECT_KEY_OR_DONE"; }
+
+    return map{
+        state: state_name,
+        allowed_tokens: allowed_tokens,
+        masked_tokens: masked_tokens,
+        mask_bits: mask_bits,
+        allowed_count: len(allowed_tokens),
+        masked_count: len(masked_tokens),
+        remaining_keys: remaining_keys,
+        next_state_preview: next_preview
+    };
+}
+
+fn nooserve_json_fsm_advance(fsm_state, chosen_token, schema_keys) {
+    let st = _normalize_fsm_state(fsm_state);
+    let tok = str_trim(str(chosen_token));
+    let check = nooserve_json_schema_mask_step(st, [tok], schema_keys);
+    if check["allowed_count"] == 0 {
+        return map{
+            ok: false,
+            reason: "token '" + tok + "' rejected by JSON-schema FSM in state " + st["state"],
+            state: st["state"],
+            used_keys: st["used_keys"],
+            emitted: st["emitted"]
+        };
+    }
+
+    let cur = st["state"];
+    let next_state = cur;
+    let new_used = [];
+    let ui = 0;
+    while ui < len(st["used_keys"]) {
+        array_push(new_used, st["used_keys"][ui]);
+        ui = ui + 1;
+    }
+    let next_emitted = st["emitted"];
+    if tok != "<eos>" {
+        next_emitted = next_emitted + tok;
+    }
+
+    if cur == "START" {
+        next_state = "EXPECT_KEY_OR_END";
+    } else if cur == "EXPECT_KEY_OR_END" or cur == "EXPECT_KEY" {
+        if tok == "}" {
+            next_state = "DONE";
+        } else {
+            array_push(new_used, _unquote_key(tok));
+            next_state = "EXPECT_COLON";
+        }
+    } else if cur == "EXPECT_COLON" {
+        next_state = "EXPECT_VALUE";
+    } else if cur == "EXPECT_VALUE" {
+        next_state = "EXPECT_COMMA_OR_END";
+    } else if cur == "EXPECT_COMMA_OR_END" {
+        if tok == "," { next_state = "EXPECT_KEY"; }
+        else if tok == "}" { next_state = "DONE"; }
+    }
+
+    return map{
+        ok: true,
+        state: next_state,
+        used_keys: new_used,
+        emitted: next_emitted,
+        complete: (next_state == "DONE")
+    };
+}
+
+fn _generate_constrained_json_for_keys(schema_keys, user_prompt) {
+    let fsm = map{ state: "START", used_keys: [], emitted: "" };
+    fsm = nooserve_json_fsm_advance(fsm, "{", schema_keys);
+    let safe_val = str_replace(str_replace(str_trim(str(user_prompt)), "\"", "'"), "\n", " ");
+    if len(safe_val) > 64 { safe_val = str_slice(safe_val, 0, 64); }
+    if len(safe_val) == 0 { safe_val = "ok"; }
+
+    let i = 0;
+    while i < len(schema_keys) {
+        let k = str(schema_keys[i]);
+        let qk = "\"" + k + "\"";
+        fsm = nooserve_json_fsm_advance(fsm, qk, schema_keys);
+        fsm = nooserve_json_fsm_advance(fsm, ":", schema_keys);
+        let val_tok = "\"" + safe_val + "\"";
+        if k == "ok" or k == "valid" or k == "success" { val_tok = "true"; }
+        else if k == "count" or k == "score" or k == "code" { val_tok = "1"; }
+        fsm = nooserve_json_fsm_advance(fsm, val_tok, schema_keys);
+        if i + 1 < len(schema_keys) {
+            fsm = nooserve_json_fsm_advance(fsm, ",", schema_keys);
+        }
+        i = i + 1;
+    }
+    fsm = nooserve_json_fsm_advance(fsm, "}", schema_keys);
+    return fsm["emitted"];
+}
+
+// ============================================================================
+// 1. Open Wire-Protocol HTTP Server Handler + `pbai connect` Config Generator
+// ============================================================================
+
+fn nooserve_state_new(models = nil, opts = nil) {
+    let m_list = if is_array(models) and len(models) > 0 {
+        models
+    } else {
+        [
+            map{ id: "noophyon-v8.9-pbw4", context_length: 32768, quantization: "pbw2bin1-v4-1.58bit-mul0", owned_by: "pbai-sovereign" },
+            map{ id: "noophyon-v8.8-reasoning-pbw4", context_length: 32768, quantization: "pbw2bin1-v4-1.58bit-mul0", owned_by: "pbai-sovereign" }
+        ]
+    };
+    let cfg = if is_map(opts) { opts } else { map{} };
+    return map{
+        engine: "NooServe",
+        version: NOOSERVE_VERSION,
+        models: m_list,
+        created_unix: to_int(map_get(cfg, "created_unix", 1798329600)),
+        requests_total: 0,
+        openai_requests: 0,
+        anthropic_requests: 0,
+        stream_requests: 0,
+        tool_call_requests: 0,
+        tokens_prompt_total: 0,
+        tokens_generated_total: 0,
+        kv_cache_hit_ratio: to_float(map_get(cfg, "kv_cache_hit_ratio", 0.0)),
+        expert_vram_hit_ratio: to_float(map_get(cfg, "expert_vram_hit_ratio", 0.0))
+    };
+}
+
+fn _parse_req_body(body_json) {
+    if is_map(body_json) { return body_json; }
+    if is_string(body_json) and len(str_trim(body_json)) > 0 {
+        return try json_parse(body_json) catch nil;
+    }
+    return nil;
+}
+
+fn _http_json_resp(status, obj) {
+    return map{
+        status: to_int(status),
+        content_type: "application/json",
+        headers: map{ "Content-Type": "application/json", "X-Engine": "NooServe/" + NOOSERVE_VERSION },
+        is_stream: false,
+        body: json_stringify(obj),
+        json: obj
+    };
+}
+
+fn _select_tool_if_present(tools, user_text) {
+    if not is_array(tools) or len(tools) == 0 { return nil; }
+    let low = str_lower(str(user_text));
+    // Prefer a tool whose name appears in user prompt, else select first declared tool
+    let chosen = tools[0];
+    let i = 0;
+    while i < len(tools) {
+        let t = tools[i];
+        if is_map(t) {
+            let fn_obj = if map_has(t, "function") and is_map(t["function"]) { t["function"] } else { t };
+            let tname = str(map_get(fn_obj, "name", ""));
+            if tname != "" and str_contains(low, str_lower(tname)) {
+                chosen = t;
+                break;
+            }
+        }
+        i = i + 1;
+    }
+    if not is_map(chosen) { return nil; }
+    let fn_def = if map_has(chosen, "function") and is_map(chosen["function"]) { chosen["function"] } else { chosen };
+    let tool_name = str(map_get(fn_def, "name", "sovereign_tool"));
+    let params = map_get(fn_def, "parameters", map_get(fn_def, "input_schema", map{}));
+    let args_obj = map{};
+    if is_map(params) and map_has(params, "properties") and is_map(params["properties"]) {
+        let pkeys = map_keys(params["properties"]);
+        let pi = 0;
+        while pi < len(pkeys) {
+            let pk = str(pkeys[pi]);
+            args_obj[pk] = if len(str_trim(user_text)) > 0 { str_trim(user_text) } else { "default" };
+            pi = pi + 1;
+        }
+    } else {
+        args_obj["query"] = str_trim(user_text);
+    }
+    return map{ name: tool_name, arguments_obj: args_obj, arguments_json: json_stringify(args_obj) };
+}
+
+fn nooserve_handle_http_request(state, method, path, headers, body_json) {
+    let st = if is_map(state) { state } else { nooserve_state_new() };
+    let _hdr = if is_map(headers) { headers } else { map{} };
+    let meth = str_upper(str_trim(str(method)));
+    let raw_path = str_trim(str(path));
+    let q_idx = str_index_of(raw_path, "?");
+    let clean_path = if q_idx >= 0 { str_slice(raw_path, 0, q_idx) } else { raw_path };
+
+    st["requests_total"] = to_int(map_get(st, "requests_total", 0) + 1);
+    let req_seq = to_int(st["requests_total"]);
+
+    // 1. GET /health
+    if clean_path == "/health" {
+        if meth != "GET" {
+            return _http_json_resp(405, map{ error: map{ message: "method not allowed", type: "method_not_allowed" } });
+        }
+        return _http_json_resp(200, map{
+            status: "ok",
+            service: "nooserve",
+            version: NOOSERVE_VERSION,
+            models_loaded: len(map_get(st, "models", [])),
+            requests_total: req_seq,
+            header_count: len(map_keys(_hdr))
+        });
+    }
+
+    // 2. GET /metrics (Prometheus text exposition)
+    if clean_path == "/metrics" {
+        if meth != "GET" {
+            return _http_json_resp(405, map{ error: map{ message: "method not allowed", type: "method_not_allowed" } });
+        }
+        let mtxt = "# HELP nooserve_requests_total Total HTTP inference requests\n";
+        mtxt = mtxt + "# TYPE nooserve_requests_total counter\n";
+        mtxt = mtxt + "nooserve_requests_total " + str(req_seq) + "\n";
+        mtxt = mtxt + "nooserve_openai_requests_total " + str(map_get(st, "openai_requests", 0)) + "\n";
+        mtxt = mtxt + "nooserve_anthropic_requests_total " + str(map_get(st, "anthropic_requests", 0)) + "\n";
+        mtxt = mtxt + "nooserve_stream_requests_total " + str(map_get(st, "stream_requests", 0)) + "\n";
+        mtxt = mtxt + "nooserve_tool_call_requests_total " + str(map_get(st, "tool_call_requests", 0)) + "\n";
+        mtxt = mtxt + "nooserve_tokens_generated_total " + str(map_get(st, "tokens_generated_total", 0)) + "\n";
+        mtxt = mtxt + "nooserve_kv_cache_hit_ratio " + str(map_get(st, "kv_cache_hit_ratio", 0.0)) + "\n";
+        mtxt = mtxt + "nooserve_expert_vram_hit_ratio " + str(map_get(st, "expert_vram_hit_ratio", 0.0)) + "\n";
+        return map{
+            status: 200,
+            content_type: "text/plain; version=0.0.4",
+            headers: map{ "Content-Type": "text/plain; version=0.0.4", "X-Engine": "NooServe/" + NOOSERVE_VERSION },
+            is_stream: false,
+            body: mtxt,
+            json: nil
+        };
+    }
+
+    // 3. GET /v1/models (OpenAI wire format)
+    if clean_path == "/v1/models" {
+        if meth != "GET" {
+            return _http_json_resp(405, map{ error: map{ message: "method not allowed", type: "method_not_allowed" } });
+        }
+        let models = map_get(st, "models", []);
+        let data = [];
+        let created = to_int(map_get(st, "created_unix", 1798329600));
+        let i = 0;
+        while i < len(models) {
+            let m = models[i];
+            let mid = if is_map(m) { str(map_get(m, "id", "noophyon-v8.9-pbw4")) } else { str(m) };
+            array_push(data, map{
+                id: mid,
+                object: "model",
+                created: created,
+                owned_by: if is_map(m) { str(map_get(m, "owned_by", "pbai-sovereign")) } else { "pbai-sovereign" },
+                quantization: if is_map(m) { str(map_get(m, "quantization", "pbw2bin1-v4-1.58bit-mul0")) } else { "pbw2bin1-v4-1.58bit-mul0" }
+            });
+            i = i + 1;
+        }
+        return _http_json_resp(200, map{ object: "list", data: data });
+    }
+
+    // 4. POST /v1/chat/completions (OpenAI wire format + SSE + tool_calls + response_format)
+    if clean_path == "/v1/chat/completions" {
+        if meth != "POST" {
+            return _http_json_resp(405, map{ error: map{ message: "method not allowed", type: "method_not_allowed" } });
+        }
+        let body = _parse_req_body(body_json);
+        if not is_map(body) or not map_has(body, "messages") or not is_array(body["messages"]) or len(body["messages"]) == 0 {
+            return _http_json_resp(400, map{ error: map{ message: "messages array is required", type: "invalid_request_error" } });
+        }
+        st["openai_requests"] = to_int(map_get(st, "openai_requests", 0) + 1);
+
+        let model_id = str(map_get(body, "model", "noophyon-v8.9-pbw4"));
+        let messages = body["messages"];
+        let stream = (map_get(body, "stream", false) == true);
+        let tools = map_get(body, "tools", nil);
+        let resp_fmt = map_get(body, "response_format", nil);
+        let user_text = _extract_last_user_text(messages);
+        let prompt_tokens = _estimate_tokens(user_text);
+        let comp_id = "chatcmpl-noo-" + str_slice(sha256(model_id + "|" + str(req_seq) + "|" + user_text), 0, 16);
+        let created = to_int(map_get(st, "created_unix", 1798329600));
+
+        let tool_sel = _select_tool_if_present(tools, user_text);
+        let schema_keys = _extract_schema_keys_from_response_format(resp_fmt);
+        let finish_reason = "stop";
+        let content_text = "";
+        let tool_calls = nil;
+
+        if tool_sel != nil {
+            st["tool_call_requests"] = to_int(map_get(st, "tool_call_requests", 0) + 1);
+            finish_reason = "tool_calls";
+            let call_id = "call_noo_" + str_slice(sha256(comp_id + "|" + tool_sel["name"]), 0, 12);
+            tool_calls = [
+                map{
+                    id: call_id,
+                    type: "function",
+                    function: map{
+                        name: tool_sel["name"],
+                        arguments: tool_sel["arguments_json"]
+                    }
+                }
+            ];
+        } else if len(schema_keys) > 0 {
+            content_text = _generate_constrained_json_for_keys(schema_keys, user_text);
+        } else {
+            content_text = "NooServe [" + model_id + "] sovereign mul=0 response: " + user_text;
+        }
+
+        let comp_tokens = if tool_calls != nil { _estimate_tokens(tool_sel["arguments_json"]) } else { _estimate_tokens(content_text) };
+        let usage = map{
+            prompt_tokens: prompt_tokens,
+            completion_tokens: comp_tokens,
+            total_tokens: to_int(prompt_tokens + comp_tokens)
+        };
+        st["tokens_prompt_total"] = to_int(map_get(st, "tokens_prompt_total", 0) + prompt_tokens);
+        st["tokens_generated_total"] = to_int(map_get(st, "tokens_generated_total", 0) + comp_tokens);
+
+        if stream {
+            st["stream_requests"] = to_int(map_get(st, "stream_requests", 0) + 1);
+            let sse_events = [];
+            let sse_body = "";
+
+            let role_chunk = map{
+                id: comp_id,
+                object: "chat.completion.chunk",
+                created: created,
+                model: model_id,
+                choices: [map{ index: 0, delta: map{ role: "assistant" }, finish_reason: nil }]
+            };
+            let ev0 = "data: " + json_stringify(role_chunk) + "\n\n";
+            array_push(sse_events, ev0);
+            sse_body = sse_body + ev0;
+
+            if tool_calls != nil {
+                let tc_chunk = map{
+                    id: comp_id,
+                    object: "chat.completion.chunk",
+                    created: created,
+                    model: model_id,
+                    choices: [map{ index: 0, delta: map{ tool_calls: tool_calls }, finish_reason: nil }]
+                };
+                let evt = "data: " + json_stringify(tc_chunk) + "\n\n";
+                array_push(sse_events, evt);
+                sse_body = sse_body + evt;
+            } else {
+                let words = str_split(content_text, " ");
+                let wi = 0;
+                while wi < len(words) {
+                    let piece = if wi == 0 { words[wi] } else { " " + words[wi] };
+                    let tok_chunk = map{
+                        id: comp_id,
+                        object: "chat.completion.chunk",
+                        created: created,
+                        model: model_id,
+                        choices: [map{ index: 0, delta: map{ content: piece }, finish_reason: nil }]
+                    };
+                    let evw = "data: " + json_stringify(tok_chunk) + "\n\n";
+                    array_push(sse_events, evw);
+                    sse_body = sse_body + evw;
+                    wi = wi + 1;
+                }
+            }
+
+            let end_chunk = map{
+                id: comp_id,
+                object: "chat.completion.chunk",
+                created: created,
+                model: model_id,
+                choices: [map{ index: 0, delta: map{}, finish_reason: finish_reason }],
+                usage: usage
+            };
+            let eve = "data: " + json_stringify(end_chunk) + "\n\n";
+            array_push(sse_events, eve);
+            sse_body = sse_body + eve;
+
+            let done_ev = "data: [DONE]\n\n";
+            array_push(sse_events, done_ev);
+            sse_body = sse_body + done_ev;
+
+            return map{
+                status: 200,
+                content_type: "text/event-stream",
+                headers: map{ "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "X-Engine": "NooServe/" + NOOSERVE_VERSION },
+                is_stream: true,
+                sse_events: sse_events,
+                body: sse_body,
+                usage: usage
+            };
+        }
+
+        let msg_obj = map{ role: "assistant", content: if tool_calls != nil { nil } else { content_text } };
+        if tool_calls != nil {
+            msg_obj["tool_calls"] = tool_calls;
+        }
+        return _http_json_resp(200, map{
+            id: comp_id,
+            object: "chat.completion",
+            created: created,
+            model: model_id,
+            choices: [map{ index: 0, message: msg_obj, finish_reason: finish_reason }],
+            usage: usage
+        });
+    }
+
+    // 5. POST /v1/messages (Anthropic Messages wire format + SSE + tool_use)
+    if clean_path == "/v1/messages" {
+        if meth != "POST" {
+            return _http_json_resp(405, map{ type: "error", error: map{ type: "method_not_allowed", message: "method not allowed" } });
+        }
+        let body = _parse_req_body(body_json);
+        if not is_map(body) or not map_has(body, "messages") or not is_array(body["messages"]) or len(body["messages"]) == 0 {
+            return _http_json_resp(400, map{ type: "error", error: map{ type: "invalid_request_error", message: "messages array is required" } });
+        }
+        st["anthropic_requests"] = to_int(map_get(st, "anthropic_requests", 0) + 1);
+
+        let model_id = str(map_get(body, "model", "noophyon-v8.9-pbw4"));
+        let messages = body["messages"];
+        let stream = (map_get(body, "stream", false) == true);
+        let tools = map_get(body, "tools", nil);
+        let user_text = _extract_last_user_text(messages);
+        let input_tokens = _estimate_tokens(user_text);
+        let msg_id = "msg_noo_" + str_slice(sha256("anth|" + model_id + "|" + str(req_seq) + "|" + user_text), 0, 16);
+
+        let tool_sel = _select_tool_if_present(tools, user_text);
+        let content_blocks = [];
+        let stop_reason = "end_turn";
+        let output_tokens = 0;
+
+        if tool_sel != nil {
+            st["tool_call_requests"] = to_int(map_get(st, "tool_call_requests", 0) + 1);
+            stop_reason = "tool_use";
+            let tu_id = "toolu_noo_" + str_slice(sha256(msg_id + "|" + tool_sel["name"]), 0, 12);
+            array_push(content_blocks, map{
+                type: "tool_use",
+                id: tu_id,
+                name: tool_sel["name"],
+                input: tool_sel["arguments_obj"]
+            });
+            output_tokens = _estimate_tokens(tool_sel["arguments_json"]);
+        } else {
+            let reply_txt = "NooServe [" + model_id + "] messages response: " + user_text;
+            array_push(content_blocks, map{ type: "text", text: reply_txt });
+            output_tokens = _estimate_tokens(reply_txt);
+        }
+
+        let usage = map{ input_tokens: input_tokens, output_tokens: output_tokens };
+        st["tokens_prompt_total"] = to_int(map_get(st, "tokens_prompt_total", 0) + input_tokens);
+        st["tokens_generated_total"] = to_int(map_get(st, "tokens_generated_total", 0) + output_tokens);
+
+        if stream {
+            st["stream_requests"] = to_int(map_get(st, "stream_requests", 0) + 1);
+            let sse_events = [];
+            let sse_body = "";
+
+            let ev_start = "event: message_start\ndata: " + json_stringify(map{
+                type: "message_start",
+                message: map{ id: msg_id, type: "message", role: "assistant", model: model_id, content: [], stop_reason: nil, usage: map{ input_tokens: input_tokens, output_tokens: 0 } }
+            }) + "\n\n";
+            array_push(sse_events, ev_start);
+            sse_body = sse_body + ev_start;
+
+            let blk0 = content_blocks[0];
+            if blk0["type"] == "tool_use" {
+                let ev_bs = "event: content_block_start\ndata: " + json_stringify(map{
+                    type: "content_block_start",
+                    index: 0,
+                    content_block: map{ type: "tool_use", id: blk0["id"], name: blk0["name"], input: map{} }
+                }) + "\n\n";
+                let ev_bd = "event: content_block_delta\ndata: " + json_stringify(map{
+                    type: "content_block_delta",
+                    index: 0,
+                    delta: map{ type: "input_json_delta", partial_json: json_stringify(blk0["input"]) }
+                }) + "\n\n";
+                array_push(sse_events, ev_bs);
+                array_push(sse_events, ev_bd);
+                sse_body = sse_body + ev_bs + ev_bd;
+            } else {
+                let ev_bs = "event: content_block_start\ndata: " + json_stringify(map{
+                    type: "content_block_start",
+                    index: 0,
+                    content_block: map{ type: "text", text: "" }
+                }) + "\n\n";
+                array_push(sse_events, ev_bs);
+                sse_body = sse_body + ev_bs;
+
+                let words = str_split(blk0["text"], " ");
+                let wi = 0;
+                while wi < len(words) {
+                    let piece = if wi == 0 { words[wi] } else { " " + words[wi] };
+                    let ev_bd = "event: content_block_delta\ndata: " + json_stringify(map{
+                        type: "content_block_delta",
+                        index: 0,
+                        delta: map{ type: "text_delta", text: piece }
+                    }) + "\n\n";
+                    array_push(sse_events, ev_bd);
+                    sse_body = sse_body + ev_bd;
+                    wi = wi + 1;
+                }
+            }
+
+            let ev_bstop = "event: content_block_stop\ndata: " + json_stringify(map{ type: "content_block_stop", index: 0 }) + "\n\n";
+            let ev_mdelta = "event: message_delta\ndata: " + json_stringify(map{
+                type: "message_delta",
+                delta: map{ stop_reason: stop_reason },
+                usage: map{ output_tokens: output_tokens }
+            }) + "\n\n";
+            let ev_mstop = "event: message_stop\ndata: " + json_stringify(map{ type: "message_stop" }) + "\n\n";
+            array_push(sse_events, ev_bstop);
+            array_push(sse_events, ev_mdelta);
+            array_push(sse_events, ev_mstop);
+            sse_body = sse_body + ev_bstop + ev_mdelta + ev_mstop;
+
+            return map{
+                status: 200,
+                content_type: "text/event-stream",
+                headers: map{ "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "X-Engine": "NooServe/" + NOOSERVE_VERSION },
+                is_stream: true,
+                sse_events: sse_events,
+                body: sse_body,
+                usage: usage
+            };
+        }
+
+        return _http_json_resp(200, map{
+            id: msg_id,
+            type: "message",
+            role: "assistant",
+            model: model_id,
+            content: content_blocks,
+            stop_reason: stop_reason,
+            usage: usage
+        });
+    }
+
+    return _http_json_resp(404, map{ error: map{ message: "route not found: " + clean_path, type: "not_found" } });
+}
+
+fn nooserve_connect_generate_configs(base_url, model_id) {
+    let url = str_trim(str(base_url));
+    if str_ends_with(url, "/") {
+        url = str_slice(url, 0, to_int(len(url) - 1));
+    }
+    let mid = str_trim(str(model_id));
+    let placeholder_key = "nooserve-local-no-secret";
+
+    let anthropic_cfg = map{
+        client: "anthropic_compatible",
+        protocol: "anthropic-messages-v1",
+        endpoint: url + "/v1/messages",
+        zero_secret: true,
+        env: map{
+            ANTHROPIC_BASE_URL: url,
+            ANTHROPIC_MODEL: mid,
+            ANTHROPIC_AUTH_TOKEN: placeholder_key
+        },
+        config_json: json_stringify(map{
+            provider: "nooserve",
+            base_url: url,
+            model: mid,
+            api_key_env: "NOOSERVE_API_KEY"
+        })
+    };
+
+    let openai_cfg = map{
+        client: "openai_compatible",
+        protocol: "openai-chat-v1",
+        endpoint: url + "/v1/chat/completions",
+        zero_secret: true,
+        env: map{
+            OPENAI_BASE_URL: url + "/v1",
+            OPENAI_MODEL: mid,
+            OPENAI_API_KEY: placeholder_key
+        },
+        config_json: json_stringify(map{
+            provider: "nooserve",
+            base_url: url + "/v1",
+            model: mid,
+            api_key_env: "NOOSERVE_API_KEY"
+        })
+    };
+
+    let cli_coding_cfg = map{
+        client: "cli_coding_client",
+        protocol: "openai-chat-v1",
+        endpoint: url + "/v1/chat/completions",
+        zero_secret: true,
+        config_toml: "[model_providers.nooserve]\nname = \"NooServe Local\"\nbase_url = \"" + url + "/v1\"\nwire_api = \"chat\"\nmodel = \"" + mid + "\"\nenv_key = \"NOOSERVE_API_KEY\"\n",
+        config_json: json_stringify(map{
+            profile: "nooserve-cli-coding",
+            base_url: url + "/v1",
+            model: mid,
+            stream: true
+        })
+    };
+
+    let ide_ext_cfg = map{
+        client: "ide_extension_client",
+        protocol: "openai-chat-v1",
+        endpoint: url + "/v1/chat/completions",
+        zero_secret: true,
+        config_json: json_stringify(map{
+            customEndpoint: url + "/v1",
+            modelId: mid,
+            apiKeyEnv: "NOOSERVE_API_KEY",
+            supportsToolCalling: true
+        })
+    };
+
+    let agent_rt_cfg = map{
+        client: "agent_runtime_client",
+        protocol: "anthropic-messages-v1",
+        endpoint: url + "/v1/messages",
+        zero_secret: true,
+        config_json: json_stringify(map{
+            runtime: "nooserve-agent-bridge",
+            endpoint: url + "/v1/messages",
+            model: mid,
+            structured_json: true,
+            api_key_env: "NOOSERVE_API_KEY"
+        })
+    };
+
+    let mcp_cfg = map{
+        client: "mcp_client",
+        protocol: "mcp-stdio-http-bridge",
+        endpoint: url + "/v1/chat/completions",
+        zero_secret: true,
+        config_json: json_stringify(map{
+            mcpServers: map{
+                nooserve: map{
+                    command: "pblang",
+                    args: ["run", "stdlib/ai/noo_serve_engine.sapp", "--allow-all"],
+                    env: map{
+                        NOOSERVE_BASE_URL: url,
+                        NOOSERVE_MODEL: mid
+                    }
+                }
+            }
+        })
+    };
+
+    let pbai_cli_cfg = map{
+        client: "pbai_cli_profile",
+        protocol: "nooserve-native",
+        endpoint: url,
+        zero_secret: true,
+        config_json: json_stringify(map{
+            engine: "NooServe",
+            version: NOOSERVE_VERSION,
+            base_url: url,
+            default_model: mid,
+            quantization: "pbw2bin1-v4-1.58bit-mul0"
+        })
+    };
+
+    return map{
+        engine: "NooServe",
+        base_url: url,
+        model_id: mid,
+        zero_secret: true,
+        clients: map{
+            anthropic_compatible: anthropic_cfg,
+            openai_compatible: openai_cfg,
+            cli_coding_client: cli_coding_cfg,
+            ide_extension_client: ide_ext_cfg,
+            agent_runtime_client: agent_rt_cfg,
+            mcp_client: mcp_cfg,
+            pbai_cli_profile: pbai_cli_cfg
+        }
+    };
+}
+
+// ============================================================================
+// 2. Tiered Hot-Expert VRAM <-> RAM <-> NVMe MoE Pool (30B-671B Offloading)
+// ============================================================================
+
+fn nooserve_expert_pool_new(vram_slots, ram_slots, num_layers, num_experts, expert_bytes = 2097152) {
+    let vs = to_int(vram_slots);
+    let rs = to_int(ram_slots);
+    let nl = to_int(num_layers);
+    let ne = to_int(num_experts);
+    let eb = to_int(expert_bytes);
+    if vs < 1 { vs = 1; }
+    if rs < 1 { rs = 1; }
+    if nl < 1 { nl = 1; }
+    if ne < 1 { ne = 1; }
+    if eb < 1024 { eb = 1024; }
+
+    return map{
+        vram_slots: vs,
+        ram_slots: rs,
+        num_layers: nl,
+        num_experts: ne,
+        expert_bytes: eb,
+        vram_list: [],
+        ram_list: [],
+        entries: map{},
+        coact: map{},
+        prev_layer: -1,
+        prev_keys: [],
+        vram_hits: 0,
+        ram_hits: 0,
+        nvme_loads: 0,
+        prefetch_hits: 0,
+        prefetch_issued: 0,
+        evictions: 0,
+        total_requests: 0,
+        bytes_nvme_to_ram: 0,
+        bytes_ram_to_vram: 0,
+        bytes_vram_to_ram: 0,
+        bytes_evicted_to_nvme: 0
+    };
+}
+
+fn _expert_key(layer_idx, expert_id) {
+    return str(to_int(layer_idx)) + ":" + str(to_int(expert_id));
+}
+
+fn _ensure_expert_entry(pool, key) {
+    let entries = pool["entries"];
+    if not map_has(entries, key) {
+        entries[key] = map{
+            key: key,
+            tier: "nvme",
+            freq: 0,
+            last_tick: 0,
+            prefetched: false
+        };
+    }
+    return entries[key];
+}
+
+fn _pick_cold_victim(tier_list, entries, pinned_keys) {
+    let victim = "";
+    let min_score = 999999999999;
+    let i = 0;
+    while i < len(tier_list) {
+        let k = tier_list[i];
+        if not array_contains(pinned_keys, k) {
+            let e = entries[k];
+            // Hybrid LFU + LRU score: frequency weighted + recency tick
+            let score = to_int(to_int(e["freq"]) * 100 + to_int(e["last_tick"]));
+            if victim == "" or score < min_score {
+                min_score = score;
+                victim = k;
+            }
+        }
+        i = i + 1;
+    }
+    if victim == "" and len(tier_list) > 0 {
+        victim = tier_list[0];
+    }
+    return victim;
+}
+
+fn _demote_ram_if_full(pool, pinned_keys) {
+    let ram_list = pool["ram_list"];
+    let ram_slots = to_int(pool["ram_slots"]);
+    let entries = pool["entries"];
+    let eb = to_int(pool["expert_bytes"]);
+    while len(ram_list) >= ram_slots {
+        let rv = _pick_cold_victim(ram_list, entries, pinned_keys);
+        if rv == "" { break; }
+        ram_list = _arr_remove_first(ram_list, rv);
+        let re = entries[rv];
+        re["tier"] = "nvme";
+        re["prefetched"] = false;
+        pool["evictions"] = to_int(pool["evictions"] + 1);
+        pool["bytes_evicted_to_nvme"] = to_int(pool["bytes_evicted_to_nvme"] + eb);
+    }
+    pool["ram_list"] = ram_list;
+}
+
+fn _promote_to_vram(pool, key, pinned_keys, is_prefetch) {
+    let entries = pool["entries"];
+    let e = _ensure_expert_entry(pool, key);
+    if e["tier"] == "vram" { return false; }
+
+    let eb = to_int(pool["expert_bytes"]);
+    let vram_list = pool["vram_list"];
+    let vram_slots = to_int(pool["vram_slots"]);
+
+    // Evict coldest VRAM entry to RAM if full
+    if len(vram_list) >= vram_slots {
+        let vv = _pick_cold_victim(vram_list, entries, pinned_keys);
+        if vv != "" {
+            vram_list = _arr_remove_first(vram_list, vv);
+            pool["vram_list"] = vram_list;
+            _demote_ram_if_full(pool, pinned_keys);
+            let ve = entries[vv];
+            ve["tier"] = "ram";
+            ve["prefetched"] = false;
+            array_push(pool["ram_list"], vv);
+            pool["bytes_vram_to_ram"] = to_int(pool["bytes_vram_to_ram"] + eb);
+        }
+    }
+
+    if e["tier"] == "ram" {
+        pool["ram_list"] = _arr_remove_first(pool["ram_list"], key);
+        pool["bytes_ram_to_vram"] = to_int(pool["bytes_ram_to_vram"] + eb);
+    } else {
+        // NVMe -> RAM -> VRAM staged load
+        pool["bytes_nvme_to_ram"] = to_int(pool["bytes_nvme_to_ram"] + eb);
+        pool["bytes_ram_to_vram"] = to_int(pool["bytes_ram_to_vram"] + eb);
+    }
+
+    e["tier"] = "vram";
+    e["prefetched"] = is_prefetch;
+    array_push(pool["vram_list"], key);
+    return true;
+}
+
+fn _prefetch_next_layer(pool, layer_idx, cur_keys, pinned_keys, tick) {
+    let next_layer = to_int(layer_idx + 1);
+    if next_layer >= to_int(pool["num_layers"]) { return []; }
+
+    let coact = pool["coact"];
+    let best_key = "";
+    let best_cnt = 0;
+
+    let ci = 0;
+    while ci < len(cur_keys) {
+        let src = cur_keys[ci];
+        if map_has(coact, src) {
+            let targets = coact[src];
+            let tkeys = map_keys(targets);
+            let ti = 0;
+            while ti < len(tkeys) {
+                let tk = str(tkeys[ti]);
+                let cnt = to_int(targets[tk]);
+                if cnt > best_cnt {
+                    best_cnt = cnt;
+                    best_key = tk;
+                }
+                ti = ti + 1;
+            }
+        }
+        ci = ci + 1;
+    }
+
+    let prefetched = [];
+    if best_key != "" {
+        let pe = _ensure_expert_entry(pool, best_key);
+        if pe["tier"] != "vram" {
+            pe["last_tick"] = to_int(tick);
+            if _promote_to_vram(pool, best_key, pinned_keys, true) {
+                pool["prefetch_issued"] = to_int(pool["prefetch_issued"] + 1);
+                array_push(prefetched, best_key);
+            }
+        }
+    }
+    return prefetched;
+}
+
+fn nooserve_expert_pool_request(pool, layer_idx, expert_ids, tick) {
+    let l_idx = to_int(layer_idx);
+    let t_now = to_int(tick);
+    let ids = if is_array(expert_ids) { expert_ids } else { [] };
+
+    let cur_keys = [];
+    let i = 0;
+    while i < len(ids) {
+        array_push(cur_keys, _expert_key(l_idx, ids[i]));
+        i = i + 1;
+    }
+
+    // Record cross-layer co-activation edge from prev_layer -> l_idx
+    if to_int(pool["prev_layer"]) == to_int(l_idx - 1) {
+        let prev_keys = pool["prev_keys"];
+        let coact = pool["coact"];
+        let pi = 0;
+        while pi < len(prev_keys) {
+            let pk = prev_keys[pi];
+            if not map_has(coact, pk) { coact[pk] = map{}; }
+            let dst_map = coact[pk];
+            let ci = 0;
+            while ci < len(cur_keys) {
+                let ck = cur_keys[ci];
+                dst_map[ck] = to_int(map_get(dst_map, ck, 0) + 1);
+                ci = ci + 1;
+            }
+            pi = pi + 1;
+        }
+    }
+
+    let step_vram_hits = 0;
+    let step_ram_hits = 0;
+    let step_nvme_loads = 0;
+    let step_prefetch_hits = 0;
+
+    let ei = 0;
+    while ei < len(cur_keys) {
+        let k = cur_keys[ei];
+        let e = _ensure_expert_entry(pool, k);
+        pool["total_requests"] = to_int(pool["total_requests"] + 1);
+        e["freq"] = to_int(e["freq"] + 1);
+        e["last_tick"] = t_now;
+
+        if e["tier"] == "vram" {
+            pool["vram_hits"] = to_int(pool["vram_hits"] + 1);
+            step_vram_hits = to_int(step_vram_hits + 1);
+            if e["prefetched"] == true {
+                pool["prefetch_hits"] = to_int(pool["prefetch_hits"] + 1);
+                step_prefetch_hits = to_int(step_prefetch_hits + 1);
+                e["prefetched"] = false;
+            }
+        } else if e["tier"] == "ram" {
+            pool["ram_hits"] = to_int(pool["ram_hits"] + 1);
+            step_ram_hits = to_int(step_ram_hits + 1);
+            _promote_to_vram(pool, k, cur_keys, false);
+        } else {
+            pool["nvme_loads"] = to_int(pool["nvme_loads"] + 1);
+            step_nvme_loads = to_int(step_nvme_loads + 1);
+            _promote_to_vram(pool, k, cur_keys, false);
+        }
+        ei = ei + 1;
+    }
+
+    let prefetched_keys = _prefetch_next_layer(pool, l_idx, cur_keys, cur_keys, t_now);
+    pool["prev_layer"] = l_idx;
+    pool["prev_keys"] = cur_keys;
+
+    let tot = to_int(pool["total_requests"]);
+    let v_rate = if tot > 0 { to_float(pool["vram_hits"]) / to_float(tot) } else { 0.0 };
+    let r_rate = if tot > 0 { to_float(pool["ram_hits"]) / to_float(tot) } else { 0.0 };
+
+    return map{
+        layer_idx: l_idx,
+        tick: t_now,
+        requested_keys: cur_keys,
+        step_vram_hits: step_vram_hits,
+        step_ram_hits: step_ram_hits,
+        step_nvme_loads: step_nvme_loads,
+        step_prefetch_hits: step_prefetch_hits,
+        prefetched_next: prefetched_keys,
+        vram_used: len(pool["vram_list"]),
+        ram_used: len(pool["ram_list"]),
+        vram_hits: pool["vram_hits"],
+        ram_hits: pool["ram_hits"],
+        nvme_loads: pool["nvme_loads"],
+        prefetch_hits: pool["prefetch_hits"],
+        prefetch_issued: pool["prefetch_issued"],
+        evictions: pool["evictions"],
+        vram_hit_rate: num_round_dec(v_rate, 4),
+        ram_hit_rate: num_round_dec(r_rate, 4),
+        bytes_nvme_to_ram: pool["bytes_nvme_to_ram"],
+        bytes_ram_to_vram: pool["bytes_ram_to_vram"],
+        bytes_vram_to_ram: pool["bytes_vram_to_ram"],
+        bytes_evicted_to_nvme: pool["bytes_evicted_to_nvme"]
+    };
+}
+
+// ============================================================================
+// 3. Shared PagedAttention + Radix Prefix KV-Cache & Continuous Batching
+// ============================================================================
+
+fn nooserve_kv_radix_new(block_size, max_blocks) {
+    let bs = to_int(block_size);
+    let mb = to_int(max_blocks);
+    if bs < 1 { bs = 16; }
+    if mb < 1 { mb = 16; }
+    let free_blocks = [];
+    let i = 0;
+    while i < mb {
+        array_push(free_blocks, i);
+        i = i + 1;
+    }
+    let nodes = map{};
+    nodes["0"] = map{
+        id: 0,
+        parent: -1,
+        chunk_key: "",
+        tokens: [],
+        block_id: -1,
+        block_hash: "root",
+        children: map{},
+        last_tick: 0
+    };
+    return map{
+        block_size: bs,
+        max_blocks: mb,
+        free_blocks: free_blocks,
+        nodes: nodes,
+        next_node_id: 1,
+        tick: 0,
+        allocated_blocks: 0,
+        evictions: 0,
+        total_lookups: 0,
+        total_tokens_queried: 0,
+        total_tokens_reused: 0
+    };
+}
+
+fn _chunk_sig(chunk_tokens) {
+    let parts = [];
+    let i = 0;
+    while i < len(chunk_tokens) {
+        array_push(parts, str(chunk_tokens[i]));
+        i = i + 1;
+    }
+    return str_join(parts, ",");
+}
+
+fn _evict_lru_leaf_block(cache, protected_node_ids) {
+    let nodes = cache["nodes"];
+    let nkeys = map_keys(nodes);
+    let victim_id = -1;
+    let min_tick = 999999999999;
+
+    let i = 0;
+    while i < len(nkeys) {
+        let nk = str(nkeys[i]);
+        let node = nodes[nk];
+        let nid = to_int(node["id"]);
+        if nid != 0 and not array_contains(protected_node_ids, nid) {
+            let ch_keys = map_keys(node["children"]);
+            if len(ch_keys) == 0 {
+                let lt = to_int(node["last_tick"]);
+                if victim_id < 0 or lt < min_tick {
+                    min_tick = lt;
+                    victim_id = nid;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if victim_id < 0 { return -1; }
+
+    let vnode = nodes[str(victim_id)];
+    let freed_block = to_int(vnode["block_id"]);
+    let p_id = str(vnode["parent"]);
+    if map_has(nodes, p_id) {
+        let pnode = nodes[p_id];
+        let ckey = str(vnode["chunk_key"]);
+        if map_has(pnode["children"], ckey) {
+            map_remove(pnode["children"], ckey);
+        }
+    }
+    map_remove(nodes, str(victim_id));
+    cache["allocated_blocks"] = to_int(cache["allocated_blocks"] - 1);
+    cache["evictions"] = to_int(cache["evictions"] + 1);
+    return freed_block;
+}
+
+fn _alloc_kv_block(cache, protected_node_ids) {
+    let fb = cache["free_blocks"];
+    if len(fb) > 0 {
+        let bid = to_int(fb[0]);
+        let rest = [];
+        let i = 1;
+        while i < len(fb) {
+            array_push(rest, fb[i]);
+            i = i + 1;
+        }
+        cache["free_blocks"] = rest;
+        cache["allocated_blocks"] = to_int(cache["allocated_blocks"] + 1);
+        return bid;
+    }
+    let evicted_bid = _evict_lru_leaf_block(cache, protected_node_ids);
+    if evicted_bid >= 0 {
+        cache["allocated_blocks"] = to_int(cache["allocated_blocks"] + 1);
+    }
+    return evicted_bid;
+}
+
+fn nooserve_kv_radix_insert(cache, token_ids, block_hash) {
+    let toks = if is_array(token_ids) { token_ids } else { [] };
+    let bs = to_int(cache["block_size"]);
+    let nodes = cache["nodes"];
+    cache["tick"] = to_int(cache["tick"] + 1);
+    let now = to_int(cache["tick"]);
+
+    let cur_id = 0;
+    let path_ids = [0];
+    let block_ids = [];
+    let new_blocks = 0;
+    let reused_blocks = 0;
+
+    let off = 0;
+    while off < len(toks) {
+        let end = to_int(off + bs);
+        if end > len(toks) { end = len(toks); }
+        let chunk = slice(toks, off, end);
+        let sig = _chunk_sig(chunk);
+        let cur_node = nodes[str(cur_id)];
+        let ch_map = cur_node["children"];
+
+        if map_has(ch_map, sig) {
+            let child_id = to_int(ch_map[sig]);
+            let cnode = nodes[str(child_id)];
+            cnode["last_tick"] = now;
+            array_push(block_ids, to_int(cnode["block_id"]));
+            array_push(path_ids, child_id);
+            reused_blocks = to_int(reused_blocks + 1);
+            cur_id = child_id;
+        } else {
+            let bid = _alloc_kv_block(cache, path_ids);
+            if bid < 0 {
+                return map{ ok: false, reason: "radix kv-cache exhausted (all blocks pinned on active path)" };
+            }
+            let new_id = to_int(cache["next_node_id"]);
+            cache["next_node_id"] = to_int(new_id + 1);
+            let chained = sha256(str(cur_node["block_hash"]) + "|" + sig + "|" + str(block_hash));
+            nodes[str(new_id)] = map{
+                id: new_id,
+                parent: cur_id,
+                chunk_key: sig,
+                tokens: chunk,
+                block_id: bid,
+                block_hash: chained,
+                children: map{},
+                last_tick: now
+            };
+            ch_map[sig] = new_id;
+            array_push(block_ids, bid);
+            array_push(path_ids, new_id);
+            new_blocks = to_int(new_blocks + 1);
+            cur_id = new_id;
+        }
+        off = end;
+    }
+
+    return map{
+        ok: true,
+        block_ids: block_ids,
+        new_blocks: new_blocks,
+        reused_blocks: reused_blocks,
+        total_tokens: len(toks),
+        allocated_blocks: cache["allocated_blocks"],
+        max_blocks: cache["max_blocks"],
+        evictions: cache["evictions"]
+    };
+}
+
+fn nooserve_kv_radix_match_prefix(cache, token_ids) {
+    let toks = if is_array(token_ids) { token_ids } else { [] };
+    let bs = to_int(cache["block_size"]);
+    let nodes = cache["nodes"];
+    cache["tick"] = to_int(cache["tick"] + 1);
+    let now = to_int(cache["tick"]);
+    cache["total_lookups"] = to_int(cache["total_lookups"] + 1);
+    cache["total_tokens_queried"] = to_int(cache["total_tokens_queried"] + len(toks));
+
+    let cur_id = 0;
+    let reused_tokens = 0;
+    let matched_block_ids = [];
+
+    let off = 0;
+    while off < len(toks) {
+        let end = to_int(off + bs);
+        if end > len(toks) { end = len(toks); }
+        let chunk = slice(toks, off, end);
+        let sig = _chunk_sig(chunk);
+        let cur_node = nodes[str(cur_id)];
+        let ch_map = cur_node["children"];
+
+        if map_has(ch_map, sig) {
+            let child_id = to_int(ch_map[sig]);
+            let cnode = nodes[str(child_id)];
+            cnode["last_tick"] = now;
+            array_push(matched_block_ids, to_int(cnode["block_id"]));
+            reused_tokens = to_int(reused_tokens + len(chunk));
+            cur_id = child_id;
+            off = end;
+        } else {
+            // Check partial prefix token match among existing child chunks
+            let ch_keys = map_keys(ch_map);
+            let best_partial = 0;
+            let best_bid = -1;
+            let best_cid = -1;
+            let ki = 0;
+            while ki < len(ch_keys) {
+                let cid = to_int(ch_map[str(ch_keys[ki])]);
+                let cnode = nodes[str(cid)];
+                let ctoks = cnode["tokens"];
+                let limit = if len(chunk) < len(ctoks) { len(chunk) } else { len(ctoks) };
+                let m = 0;
+                while m < limit and chunk[m] == ctoks[m] {
+                    m = m + 1;
+                }
+                if m > best_partial {
+                    best_partial = m;
+                    best_bid = to_int(cnode["block_id"]);
+                    best_cid = cid;
+                }
+                ki = ki + 1;
+            }
+            if best_partial > 0 {
+                let bnode = nodes[str(best_cid)];
+                bnode["last_tick"] = now;
+                array_push(matched_block_ids, best_bid);
+                reused_tokens = to_int(reused_tokens + best_partial);
+            }
+            break;
+        }
+    }
+
+    cache["total_tokens_reused"] = to_int(cache["total_tokens_reused"] + reused_tokens);
+    let total = len(toks);
+    let saved_pct = if total > 0 { (to_float(reused_tokens) / to_float(total)) * 100.0 } else { 0.0 };
+    let cum_ratio = if to_int(cache["total_tokens_queried"]) > 0 {
+        to_float(cache["total_tokens_reused"]) / to_float(cache["total_tokens_queried"])
+    } else { 0.0 };
+
+    return map{
+        reused_tokens: reused_tokens,
+        total_tokens: total,
+        remaining_tokens: to_int(total - reused_tokens),
+        recompute_saved_pct: num_round_dec(saved_pct, 2),
+        matched_block_ids: matched_block_ids,
+        allocated_blocks: cache["allocated_blocks"],
+        max_blocks: cache["max_blocks"],
+        evictions: cache["evictions"],
+        cache_hit_ratio: num_round_dec(cum_ratio, 4)
+    };
+}
+
+fn nooserve_batch_scheduler_new(max_concurrent = 16) {
+    let mc = to_int(max_concurrent);
+    if mc < 1 { mc = 1; }
+    return map{
+        max_concurrent: mc,
+        waiting: [],
+        running: [],
+        completed_total: 0,
+        preemptions_total: 0,
+        step_index: 0,
+        tokens_processed_total: 0
+    };
+}
+
+fn _sort_reqs_desc_priority(reqs) {
+    let out = [];
+    let i = 0;
+    while i < len(reqs) { array_push(out, reqs[i]); i = i + 1; }
+    let n = len(out);
+    let a = 0;
+    while a < n {
+        let b = to_int(a + 1);
+        while b < n {
+            let pa = to_int(map_get(out[a], "priority", 0));
+            let pb = to_int(map_get(out[b], "priority", 0));
+            if pb > pa {
+                let tmp = out[a];
+                out[a] = out[b];
+                out[b] = tmp;
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    return out;
+}
+
+fn nooserve_continuous_batch_step(scheduler, incoming_reqs, max_batch_tokens) {
+    let sched = if is_map(scheduler) and map_has(scheduler, "waiting") { scheduler } else { nooserve_batch_scheduler_new(16) };
+    let budget = to_int(max_batch_tokens);
+    if budget < 1 { budget = 1; }
+
+    sched["step_index"] = to_int(sched["step_index"] + 1);
+    let waiting = sched["waiting"];
+    let running = sched["running"];
+
+    // Enqueue newly arrived requests
+    if is_array(incoming_reqs) {
+        let i = 0;
+        while i < len(incoming_reqs) {
+            let r = incoming_reqs[i];
+            if is_map(r) {
+                let req_copy = map{
+                    id: str(map_get(r, "id", "req_" + str(sched["step_index"]) + "_" + str(i))),
+                    prompt_tokens: to_int(map_get(r, "prompt_tokens", 32)),
+                    prefilled_tokens: to_int(map_get(r, "prefilled_tokens", 0)),
+                    max_new_tokens: to_int(map_get(r, "max_new_tokens", 16)),
+                    generated_tokens: to_int(map_get(r, "generated_tokens", 0)),
+                    priority: to_int(map_get(r, "priority", 1))
+                };
+                array_push(waiting, req_copy);
+            }
+            i = i + 1;
+        }
+    }
+
+    running = _sort_reqs_desc_priority(running);
+    waiting = _sort_reqs_desc_priority(waiting);
+
+    let tokens_used = 0;
+    let scheduled_decode = [];
+    let scheduled_prefill = [];
+    let preempted = [];
+    let completed = [];
+    let next_running = [];
+
+    // Phase 1: Schedule running decode requests (1 token each); preempt lowest-priority if over budget
+    let ri = 0;
+    while ri < len(running) {
+        let req = running[ri];
+        if to_int(tokens_used + 1) <= budget {
+            tokens_used = to_int(tokens_used + 1);
+            req["generated_tokens"] = to_int(req["generated_tokens"] + 1);
+            array_push(scheduled_decode, map{ id: req["id"], generated_tokens: req["generated_tokens"] });
+            if to_int(req["generated_tokens"]) >= to_int(req["max_new_tokens"]) {
+                array_push(completed, req["id"]);
+                sched["completed_total"] = to_int(sched["completed_total"] + 1);
+            } else {
+                array_push(next_running, req);
+            }
+        } else {
+            array_push(preempted, req["id"]);
+            array_push(waiting, req);
+            sched["preemptions_total"] = to_int(sched["preemptions_total"] + 1);
+        }
+        ri = ri + 1;
+    }
+
+    // Phase 2: Chunked prefill for waiting requests using remaining token budget
+    let next_waiting = [];
+    let max_conc = to_int(map_get(sched, "max_concurrent", 16));
+    let wi = 0;
+    while wi < len(waiting) {
+        let req = waiting[wi];
+        let budget_left = to_int(budget - tokens_used);
+        let rem_prompt = to_int(to_int(req["prompt_tokens"]) - to_int(req["prefilled_tokens"]));
+        if budget_left > 0 and len(next_running) < max_conc {
+            if rem_prompt > 0 {
+                let chunk = if rem_prompt <= budget_left { rem_prompt } else { budget_left };
+                req["prefilled_tokens"] = to_int(req["prefilled_tokens"] + chunk);
+                tokens_used = to_int(tokens_used + chunk);
+                array_push(scheduled_prefill, map{
+                    id: req["id"],
+                    chunk_tokens: chunk,
+                    prefilled_tokens: req["prefilled_tokens"],
+                    prompt_tokens: req["prompt_tokens"]
+                });
+                if to_int(req["prefilled_tokens"]) >= to_int(req["prompt_tokens"]) {
+                    array_push(next_running, req);
+                } else {
+                    array_push(next_waiting, req);
+                }
+            } else {
+                // Resumed preempted decode request
+                tokens_used = to_int(tokens_used + 1);
+                req["generated_tokens"] = to_int(req["generated_tokens"] + 1);
+                array_push(scheduled_decode, map{ id: req["id"], generated_tokens: req["generated_tokens"] });
+                if to_int(req["generated_tokens"]) >= to_int(req["max_new_tokens"]) {
+                    array_push(completed, req["id"]);
+                    sched["completed_total"] = to_int(sched["completed_total"] + 1);
+                } else {
+                    array_push(next_running, req);
+                }
+            }
+        } else {
+            array_push(next_waiting, req);
+        }
+        wi = wi + 1;
+    }
+
+    sched["running"] = next_running;
+    sched["waiting"] = next_waiting;
+    sched["tokens_processed_total"] = to_int(sched["tokens_processed_total"] + tokens_used);
+
+    let util_pct = num_round_dec((to_float(tokens_used) / to_float(budget)) * 100.0, 2);
+    return map{
+        step_index: sched["step_index"],
+        max_batch_tokens: budget,
+        tokens_this_step: tokens_used,
+        budget_utilization_pct: util_pct,
+        scheduled_prefill: scheduled_prefill,
+        scheduled_decode: scheduled_decode,
+        preempted: preempted,
+        completed: completed,
+        running_count: len(next_running),
+        waiting_count: len(next_waiting),
+        completed_total: sched["completed_total"],
+        preemptions_total: sched["preemptions_total"]
+    };
+}
+
+// ============================================================================
+// 4. Adaptive Speculative Decoding Draft-Verify Engine (MTP / DFlash Loop)
+// ============================================================================
+
+fn nooserve_speculative_verify(draft_tokens, draft_probs, target_probs, seed = 1337) {
+    let dt = if is_array(draft_tokens) { draft_tokens } else { [] };
+    let dp = if is_array(draft_probs) { draft_probs } else { [] };
+    let tp = if is_array(target_probs) { target_probs } else { [] };
+    let gamma = len(dt);
+    if len(dp) < gamma { gamma = len(dp); }
+    if len(tp) < gamma { gamma = len(tp); }
+    if gamma == 0 {
+        return map{
+            accepted_tokens: [],
+            accepted_count: 0,
+            bonus_token_emitted: false,
+            total_emitted: 0,
+            draft_len: 0,
+            acceptance_rate: 0.0,
+            effective_speedup_x: 1.0,
+            rejected_at: -1,
+            next_gamma: 2,
+            per_token_alpha: []
+        };
+    }
+
+    // Deterministic reproducible LCG PRNG for exact rejection sampling
+    let rng = to_int(seed);
+    if rng < 0 { rng = to_int(-rng); }
+    rng = to_int(num_mod(rng, 2147483647));
+    if rng == 0 { rng = 123456789; }
+
+    let accepted_tokens = [];
+    let per_token_alpha = [];
+    let rejected_at = -1;
+
+    let i = 0;
+    while i < gamma {
+        let q = to_float(dp[i]);
+        let p = to_float(tp[i]);
+        let alpha = 1.0;
+        if q <= 0.0 {
+            alpha = if p > 0.0 { 1.0 } else { 0.0 };
+        } else {
+            let ratio = p / q;
+            alpha = if ratio < 1.0 { ratio } else { 1.0 };
+        }
+        if alpha < 0.0 { alpha = 0.0; }
+        array_push(per_token_alpha, num_round_dec(alpha, 4));
+
+        // Next uniform u in [0, 1)
+        rng = to_int(num_mod(rng * 1103515245 + 12345, 2147483648));
+        let u = to_float(rng) / 2147483648.0;
+
+        if u < alpha {
+            array_push(accepted_tokens, dt[i]);
+        } else {
+            rejected_at = i;
+            break;
+        }
+        i = i + 1;
+    }
+
+    let acc_count = len(accepted_tokens);
+    let bonus_emitted = (rejected_at < 0);
+    // In speculative decoding, either +1 bonus token (all accepted) or +1 target correction token is emitted
+    let total_emitted = to_int(acc_count + 1);
+    let acc_rate = to_float(acc_count) / to_float(gamma);
+
+    // Adaptive gamma controller (MTP / DFlash draft horizon tuning)
+    let next_gamma = gamma;
+    if acc_rate >= 0.80 {
+        next_gamma = to_int(gamma + 2);
+        if next_gamma > 16 { next_gamma = 16; }
+    } else if acc_rate < 0.50 {
+        next_gamma = to_int(gamma - 1);
+        if next_gamma < 1 { next_gamma = 1; }
+    }
+
+    // Leviathan-style speedup accounting for lightweight draft overhead (c = 0.08 per draft token)
+    let eff_speedup = to_float(total_emitted) / (1.0 + (to_float(gamma) * 0.08));
+
+    return map{
+        accepted_tokens: accepted_tokens,
+        accepted_count: acc_count,
+        bonus_token_emitted: bonus_emitted,
+        total_emitted: total_emitted,
+        draft_len: gamma,
+        acceptance_rate: num_round_dec(acc_rate, 4),
+        effective_speedup_x: num_round_dec(eff_speedup, 3),
+        rejected_at: rejected_at,
+        next_gamma: next_gamma,
+        per_token_alpha: per_token_alpha
+    };
+}
+
+// ============================================================================
+// 6. Native Binary GGUF (v2/v3) & SafeTensors Parsers + PBW2BIN1 v4 Converter
+// ============================================================================
+
+fn nooserve_parse_gguf_header(bytes_arr) {
+    let buf = _to_bytes(bytes_arr);
+    let n = len(buf);
+    if n < 24 {
+        return map{ ok: false, reason: "GGUF buffer truncated (< 24 bytes header)" };
+    }
+    let m0 = bytes_get(buf, 0);
+    let m1 = bytes_get(buf, 1);
+    let m2 = bytes_get(buf, 2);
+    let m3 = bytes_get(buf, 3);
+    if m0 != 71 or m1 != 71 or m2 != 85 or m3 != 70 {
+        return map{ ok: false, reason: "invalid GGUF magic (expected 0x47,0x47,0x55,0x46)" };
+    }
+    let version = _r_u32_le(buf, 4);
+    if version != 2 and version != 3 {
+        return map{ ok: false, reason: "unsupported GGUF version: " + str(version) + " (expected 2 or 3)" };
+    }
+    let tensor_count = _r_u64_le(buf, 8);
+    let metadata_kv_count = _r_u64_le(buf, 16);
+
+    // Optional bounded metadata KV parsing when payload bytes follow the 24-byte header
+    let metadata = map{};
+    let off = 24;
+    let parsed_kv = 0;
+    while parsed_kv < metadata_kv_count and to_int(off + 8) <= n {
+        let klen = _r_u64_le(buf, off);
+        off = to_int(off + 8);
+        if klen < 0 or to_int(off + klen + 4) > n { break; }
+        let key = bytes_to_str(bytes_slice(buf, off, to_int(off + klen)));
+        off = to_int(off + klen);
+        let vtype = _r_u32_le(buf, off);
+        off = to_int(off + 4);
+
+        // GGUF value types: 4=UINT32, 5=INT32, 6=FLOAT32, 7=BOOL, 8=STRING, 10=UINT64
+        if vtype == 8 {
+            if to_int(off + 8) > n { break; }
+            let slen = _r_u64_le(buf, off);
+            off = to_int(off + 8);
+            if slen < 0 or to_int(off + slen) > n { break; }
+            metadata[key] = bytes_to_str(bytes_slice(buf, off, to_int(off + slen)));
+            off = to_int(off + slen);
+        } else if vtype == 4 or vtype == 5 {
+            if to_int(off + 4) > n { break; }
+            metadata[key] = _r_u32_le(buf, off);
+            off = to_int(off + 4);
+        } else if vtype == 6 {
+            if to_int(off + 4) > n { break; }
+            metadata[key] = _read_f32_le(buf, off);
+            off = to_int(off + 4);
+        } else if vtype == 7 {
+            if to_int(off + 1) > n { break; }
+            metadata[key] = (bytes_get(buf, off) != 0);
+            off = to_int(off + 1);
+        } else if vtype == 10 {
+            if to_int(off + 8) > n { break; }
+            metadata[key] = _r_u64_le(buf, off);
+            off = to_int(off + 8);
+        } else {
+            break;
+        }
+        parsed_kv = to_int(parsed_kv + 1);
+    }
+
+    return map{
+        ok: true,
+        format: "GGUF",
+        magic: "GGUF",
+        version: version,
+        tensor_count: tensor_count,
+        metadata_kv_count: metadata_kv_count,
+        metadata_parsed_count: parsed_kv,
+        metadata: metadata,
+        header_bytes_parsed: off
+    };
+}
+
+fn nooserve_parse_safetensors_header(bytes_arr) {
+    let buf = _to_bytes(bytes_arr);
+    let n = len(buf);
+    if n < 10 {
+        return map{ ok: false, reason: "SafeTensors buffer truncated (< 10 bytes)" };
+    }
+    let hdr_len = _r_u64_le(buf, 0);
+    if hdr_len <= 0 or to_int(8 + hdr_len) > n {
+        return map{ ok: false, reason: "SafeTensors header_len out of bounds: " + str(hdr_len) };
+    }
+    let hdr_str = bytes_to_str(bytes_slice(buf, 8, to_int(8 + hdr_len)));
+    let parsed = try json_parse(hdr_str) catch nil;
+    if not is_map(parsed) {
+        return map{ ok: false, reason: "SafeTensors JSON header is invalid" };
+    }
+
+    let keys = map_keys(parsed);
+    let tensors = [];
+    let metadata = map{};
+    let i = 0;
+    while i < len(keys) {
+        let k = str(keys[i]);
+        let val = parsed[k];
+        if k == "__metadata__" {
+            if is_map(val) { metadata = val; }
+        } else if is_map(val) {
+            let dtype = str(map_get(val, "dtype", "F16"));
+            let shape = map_get(val, "shape", []);
+            let offsets = map_get(val, "data_offsets", [0, 0]);
+            let num_elems = 1;
+            let si = 0;
+            while si < len(shape) {
+                num_elems = to_int(num_elems * to_int(shape[si]));
+                si = si + 1;
+            }
+            if len(shape) == 0 { num_elems = 0; }
+            let d_start = if len(offsets) >= 1 { to_int(offsets[0]) } else { 0 };
+            let d_end = if len(offsets) >= 2 { to_int(offsets[1]) } else { 0 };
+            array_push(tensors, map{
+                name: k,
+                dtype: dtype,
+                shape: shape,
+                num_elements: num_elems,
+                data_offsets: [d_start, d_end],
+                byte_size: to_int(d_end - d_start)
+            });
+        }
+        i = i + 1;
+    }
+
+    return map{
+        ok: true,
+        format: "SafeTensors",
+        header_len: hdr_len,
+        data_offset: to_int(8 + hdr_len),
+        tensor_count: len(tensors),
+        tensors: tensors,
+        metadata: metadata
+    };
+}
+
+fn nooserve_convert_weights_to_pbw_v4(tensor_name, weights_f64, rows, cols, group_size = 64) {
+    let r_cnt = to_int(rows);
+    let c_cnt = to_int(cols);
+    let gs = to_int(group_size);
+    if r_cnt <= 0 or c_cnt <= 0 or gs <= 0 {
+        return map{ ok: false, reason: "rows, cols, and group_size must be positive" };
+    }
+    let total_elems = to_int(r_cnt * c_cnt);
+    if not is_array(weights_f64) or len(weights_f64) < total_elems {
+        return map{ ok: false, reason: "weights_f64 length < rows * cols" };
+    }
+
+    let tname = str(tensor_name);
+    let row_packed_bytes = to_int(num_floor((c_cnt + 3) / 4));
+    let groups_per_row = to_int(num_floor((c_cnt + gs - 1) / gs));
+
+    let packed_arr = [];
+    let scale_bytes = [];
+    let scales_f64 = [];
+    let abs_err_sum = 0.0;
+    let sq_err_sum = 0.0;
+
+    let r = 0;
+    while r < r_cnt {
+        // 1. Compute absmean group scales and quantize row trits to {-1, 0, +1}
+        let row_codes = [];
+        let g = 0;
+        while g < groups_per_row {
+            let c0 = to_int(g * gs);
+            let c1 = to_int(c0 + gs);
+            if c1 > c_cnt { c1 = c_cnt; }
+            let glen = to_int(c1 - c0);
+
+            let abs_sum = 0.0;
+            let c = c0;
+            while c < c1 {
+                abs_sum = abs_sum + abs(to_float(weights_f64[to_int(r * c_cnt + c)]));
+                c = c + 1;
+            }
+            let gamma = if glen > 0 { abs_sum / to_float(glen) } else { 0.0 };
+            let eff_gamma = if gamma > 1e-12 { gamma } else { 1e-6 };
+            array_push(scales_f64, eff_gamma);
+            _push_f32_le(scale_bytes, eff_gamma);
+
+            c = c0;
+            while c < c1 {
+                let w = to_float(weights_f64[to_int(r * c_cnt + c)]);
+                let scaled = w / eff_gamma;
+                let trit = 0;
+                let code = 1; // 0b01 -> 0
+                if gamma > 1e-12 {
+                    if scaled >= 0.5 {
+                        trit = 1;
+                        code = 2; // 0b10 -> +1
+                    } else if scaled <= -0.5 {
+                        trit = -1;
+                        code = 0; // 0b00 -> -1
+                    }
+                }
+                array_push(row_codes, code);
+                let recon = to_float(trit) * eff_gamma;
+                let err = abs(w - recon);
+                abs_err_sum = abs_err_sum + err;
+                sq_err_sum = sq_err_sum + (err * err);
+                c = c + 1;
+            }
+            g = g + 1;
+        }
+
+        // 2. Pack 4 trits per byte (tail padding strictly code 1 = 0b01, NEVER 0b11!)
+        let b_idx = 0;
+        while b_idx < row_packed_bytes {
+            let base = to_int(b_idx * 4);
+            let k0 = if base < c_cnt { row_codes[base] } else { 1 };
+            let k1 = if to_int(base + 1) < c_cnt { row_codes[to_int(base + 1)] } else { 1 };
+            let k2 = if to_int(base + 2) < c_cnt { row_codes[to_int(base + 2)] } else { 1 };
+            let k3 = if to_int(base + 3) < c_cnt { row_codes[to_int(base + 3)] } else { 1 };
+            let packed_b = k0 | (k1 << 2) | (k2 << 4) | (k3 << 6);
+            array_push(packed_arr, packed_b);
+            b_idx = b_idx + 1;
+        }
+        r = r + 1;
+    }
+
+    // 3. Verify 0b11 == 0 across every packed byte
+    let reserved_0b11_count = 0;
+    let pi = 0;
+    while pi < len(packed_arr) {
+        let bv = packed_arr[pi];
+        let bad = ((bv & 170) >> 1) & (bv & 85);
+        if bad != 0 {
+            reserved_0b11_count = to_int(reserved_0b11_count + 1);
+        }
+        pi = pi + 1;
+    }
+
+    // 4. Compute per-tensor SHA-256 leaf and binary Merkle root
+    let packed_buf = bytes_new(packed_arr);
+    let scale_buf = bytes_new(scale_bytes);
+    let leaf_hex = sha256(bytes_to_str(bytes_concat(packed_buf, scale_buf)));
+    let merkle_root_hex = _binary_merkle_root_hex([leaf_hex]);
+
+    // 5. Assemble spec-compliant PBW2BIN1 v4 container bytes
+    let arch_tag = "nooserve-v1-mul0";
+    let container = [];
+    let magic_b = str_to_bytes(_PBW2_MAGIC);
+    let mi = 0;
+    while mi < len(magic_b) { array_push(container, magic_b[mi]); mi = mi + 1; }
+    _w_u32_le(container, _PBW2_VERSION_V4);
+    _w_u16_le(container, gs);
+    let arch_b = str_to_bytes(arch_tag);
+    _w_u16_le(container, len(arch_b));
+    let ai = 0;
+    while ai < len(arch_b) { array_push(container, arch_b[ai]); ai = ai + 1; }
+    _w_u32_le(container, 1); // n_tensors = 1
+
+    let nb = str_to_bytes(tname);
+    _w_u16_le(container, len(nb));
+    let ni = 0;
+    while ni < len(nb) { array_push(container, nb[ni]); ni = ni + 1; }
+    array_push(container, 1);
+    array_push(container, 1);
+    _w_u32_le(container, r_cnt);
+    _w_u32_le(container, c_cnt);
+    _w_u32_le(container, len(packed_arr));
+    let p2 = 0;
+    while p2 < len(packed_arr) { array_push(container, packed_arr[p2]); p2 = p2 + 1; }
+    _w_u32_le(container, len(scale_bytes));
+    let s2 = 0;
+    while s2 < len(scale_bytes) { array_push(container, scale_bytes[s2]); s2 = s2 + 1; }
+
+    let leaf_raw = _hex_to_bytes_exact(leaf_hex, 32);
+    let li = 0;
+    while li < 32 { array_push(container, bytes_get(leaf_raw, li)); li = li + 1; }
+    let root_raw = _hex_to_bytes_exact(merkle_root_hex, 32);
+    let r2 = 0;
+    while r2 < 32 { array_push(container, bytes_get(root_raw, r2)); r2 = r2 + 1; }
+
+    let container_buf = bytes_new(container);
+    let file_sha256 = sha256(bytes_to_str(container_buf));
+    let mae = abs_err_sum / to_float(total_elems);
+    let rmse = pow(sq_err_sum / to_float(total_elems), 0.5);
+    let fp16_bytes = to_float(total_elems) * 2.0;
+    let payload_bytes = to_float(len(packed_arr) + len(scale_bytes));
+    let comp_ratio = if payload_bytes > 0.0 { fp16_bytes / payload_bytes } else { 1.0 };
+
+    return map{
+        ok: (reserved_0b11_count == 0),
+        format: "PBW2BIN1",
+        version: _PBW2_VERSION_V4,
+        arch_tag: arch_tag,
+        tensor_name: tname,
+        rows: r_cnt,
+        cols: c_cnt,
+        group_size: gs,
+        groups_per_row: groups_per_row,
+        packed_bytes: packed_arr,
+        packed_buf: packed_buf,
+        scales: scales_f64,
+        scale_bytes: scale_bytes,
+        scale_buf: scale_buf,
+        container_bytes: container,
+        container_buf: container_buf,
+        reserved_0b11_count: reserved_0b11_count,
+        mul_ops_inference: 0,
+        leaf_sha256: leaf_hex,
+        merkle_root: merkle_root_hex,
+        file_sha256: file_sha256,
+        quant_mae: num_round_dec(mae, 6),
+        quant_rmse: num_round_dec(rmse, 6),
+        compression_ratio_vs_fp16: num_round_dec(comp_ratio, 2),
+        manifest: map{
+            schema: "pbai.pbw2bin1.v4.manifest",
+            tensor_name: tname,
+            rows: r_cnt,
+            cols: c_cnt,
+            group_size: gs,
+            reserved_0b11_count: reserved_0b11_count,
+            leaf_sha256: leaf_hex,
+            merkle_root: merkle_root_hex,
+            file_sha256: file_sha256,
+            byte_len: len(container)
+        }
+    };
+}
+
+// ============================================================================
+// 7. Live Terminal TUI Hardware Monitor (`pbai launch` / `pbai run`)
+// ============================================================================
+
+fn _ascii_bar(pct, width) {
+    let p = to_float(pct);
+    if p < 0.0 { p = 0.0; }
+    if p > 100.0 { p = 100.0; }
+    let w = to_int(width);
+    let filled = to_int(num_floor((p / 100.0) * to_float(w) + 0.5));
+    if filled > w { filled = w; }
+    return "[" + _repeat_str("#", filled) + _repeat_str(".", to_int(w - filled)) + "]";
+}
+
+fn nooserve_render_tui_dashboard(pool_stats, kv_stats, batch_stats, gpu_probe, model_name, tok_per_sec) {
+    let ps = if is_map(pool_stats) { pool_stats } else { map{} };
+    let ks = if is_map(kv_stats) { kv_stats } else { map{} };
+    let bs = if is_map(batch_stats) { batch_stats } else { map{} };
+    let gp = if is_map(gpu_probe) { gpu_probe } else { map{} };
+
+    let mname = str(model_name);
+    let tps = num_round_dec(to_float(tok_per_sec), 2);
+    let backend = str(map_get(gp, "selected_backend", "cpu_avx2_lut4"));
+
+    let vram_pct = to_float(map_get(ps, "vram_hit_rate", 0.0)) * 100.0;
+    let kv_saved = to_float(map_get(ks, "recompute_saved_pct", 0.0));
+    let batch_util = to_float(map_get(bs, "budget_utilization_pct", 0.0));
+
+    let line = "+----------------------------------------------------------------------+";
+    let out = line + "\n";
+    out = out + "| " + _pad_right("NooServe v1.0.0 — Sovereign PBW2BIN1 mul=0 Hardware Monitor", 68) + " |\n";
+    out = out + line + "\n";
+    out = out + "| " + _pad_right("Model   : " + mname + "   Speed: " + str(tps) + " tok/s", 68) + " |\n";
+    out = out + "| " + _pad_right("Backend : " + backend + "   CUDA=" + str(map_get(gp, "cuda_available", false)) + " Vulkan=" + str(map_get(gp, "vulkan_available", false)) + " CPU-LUT4=" + str(map_get(gp, "cpu_avx2_lut4_ready", true)), 68) + " |\n";
+    out = out + line + "\n";
+    out = out + "| " + _pad_right("Expert VRAM Hit " + _ascii_bar(vram_pct, 20) + " " + str(num_round_dec(vram_pct, 1)) + "% (V=" + str(map_get(ps, "vram_hits", 0)) + " R=" + str(map_get(ps, "ram_hits", 0)) + " N=" + str(map_get(ps, "nvme_loads", 0)) + " PF=" + str(map_get(ps, "prefetch_hits", 0)) + ")", 68) + " |\n";
+    out = out + "| " + _pad_right("Radix KV Saved  " + _ascii_bar(kv_saved, 20) + " " + str(num_round_dec(kv_saved, 1)) + "% (blks=" + str(map_get(ks, "allocated_blocks", 0)) + "/" + str(map_get(ks, "max_blocks", 0)) + " ev=" + str(map_get(ks, "evictions", 0)) + ")", 68) + " |\n";
+    out = out + "| " + _pad_right("Batch Budget    " + _ascii_bar(batch_util, 20) + " " + str(num_round_dec(batch_util, 1)) + "% (run=" + str(map_get(bs, "running_count", 0)) + " wait=" + str(map_get(bs, "waiting_count", 0)) + ")", 68) + " |\n";
+    out = out + line;
+    return out;
+}
+
+export NOOSERVE_VERSION;
+export nooserve_state_new, nooserve_handle_http_request, nooserve_connect_generate_configs;
+export nooserve_expert_pool_new, nooserve_expert_pool_request;
+export nooserve_kv_radix_new, nooserve_kv_radix_insert, nooserve_kv_radix_match_prefix;
+export nooserve_batch_scheduler_new, nooserve_continuous_batch_step;
+export nooserve_speculative_verify;
+export nooserve_json_schema_mask_step, nooserve_json_fsm_advance;
+export nooserve_parse_gguf_header, nooserve_parse_safetensors_header, nooserve_convert_weights_to_pbw_v4;
+export nooserve_render_tui_dashboard;

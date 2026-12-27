@@ -1,0 +1,1410 @@
+// @standalone-ssot
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/data/noo_columnar_store.sapp — NooColumnar v1.0.0
+// Sovereign Pure-PBLang Columnar Table Engine, Vectorized Analytical Operators,
+// Binary PAR1 Columnar Archive Codec (RLE/Dictionary + Compact Metadata Footer),
+// and Aligned Columnar IPC Batch Wire Codec.
+// Zero external dependencies. 100% Pure PBLang 6.8.0.
+
+let NOO_COLUMNAR_VERSION = "1.0.0";
+let NOOCOL_PAR1_MAGIC = [80, 65, 82, 49]; // "PAR1"
+let NOOCOL_IPC_CONT_MARKER = [255, 255, 255, 255];
+
+// ── Binary & Encoding Primitives ─────────────────────────────────────────────
+
+fn _noocol_read_u32_le(buf, offset) {
+    let p = to_int(offset);
+    let b0 = to_int(buf[p]);
+    let b1 = to_int(buf[p + 1]);
+    let b2 = to_int(buf[p + 2]);
+    let b3 = to_int(buf[p + 3]);
+    return b0 + (b1 * 256) + (b2 * 65536) + (b3 * 16777216);
+}
+
+fn _noocol_push_bytes(dst, src) {
+    let i = 0;
+    let n = len(src);
+    while i < n {
+        array_push(dst, to_int(src[i]));
+        i = i + 1;
+    }
+    return dst;
+}
+
+fn _noocol_push_u32_le(dst, v) {
+    let n = to_int(v);
+    if n < 0 { n = 0; }
+    array_push(dst, bit_and(n, 255));
+    array_push(dst, bit_and(bit_shr(n, 8), 255));
+    array_push(dst, bit_and(bit_shr(n, 16), 255));
+    array_push(dst, bit_and(bit_shr(n, 24), 255));
+    return dst;
+}
+
+fn _noocol_push_varint(dst, v) {
+    let n = to_int(v);
+    if n < 0 { n = 0; }
+    while n >= 128 {
+        array_push(dst, bit_or(bit_and(n, 127), 128));
+        n = bit_shr(n, 7);
+    }
+    array_push(dst, bit_and(n, 127));
+    return dst;
+}
+
+fn _noocol_read_varint(buf, offset) {
+    let p = to_int(offset);
+    let n = len(buf);
+    let val = 0;
+    let mult = 1;
+    let guard = 0;
+    while p < n and guard < 8 {
+        let b = to_int(buf[p]);
+        p = p + 1;
+        val = to_int(val + (bit_and(b, 127) * mult));
+        if bit_and(b, 128) == 0 {
+            return map{ ok: true, value: val, next_offset: p };
+        }
+        mult = to_int(mult * 128);
+        guard = guard + 1;
+    }
+    return map{ ok: false, value: 0, next_offset: p };
+}
+
+fn _noocol_slice_bytes(buf, start_idx, end_idx) {
+    let s = to_int(start_idx);
+    let e = to_int(end_idx);
+    let out = [];
+    let i = s;
+    while i < e {
+        array_push(out, to_int(buf[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn _noocol_bytes_eq_at(buf, offset, expected) {
+    let p = to_int(offset);
+    let n = len(expected);
+    if p < 0 or (p + n) > len(buf) {
+        return false;
+    }
+    let i = 0;
+    while i < n {
+        if to_int(buf[p + i]) != to_int(expected[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn _noocol_adler32(buf, start_idx, end_idx) {
+    let a = 1;
+    let b = 0;
+    let i = to_int(start_idx);
+    let e = to_int(end_idx);
+    while i < e {
+        a = to_int((a + to_int(buf[i])) % 65521);
+        b = to_int((b + a) % 65521);
+        i = i + 1;
+    }
+    return to_int((b * 65536) + a);
+}
+
+fn _noocol_pad_to_8(buf) {
+    let rem = len(buf) % 8;
+    if rem != 0 {
+        let pad = 8 - rem;
+        let i = 0;
+        while i < pad {
+            array_push(buf, 0);
+            i = i + 1;
+        }
+    }
+    return buf;
+}
+
+fn _noocol_val_key(v) {
+    if v == nil { return "N:"; }
+    if is_bool(v) {
+        if v { return "B:1"; }
+        return "B:0";
+    }
+    if is_number(v) {
+        return "D:" + str(v);
+    }
+    return "S:" + str(v);
+}
+
+fn _noocol_vals_equal(a, b) {
+    if a == nil and b == nil { return true; }
+    if a == nil or b == nil { return false; }
+    if is_number(a) and is_number(b) { return a == b; }
+    if is_bool(a) and is_bool(b) { return a == b; }
+    if is_string(a) and is_string(b) { return a == b; }
+    return str(a) == str(b);
+}
+
+fn _noocol_infer_dtype(arr) {
+    let i = 0;
+    let n = len(arr);
+    let saw_float = false;
+    let saw_int = false;
+    let saw_bool = false;
+    let saw_str = false;
+    while i < n {
+        let v = arr[i];
+        if v != nil {
+            if is_bool(v) {
+                saw_bool = true;
+            } elif is_number(v) {
+                if to_int(v) == v {
+                    saw_int = true;
+                } else {
+                    saw_float = true;
+                }
+            } else {
+                saw_str = true;
+            }
+        }
+        i = i + 1;
+    }
+    if saw_str { return "string"; }
+    if saw_float { return "float"; }
+    if saw_int { return "int"; }
+    if saw_bool { return "bool"; }
+    return "string";
+}
+
+fn _noocol_clone_schema(schema) {
+    let out = [];
+    let i = 0;
+    while i < len(schema) {
+        let f = schema[i];
+        array_push(out, map{
+            name: str(f["name"]),
+            dtype: str(f["dtype"])
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn _noocol_find_schema_dtype(schema, col_name) {
+    let i = 0;
+    while i < len(schema) {
+        if str(schema[i]["name"]) == col_name {
+            return str(schema[i]["dtype"]);
+        }
+        i = i + 1;
+    }
+    return "string";
+}
+
+// ── Columnar Table Constructors ──────────────────────────────────────────────
+
+fn noocol_table_new(schema, columns) {
+    let norm_schema = [];
+    let norm_cols = map{};
+    let row_count = -1;
+
+    if is_array(schema) and len(schema) > 0 {
+        let i = 0;
+        while i < len(schema) {
+            let field = schema[i];
+            let cname = str(field["name"]);
+            let col_data = [];
+            if map_has(columns, cname) and is_array(columns[cname]) {
+                col_data = columns[cname];
+            }
+            if row_count < 0 {
+                row_count = len(col_data);
+            } elif len(col_data) != row_count {
+                return map{
+                    ok: false,
+                    error: "COLUMN_LENGTH_MISMATCH:" + cname
+                };
+            }
+            let dtype = "string";
+            if map_has(field, "dtype") {
+                dtype = str(field["dtype"]);
+            } else {
+                dtype = _noocol_infer_dtype(col_data);
+            }
+            array_push(norm_schema, map{ name: cname, dtype: dtype });
+            norm_cols[cname] = col_data;
+            i = i + 1;
+        }
+    } else {
+        let ks = map_keys(columns);
+        let i = 0;
+        while i < len(ks) {
+            let cname = str(ks[i]);
+            let col_data = columns[cname];
+            if row_count < 0 {
+                row_count = len(col_data);
+            } elif len(col_data) != row_count {
+                return map{
+                    ok: false,
+                    error: "COLUMN_LENGTH_MISMATCH:" + cname
+                };
+            }
+            array_push(norm_schema, map{
+                name: cname,
+                dtype: _noocol_infer_dtype(col_data)
+            });
+            norm_cols[cname] = col_data;
+            i = i + 1;
+        }
+    }
+
+    if row_count < 0 { row_count = 0; }
+    return map{
+        ok: true,
+        version: NOO_COLUMNAR_VERSION,
+        schema: norm_schema,
+        columns: norm_cols,
+        row_count: row_count
+    };
+}
+
+fn noocol_table_from_rows(schema, rows) {
+    let cols = map{};
+    let si = 0;
+    while si < len(schema) {
+        let cname = str(schema[si]["name"]);
+        cols[cname] = [];
+        si = si + 1;
+    }
+    let ri = 0;
+    let nr = len(rows);
+    while ri < nr {
+        let row = rows[ri];
+        let ci = 0;
+        while ci < len(schema) {
+            let cname = str(schema[ci]["name"]);
+            let val = nil;
+            if map_has(row, cname) {
+                val = row[cname];
+            }
+            array_push(cols[cname], val);
+            ci = ci + 1;
+        }
+        ri = ri + 1;
+    }
+    return noocol_table_new(schema, cols);
+}
+
+fn noocol_table_to_rows(tbl) {
+    let out = [];
+    let nr = to_int(tbl["row_count"]);
+    let schema = tbl["schema"];
+    let cols = tbl["columns"];
+    let ri = 0;
+    while ri < nr {
+        let row = map{};
+        let ci = 0;
+        while ci < len(schema) {
+            let cname = str(schema[ci]["name"]);
+            row[cname] = cols[cname][ri];
+            ci = ci + 1;
+        }
+        array_push(out, row);
+        ri = ri + 1;
+    }
+    return out;
+}
+
+// ── Vectorized Columnar Operators ────────────────────────────────────────────
+
+fn _noocol_gather_by_indices(tbl, indices) {
+    let schema = _noocol_clone_schema(tbl["schema"]);
+    let src_cols = tbl["columns"];
+    let dst_cols = map{};
+    let n_idx = len(indices);
+    let ci = 0;
+    while ci < len(schema) {
+        let cname = str(schema[ci]["name"]);
+        let src_arr = src_cols[cname];
+        let out_arr = [];
+        let k = 0;
+        while k < n_idx {
+            let row_idx = to_int(indices[k]);
+            array_push(out_arr, src_arr[row_idx]);
+            k = k + 1;
+        }
+        dst_cols[cname] = out_arr;
+        ci = ci + 1;
+    }
+    return map{
+        ok: true,
+        version: NOO_COLUMNAR_VERSION,
+        schema: schema,
+        columns: dst_cols,
+        row_count: n_idx
+    };
+}
+
+fn noocol_filter_eq(tbl, col_name, target_val) {
+    let cols = tbl["columns"];
+    if not map_has(cols, col_name) {
+        return map{ ok: false, error: "UNKNOWN_COLUMN:" + col_name };
+    }
+    let arr = cols[col_name];
+    let n = to_int(tbl["row_count"]);
+    let matches = [];
+    let i = 0;
+    while i < n {
+        if _noocol_vals_equal(arr[i], target_val) {
+            array_push(matches, i);
+        }
+        i = i + 1;
+    }
+    return _noocol_gather_by_indices(tbl, matches);
+}
+
+fn noocol_filter_gt(tbl, col_name, threshold) {
+    let cols = tbl["columns"];
+    if not map_has(cols, col_name) {
+        return map{ ok: false, error: "UNKNOWN_COLUMN:" + col_name };
+    }
+    let arr = cols[col_name];
+    let n = to_int(tbl["row_count"]);
+    let matches = [];
+    let i = 0;
+    while i < n {
+        let v = arr[i];
+        if v != nil and is_number(v) and v > threshold {
+            array_push(matches, i);
+        }
+        i = i + 1;
+    }
+    return _noocol_gather_by_indices(tbl, matches);
+}
+
+fn noocol_project(tbl, col_names) {
+    let src_schema = tbl["schema"];
+    let src_cols = tbl["columns"];
+    let dst_schema = [];
+    let dst_cols = map{};
+    let i = 0;
+    while i < len(col_names) {
+        let cname = str(col_names[i]);
+        if not map_has(src_cols, cname) {
+            return map{ ok: false, error: "UNKNOWN_COLUMN:" + cname };
+        }
+        array_push(dst_schema, map{
+            name: cname,
+            dtype: _noocol_find_schema_dtype(src_schema, cname)
+        });
+        dst_cols[cname] = src_cols[cname];
+        i = i + 1;
+    }
+    return map{
+        ok: true,
+        version: NOO_COLUMNAR_VERSION,
+        schema: dst_schema,
+        columns: dst_cols,
+        row_count: to_int(tbl["row_count"])
+    };
+}
+
+// Single-pass vectorized hash aggregation: sum, count, min, max, avg
+fn noocol_groupby_agg(tbl, group_col, agg_specs) {
+    let cols = tbl["columns"];
+    if not map_has(cols, group_col) {
+        return map{ ok: false, error: "UNKNOWN_GROUP_COLUMN:" + group_col };
+    }
+    let g_arr = cols[group_col];
+    let n = to_int(tbl["row_count"]);
+    let n_aggs = len(agg_specs);
+
+    let agg_cols = [];
+    let agg_ops = [];
+    let agg_aliases = [];
+    let ai = 0;
+    while ai < n_aggs {
+        let spec = agg_specs[ai];
+        let col_n = str(spec["col"]);
+        let op_n = str_lower(str(spec["op"]));
+        let alias_n = op_n + "_" + col_n;
+        if map_has(spec, "alias") and len(str(spec["alias"])) > 0 {
+            alias_n = str(spec["alias"]);
+        }
+        if col_n != "*" and not map_has(cols, col_n) {
+            return map{ ok: false, error: "UNKNOWN_AGG_COLUMN:" + col_n };
+        }
+        array_push(agg_cols, col_n);
+        array_push(agg_ops, op_n);
+        array_push(agg_aliases, alias_n);
+        ai = ai + 1;
+    }
+
+    let group_index_map = map{};
+    let group_vals = [];
+    let sums = [];
+    let counts = [];
+    let mins = [];
+    let maxs = [];
+    let init_a = 0;
+    while init_a < n_aggs {
+        array_push(sums, []);
+        array_push(counts, []);
+        array_push(mins, []);
+        array_push(maxs, []);
+        init_a = init_a + 1;
+    }
+
+    let ri = 0;
+    while ri < n {
+        let gv = g_arr[ri];
+        let gk = _noocol_val_key(gv);
+        let gid = -1;
+        if map_has(group_index_map, gk) {
+            gid = to_int(group_index_map[gk]);
+        } else {
+            gid = len(group_vals);
+            group_index_map[gk] = gid;
+            array_push(group_vals, gv);
+            let k = 0;
+            while k < n_aggs {
+                array_push(sums[k], 0.0);
+                array_push(counts[k], 0);
+                array_push(mins[k], nil);
+                array_push(maxs[k], nil);
+                k = k + 1;
+            }
+        }
+        let k = 0;
+        while k < n_aggs {
+            let cname = agg_cols[k];
+            let op_n = agg_ops[k];
+            if cname == "*" {
+                counts[k][gid] = counts[k][gid] + 1;
+            } else {
+                let v = cols[cname][ri];
+                if v != nil {
+                    counts[k][gid] = counts[k][gid] + 1;
+                    if is_number(v) {
+                        sums[k][gid] = sums[k][gid] + v;
+                        if mins[k][gid] == nil or v < mins[k][gid] {
+                            mins[k][gid] = v;
+                        }
+                        if maxs[k][gid] == nil or v > maxs[k][gid] {
+                            maxs[k][gid] = v;
+                        }
+                    } elif op_n == "min" or op_n == "max" {
+                        let sv = str(v);
+                        if mins[k][gid] == nil or sv < str(mins[k][gid]) {
+                            mins[k][gid] = v;
+                        }
+                        if maxs[k][gid] == nil or sv > str(maxs[k][gid]) {
+                            maxs[k][gid] = v;
+                        }
+                    }
+                }
+            }
+            k = k + 1;
+        }
+        ri = ri + 1;
+    }
+
+    let n_groups = len(group_vals);
+    let out_schema = [map{
+        name: group_col,
+        dtype: _noocol_find_schema_dtype(tbl["schema"], group_col)
+    }];
+    let out_cols = map{};
+    out_cols[group_col] = group_vals;
+
+    let k = 0;
+    while k < n_aggs {
+        let op_n = agg_ops[k];
+        let alias_n = agg_aliases[k];
+        let res_col = [];
+        let dtype = "float";
+        if op_n == "count" { dtype = "int"; }
+        let g = 0;
+        while g < n_groups {
+            if op_n == "count" {
+                array_push(res_col, to_int(counts[k][g]));
+            } elif op_n == "sum" {
+                array_push(res_col, sums[k][g]);
+            } elif op_n == "min" {
+                array_push(res_col, mins[k][g]);
+            } elif op_n == "max" {
+                array_push(res_col, maxs[k][g]);
+            } elif op_n == "avg" {
+                let c = counts[k][g];
+                if c > 0 {
+                    array_push(res_col, sums[k][g] / c);
+                } else {
+                    array_push(res_col, nil);
+                }
+            } else {
+                array_push(res_col, nil);
+            }
+            g = g + 1;
+        }
+        array_push(out_schema, map{ name: alias_n, dtype: dtype });
+        out_cols[alias_n] = res_col;
+        k = k + 1;
+    }
+
+    return map{
+        ok: true,
+        version: NOO_COLUMNAR_VERSION,
+        schema: out_schema,
+        columns: out_cols,
+        row_count: n_groups
+    };
+}
+
+// Vectorized O(N + M) Hash Join ("inner" or "left")
+fn noocol_hash_join(left_tbl, right_tbl, left_key, right_key, join_type = "inner") {
+    let lcols = left_tbl["columns"];
+    let rcols = right_tbl["columns"];
+    if not map_has(lcols, left_key) {
+        return map{ ok: false, error: "UNKNOWN_LEFT_KEY:" + left_key };
+    }
+    if not map_has(rcols, right_key) {
+        return map{ ok: false, error: "UNKNOWN_RIGHT_KEY:" + right_key };
+    }
+    let jtype = str_lower(str(join_type));
+    if jtype != "inner" and jtype != "left" {
+        return map{ ok: false, error: "UNSUPPORTED_JOIN_TYPE:" + jtype };
+    }
+
+    let rk_arr = rcols[right_key];
+    let rn = to_int(right_tbl["row_count"]);
+    let r_index = map{};
+    let ri = 0;
+    while ri < rn {
+        let rv = rk_arr[ri];
+        if rv != nil {
+            let rk = _noocol_val_key(rv);
+            if map_has(r_index, rk) {
+                array_push(r_index[rk], ri);
+            } else {
+                r_index[rk] = [ri];
+            }
+        }
+        ri = ri + 1;
+    }
+
+    let lk_arr = lcols[left_key];
+    let ln = to_int(left_tbl["row_count"]);
+    let out_l_idx = [];
+    let out_r_idx = [];
+    let li = 0;
+    while li < ln {
+        let lv = lk_arr[li];
+        let matched = false;
+        if lv != nil {
+            let lk = _noocol_val_key(lv);
+            if map_has(r_index, lk) {
+                let hits = r_index[lk];
+                let hi = 0;
+                let nh = len(hits);
+                while hi < nh {
+                    array_push(out_l_idx, li);
+                    array_push(out_r_idx, to_int(hits[hi]));
+                    hi = hi + 1;
+                }
+                matched = true;
+            }
+        }
+        if not matched and jtype == "left" {
+            array_push(out_l_idx, li);
+            array_push(out_r_idx, -1);
+        }
+        li = li + 1;
+    }
+
+    let out_schema = [];
+    let out_cols = map{};
+    let used_names = map{};
+    let n_out = len(out_l_idx);
+
+    let lschema = left_tbl["schema"];
+    let ci = 0;
+    while ci < len(lschema) {
+        let cname = str(lschema[ci]["name"]);
+        let src_arr = lcols[cname];
+        let dst_arr = [];
+        let k = 0;
+        while k < n_out {
+            array_push(dst_arr, src_arr[to_int(out_l_idx[k])]);
+            k = k + 1;
+        }
+        array_push(out_schema, map{ name: cname, dtype: str(lschema[ci]["dtype"]) });
+        out_cols[cname] = dst_arr;
+        used_names[cname] = true;
+        ci = ci + 1;
+    }
+
+    let rschema = right_tbl["schema"];
+    let rci = 0;
+    while rci < len(rschema) {
+        let cname = str(rschema[rci]["name"]);
+        if cname == right_key and cname == left_key {
+            rci = rci + 1;
+            continue;
+        }
+        let out_name = cname;
+        if map_has(used_names, out_name) {
+            out_name = "right_" + cname;
+        }
+        let src_arr = rcols[cname];
+        let dst_arr = [];
+        let k = 0;
+        while k < n_out {
+            let r_row = to_int(out_r_idx[k]);
+            if r_row < 0 {
+                array_push(dst_arr, nil);
+            } else {
+                array_push(dst_arr, src_arr[r_row]);
+            }
+            k = k + 1;
+        }
+        array_push(out_schema, map{ name: out_name, dtype: str(rschema[rci]["dtype"]) });
+        out_cols[out_name] = dst_arr;
+        used_names[out_name] = true;
+        rci = rci + 1;
+    }
+
+    return map{
+        ok: true,
+        version: NOO_COLUMNAR_VERSION,
+        schema: out_schema,
+        columns: out_cols,
+        row_count: n_out
+    };
+}
+
+// O(N) Sliding Window Moving Average
+fn noocol_window_moving_avg(tbl, value_col, window_size, out_col) {
+    let src_cols = tbl["columns"];
+    if not map_has(src_cols, value_col) {
+        return map{ ok: false, error: "UNKNOWN_COLUMN:" + value_col };
+    }
+    let win = to_int(window_size);
+    if win <= 0 {
+        return map{ ok: false, error: "INVALID_WINDOW_SIZE" };
+    }
+    let vals = src_cols[value_col];
+    let n = to_int(tbl["row_count"]);
+    let mavg = [];
+    let running_sum = 0.0;
+    let running_cnt = 0;
+    let i = 0;
+    while i < n {
+        let v = vals[i];
+        if v != nil and is_number(v) {
+            running_sum = running_sum + v;
+            running_cnt = running_cnt + 1;
+        }
+        if i >= win {
+            let old_v = vals[i - win];
+            if old_v != nil and is_number(old_v) {
+                running_sum = running_sum - old_v;
+                running_cnt = running_cnt - 1;
+            }
+        }
+        if running_cnt > 0 {
+            array_push(mavg, running_sum / running_cnt);
+        } else {
+            array_push(mavg, nil);
+        }
+        i = i + 1;
+    }
+
+    let dst_schema = _noocol_clone_schema(tbl["schema"]);
+    let dst_cols = map_clone(src_cols);
+    let replaced = false;
+    let si = 0;
+    while si < len(dst_schema) {
+        if str(dst_schema[si]["name"]) == out_col {
+            dst_schema[si]["dtype"] = "float";
+            replaced = true;
+        }
+        si = si + 1;
+    }
+    if not replaced {
+        array_push(dst_schema, map{ name: out_col, dtype: "float" });
+    }
+    dst_cols[out_col] = mavg;
+    return map{
+        ok: true,
+        version: NOO_COLUMNAR_VERSION,
+        schema: dst_schema,
+        columns: dst_cols,
+        row_count: n
+    };
+}
+
+// ── Hybrid RLE & Dictionary Column Chunk Codec ───────────────────────────────
+
+fn _noocol_rle_encode_ints(dst, ints) {
+    let n = len(ints);
+    let i = 0;
+    while i < n {
+        let v = to_int(ints[i]);
+        let run = 1;
+        while (i + run) < n and to_int(ints[i + run]) == v {
+            run = run + 1;
+        }
+        if run >= 3 {
+            array_push(dst, 0);
+            _noocol_push_varint(dst, run);
+            _noocol_push_varint(dst, v);
+            i = i + run;
+        } else {
+            let lit_start = i;
+            let lit_len = 0;
+            while i < n and lit_len < 127 {
+                let cur = to_int(ints[i]);
+                if (i + 2) < n and to_int(ints[i + 1]) == cur and to_int(ints[i + 2]) == cur {
+                    break;
+                }
+                i = i + 1;
+                lit_len = lit_len + 1;
+            }
+            array_push(dst, 1);
+            _noocol_push_varint(dst, lit_len);
+            let j = 0;
+            while j < lit_len {
+                _noocol_push_varint(dst, to_int(ints[lit_start + j]));
+                j = j + 1;
+            }
+        }
+    }
+    return dst;
+}
+
+fn _noocol_rle_decode_ints(buf, start_idx, end_idx, expected_count) {
+    let out = [];
+    let p = to_int(start_idx);
+    let e = to_int(end_idx);
+    let target = to_int(expected_count);
+    while p < e and len(out) < target {
+        let mode = to_int(buf[p]);
+        p = p + 1;
+        if mode == 0 {
+            let r_len = _noocol_read_varint(buf, p);
+            if not r_len["ok"] { return map{ ok: false, values: out, next_offset: p }; }
+            p = to_int(r_len["next_offset"]);
+            let r_val = _noocol_read_varint(buf, p);
+            if not r_val["ok"] { return map{ ok: false, values: out, next_offset: p }; }
+            p = to_int(r_val["next_offset"]);
+            let cnt = to_int(r_len["value"]);
+            let val = to_int(r_val["value"]);
+            let k = 0;
+            while k < cnt and len(out) < target {
+                array_push(out, val);
+                k = k + 1;
+            }
+        } elif mode == 1 {
+            let r_len = _noocol_read_varint(buf, p);
+            if not r_len["ok"] { return map{ ok: false, values: out, next_offset: p }; }
+            p = to_int(r_len["next_offset"]);
+            let cnt = to_int(r_len["value"]);
+            let k = 0;
+            while k < cnt and p < e and len(out) < target {
+                let r_val = _noocol_read_varint(buf, p);
+                if not r_val["ok"] { return map{ ok: false, values: out, next_offset: p }; }
+                p = to_int(r_val["next_offset"]);
+                array_push(out, to_int(r_val["value"]));
+                k = k + 1;
+            }
+        } else {
+            return map{ ok: false, values: out, next_offset: p };
+        }
+    }
+    return map{ ok: len(out) == target, values: out, next_offset: p };
+}
+
+fn _noocol_encode_scalar_bytes(dst, dtype, v) {
+    if dtype == "bool" {
+        if v == true { array_push(dst, 1); } else { array_push(dst, 0); }
+        return dst;
+    }
+    if dtype == "int" or dtype == "float" {
+        _noocol_push_bytes(dst, num_to_le_bytes(v));
+        return dst;
+    }
+    let sb = str_to_bytes(str(v));
+    _noocol_push_u32_le(dst, len(sb));
+    _noocol_push_bytes(dst, sb);
+    return dst;
+}
+
+fn _noocol_decode_scalar_bytes(buf, offset, dtype) {
+    let p = to_int(offset);
+    if dtype == "bool" {
+        if p >= len(buf) { return map{ ok: false, value: nil, next_offset: p }; }
+        return map{ ok: true, value: to_int(buf[p]) != 0, next_offset: p + 1 };
+    }
+    if dtype == "int" or dtype == "float" {
+        if (p + 8) > len(buf) { return map{ ok: false, value: nil, next_offset: p }; }
+        let nb = _noocol_slice_bytes(buf, p, p + 8);
+        let num = num_from_le_bytes(nb);
+        if dtype == "int" {
+            return map{ ok: true, value: to_int(num), next_offset: p + 8 };
+        }
+        return map{ ok: true, value: num, next_offset: p + 8 };
+    }
+    if (p + 4) > len(buf) { return map{ ok: false, value: nil, next_offset: p }; }
+    let slen = _noocol_read_u32_le(buf, p);
+    p = p + 4;
+    if (p + slen) > len(buf) { return map{ ok: false, value: nil, next_offset: p }; }
+    let sb = _noocol_slice_bytes(buf, p, p + slen);
+    return map{ ok: true, value: bytes_to_str(sb), next_offset: p + slen };
+}
+
+// ── Binary PAR1 Columnar Archive Serializer & Deserializer ───────────────────
+
+fn noocol_write_par1_bytes(tbl) {
+    let out = [];
+    // Leading 4-byte PAR1 columnar archive magic
+    _noocol_push_bytes(out, NOOCOL_PAR1_MAGIC);
+
+    let schema = tbl["schema"];
+    let cols = tbl["columns"];
+    let n_rows = to_int(tbl["row_count"]);
+    let chunk_metas = [];
+    let total_chunk_bytes = 0;
+
+    let ci = 0;
+    while ci < len(schema) {
+        let cname = str(schema[ci]["name"]);
+        let dtype = str(schema[ci]["dtype"]);
+        let arr = cols[cname];
+        let chunk_start = len(out);
+
+        let dict_map = map{};
+        let dict_vals = [];
+        let null_count = 0;
+        let dict_limit = to_int(num_floor(n_rows * 0.65)) + 64;
+        let use_dict = true;
+        let codes = [];
+
+        let ri = 0;
+        while ri < n_rows {
+            let v = arr[ri];
+            if v == nil {
+                null_count = null_count + 1;
+                if use_dict { array_push(codes, 0); }
+            } elif use_dict {
+                let k = _noocol_val_key(v);
+                if map_has(dict_map, k) {
+                    array_push(codes, to_int(dict_map[k]));
+                } else {
+                    if len(dict_vals) >= dict_limit and (dtype == "int" or dtype == "float") {
+                        use_dict = false;
+                    } else {
+                        array_push(dict_vals, v);
+                        let code_id = len(dict_vals);
+                        dict_map[k] = code_id;
+                        array_push(codes, code_id);
+                    }
+                }
+            }
+            ri = ri + 1;
+        }
+
+        let encoding_name = "RLE_DICTIONARY";
+        if use_dict {
+            array_push(out, 1);
+            _noocol_push_u32_le(out, len(dict_vals));
+            let di = 0;
+            while di < len(dict_vals) {
+                _noocol_encode_scalar_bytes(out, dtype, dict_vals[di]);
+                di = di + 1;
+            }
+            _noocol_rle_encode_ints(out, codes);
+        } else {
+            encoding_name = "PLAIN_RLE_VALIDITY";
+            array_push(out, 2);
+            let validity = [];
+            let v_i = 0;
+            while v_i < n_rows {
+                if arr[v_i] == nil { array_push(validity, 0); } else { array_push(validity, 1); }
+                v_i = v_i + 1;
+            }
+            let rle_val_buf = [];
+            _noocol_rle_encode_ints(rle_val_buf, validity);
+            _noocol_push_u32_le(out, len(rle_val_buf));
+            _noocol_push_bytes(out, rle_val_buf);
+            let p_i = 0;
+            while p_i < n_rows {
+                let pv = arr[p_i];
+                if pv != nil {
+                    _noocol_encode_scalar_bytes(out, dtype, pv);
+                }
+                p_i = p_i + 1;
+            }
+        }
+
+        let chunk_end = len(out);
+        let chunk_size = chunk_end - chunk_start;
+        let checksum = _noocol_adler32(out, chunk_start, chunk_end);
+        total_chunk_bytes = total_chunk_bytes + chunk_size;
+
+        array_push(chunk_metas, map{
+            name: cname,
+            dtype: dtype,
+            encoding: encoding_name,
+            file_offset: chunk_start,
+            compressed_size: chunk_size,
+            num_values: n_rows,
+            null_count: null_count,
+            dict_size: if use_dict { len(dict_vals) } else { 0 },
+            adler32: checksum
+        });
+        ci = ci + 1;
+    }
+
+    // Compact binary-framed FileMetaData footer
+    let meta_obj = map{
+        version: 1,
+        format: "NOOCOL_PAR1_V1",
+        created_by: "NooColumnar v" + NOO_COLUMNAR_VERSION,
+        num_rows: n_rows,
+        schema: _noocol_clone_schema(schema),
+        row_groups: [map{
+            num_rows: n_rows,
+            total_byte_size: total_chunk_bytes,
+            columns: chunk_metas
+        }]
+    };
+    let meta_json_bytes = str_to_bytes(json_stringify(meta_obj));
+
+    // Compact struct binary framing:
+    //   0x15 (field 1, I32), 0x02 (zigzag(1)=2 => format_version=1),
+    //   0x18 (field 2, BINARY), varint(json_len), json_bytes, 0x00 (STOP)
+    let footer_bytes = [0x15, 0x02, 0x18];
+    _noocol_push_varint(footer_bytes, len(meta_json_bytes));
+    _noocol_push_bytes(footer_bytes, meta_json_bytes);
+    array_push(footer_bytes, 0x00);
+
+    _noocol_push_bytes(out, footer_bytes);
+    _noocol_push_u32_le(out, len(footer_bytes));
+    _noocol_push_bytes(out, NOOCOL_PAR1_MAGIC);
+    return out;
+}
+
+fn noocol_read_par1_bytes(buf) {
+    let total_len = len(buf);
+    if total_len < 12 {
+        return map{ ok: false, error: "PAR1_BUFFER_TOO_SHORT" };
+    }
+    if not _noocol_bytes_eq_at(buf, 0, NOOCOL_PAR1_MAGIC) {
+        return map{ ok: false, error: "PAR1_INVALID_LEADING_MAGIC" };
+    }
+    if not _noocol_bytes_eq_at(buf, total_len - 4, NOOCOL_PAR1_MAGIC) {
+        return map{ ok: false, error: "PAR1_INVALID_TRAILING_MAGIC" };
+    }
+
+    let footer_len = _noocol_read_u32_le(buf, total_len - 8);
+    let footer_start = (total_len - 8) - footer_len;
+    if footer_len < 5 or footer_start < 4 {
+        return map{ ok: false, error: "PAR1_INVALID_FOOTER_LENGTH" };
+    }
+
+    if to_int(buf[footer_start]) != 0x15 or to_int(buf[footer_start + 1]) != 0x02 or to_int(buf[footer_start + 2]) != 0x18 {
+        return map{ ok: false, error: "PAR1_INVALID_COMPACT_HEADER" };
+    }
+    let jl = _noocol_read_varint(buf, footer_start + 3);
+    if not jl["ok"] {
+        return map{ ok: false, error: "PAR1_INVALID_FOOTER_VARINT" };
+    }
+    let json_len = to_int(jl["value"]);
+    let json_start = to_int(jl["next_offset"]);
+    let json_end = json_start + json_len;
+    if json_end >= (total_len - 8) or to_int(buf[json_end]) != 0x00 {
+        return map{ ok: false, error: "PAR1_INVALID_COMPACT_STOP_BYTE" };
+    }
+
+    let meta_str = bytes_to_str(_noocol_slice_bytes(buf, json_start, json_end));
+    let meta = try json_parse(meta_str) catch nil;
+    if meta == nil or not is_map(meta) or not map_has(meta, "row_groups") {
+        return map{ ok: false, error: "PAR1_CORRUPT_METADATA_JSON" };
+    }
+
+    let schema = meta["schema"];
+    let n_rows = to_int(meta["num_rows"]);
+    let rgs = meta["row_groups"];
+    if len(rgs) == 0 {
+        return map{ ok: false, error: "PAR1_MISSING_ROW_GROUP" };
+    }
+    let col_chunks = rgs[0]["columns"];
+    let cols = map{};
+
+    let ci = 0;
+    while ci < len(col_chunks) {
+        let cm = col_chunks[ci];
+        let cname = str(cm["name"]);
+        let dtype = str(cm["dtype"]);
+        let c_off = to_int(cm["file_offset"]);
+        let c_len = to_int(cm["compressed_size"]);
+        let c_end = c_off + c_len;
+        if c_off < 4 or c_end > footer_start {
+            return map{ ok: false, error: "PAR1_CHUNK_OUT_OF_BOUNDS:" + cname };
+        }
+        let actual_ck = _noocol_adler32(buf, c_off, c_end);
+        if map_has(cm, "adler32") and actual_ck != to_int(cm["adler32"]) {
+            return map{ ok: false, error: "PAR1_CHUNK_CHECKSUM_MISMATCH:" + cname };
+        }
+
+        let enc_tag = to_int(buf[c_off]);
+        let p = c_off + 1;
+        let col_vals = [];
+
+        if enc_tag == 1 {
+            let dict_len = _noocol_read_u32_le(buf, p);
+            p = p + 4;
+            let dict = [];
+            let di = 0;
+            while di < dict_len {
+                let dec = _noocol_decode_scalar_bytes(buf, p, dtype);
+                if not dec["ok"] {
+                    return map{ ok: false, error: "PAR1_DICT_DECODE_FAIL:" + cname };
+                }
+                array_push(dict, dec["value"]);
+                p = to_int(dec["next_offset"]);
+                di = di + 1;
+            }
+            let rle_res = _noocol_rle_decode_ints(buf, p, c_end, n_rows);
+            if not rle_res["ok"] {
+                return map{ ok: false, error: "PAR1_RLE_DECODE_FAIL:" + cname };
+            }
+            let codes = rle_res["values"];
+            let ri = 0;
+            while ri < n_rows {
+                let code = to_int(codes[ri]);
+                if code == 0 {
+                    array_push(col_vals, nil);
+                } else {
+                    array_push(col_vals, dict[code - 1]);
+                }
+                ri = ri + 1;
+            }
+        } elif enc_tag == 2 {
+            let rle_len = _noocol_read_u32_le(buf, p);
+            p = p + 4;
+            let v_res = _noocol_rle_decode_ints(buf, p, p + rle_len, n_rows);
+            if not v_res["ok"] {
+                return map{ ok: false, error: "PAR1_VALIDITY_DECODE_FAIL:" + cname };
+            }
+            p = p + rle_len;
+            let valids = v_res["values"];
+            let ri = 0;
+            while ri < n_rows {
+                if to_int(valids[ri]) == 0 {
+                    array_push(col_vals, nil);
+                } else {
+                    let dec = _noocol_decode_scalar_bytes(buf, p, dtype);
+                    if not dec["ok"] {
+                        return map{ ok: false, error: "PAR1_PLAIN_DECODE_FAIL:" + cname };
+                    }
+                    array_push(col_vals, dec["value"]);
+                    p = to_int(dec["next_offset"]);
+                }
+                ri = ri + 1;
+            }
+        } else {
+            return map{ ok: false, error: "PAR1_UNKNOWN_ENCODING_TAG:" + cname };
+        }
+
+        cols[cname] = col_vals;
+        ci = ci + 1;
+    }
+
+    let tbl = noocol_table_new(schema, cols);
+    if not tbl["ok"] {
+        return tbl;
+    }
+    return map{
+        ok: true,
+        table: tbl,
+        metadata: meta
+    };
+}
+
+// ── Aligned Columnar IPC Batch Wire Codec ────────────────────────────────────
+
+fn _noocol_pack_validity_bitmap(arr) {
+    let n = len(arr);
+    let n_bytes = to_int(num_floor((n + 7) / 8));
+    let bm = [];
+    let bi = 0;
+    while bi < n_bytes {
+        let byte_val = 0;
+        let bit = 0;
+        while bit < 8 {
+            let idx = (bi * 8) + bit;
+            if idx < n and arr[idx] != nil {
+                byte_val = bit_or(byte_val, bit_shl(1, bit));
+            }
+            bit = bit + 1;
+        }
+        array_push(bm, byte_val);
+        bi = bi + 1;
+    }
+    return bm;
+}
+
+fn noocol_encode_ipc_batch(tbl) {
+    let schema = tbl["schema"];
+    let cols = tbl["columns"];
+    let n_rows = to_int(tbl["row_count"]);
+
+    let body = [];
+    let col_buffers = [];
+
+    let ci = 0;
+    while ci < len(schema) {
+        let cname = str(schema[ci]["name"]);
+        let dtype = str(schema[ci]["dtype"]);
+        let arr = cols[cname];
+
+        let val_off = len(body);
+        let bm = _noocol_pack_validity_bitmap(arr);
+        let val_len = len(bm);
+        _noocol_push_bytes(body, bm);
+        _noocol_pad_to_8(body);
+
+        if dtype == "string" {
+            let off_buf_start = len(body);
+            let str_data = [];
+            _noocol_push_u32_le(body, 0);
+            let ri = 0;
+            while ri < n_rows {
+                let v = arr[ri];
+                if v != nil {
+                    let sb = str_to_bytes(str(v));
+                    _noocol_push_bytes(str_data, sb);
+                }
+                _noocol_push_u32_le(body, len(str_data));
+                ri = ri + 1;
+            }
+            let off_buf_len = len(body) - off_buf_start;
+            _noocol_pad_to_8(body);
+
+            let data_buf_start = len(body);
+            _noocol_push_bytes(body, str_data);
+            let data_buf_len = len(str_data);
+            _noocol_pad_to_8(body);
+
+            array_push(col_buffers, map{
+                name: cname,
+                dtype: dtype,
+                validity_offset: val_off,
+                validity_length: val_len,
+                offsets_offset: off_buf_start,
+                offsets_length: off_buf_len,
+                data_offset: data_buf_start,
+                data_length: data_buf_len
+            });
+        } elif dtype == "bool" {
+            let data_off = len(body);
+            let n_b = to_int(num_floor((n_rows + 7) / 8));
+            let bi = 0;
+            while bi < n_b {
+                let bv = 0;
+                let bit = 0;
+                while bit < 8 {
+                    let idx = (bi * 8) + bit;
+                    if idx < n_rows and arr[idx] == true {
+                        bv = bit_or(bv, bit_shl(1, bit));
+                    }
+                    bit = bit + 1;
+                }
+                array_push(body, bv);
+                bi = bi + 1;
+            }
+            let data_len = len(body) - data_off;
+            _noocol_pad_to_8(body);
+
+            array_push(col_buffers, map{
+                name: cname,
+                dtype: dtype,
+                validity_offset: val_off,
+                validity_length: val_len,
+                data_offset: data_off,
+                data_length: data_len
+            });
+        } else {
+            let data_off = len(body);
+            let ri = 0;
+            while ri < n_rows {
+                let v = arr[ri];
+                if v == nil {
+                    _noocol_push_bytes(body, [0, 0, 0, 0, 0, 0, 0, 0]);
+                } else {
+                    _noocol_push_bytes(body, num_to_le_bytes(v));
+                }
+                ri = ri + 1;
+            }
+            let data_len = len(body) - data_off;
+            _noocol_pad_to_8(body);
+
+            array_push(col_buffers, map{
+                name: cname,
+                dtype: dtype,
+                validity_offset: val_off,
+                validity_length: val_len,
+                data_offset: data_off,
+                data_length: data_len
+            });
+        }
+        ci = ci + 1;
+    }
+
+    let ipc_meta = map{
+        magic: "NOOCOL_IPC_V1",
+        message_type: "RecordBatch",
+        version: NOO_COLUMNAR_VERSION,
+        row_count: n_rows,
+        body_length: len(body),
+        schema: _noocol_clone_schema(schema),
+        buffers: col_buffers
+    };
+    let meta_bytes = str_to_bytes(json_stringify(ipc_meta));
+    let meta_padded = [];
+    _noocol_push_bytes(meta_padded, meta_bytes);
+    _noocol_pad_to_8(meta_padded);
+
+    let out = [];
+    _noocol_push_bytes(out, NOOCOL_IPC_CONT_MARKER);
+    _noocol_push_u32_le(out, len(meta_padded));
+    _noocol_push_bytes(out, meta_padded);
+    _noocol_push_bytes(out, body);
+    _noocol_push_bytes(out, NOOCOL_IPC_CONT_MARKER);
+    _noocol_push_u32_le(out, 0);
+    return out;
+}
+
+fn noocol_decode_ipc_batch(buf) {
+    let total = len(buf);
+    if total < 16 {
+        return map{ ok: false, error: "IPC_BUFFER_TOO_SHORT" };
+    }
+    if not _noocol_bytes_eq_at(buf, 0, NOOCOL_IPC_CONT_MARKER) {
+        return map{ ok: false, error: "IPC_INVALID_CONTINUATION" };
+    }
+    if not _noocol_bytes_eq_at(buf, total - 8, NOOCOL_IPC_CONT_MARKER) or _noocol_read_u32_le(buf, total - 4) != 0 {
+        return map{ ok: false, error: "IPC_INVALID_EOS_MARKER" };
+    }
+
+    let meta_len = _noocol_read_u32_le(buf, 4);
+    let body_start = 8 + meta_len;
+    if meta_len <= 0 or body_start > (total - 8) {
+        return map{ ok: false, error: "IPC_INVALID_METADATA_LENGTH" };
+    }
+
+    let meta_end = body_start;
+    while meta_end > 8 and to_int(buf[meta_end - 1]) == 0 {
+        meta_end = meta_end - 1;
+    }
+    let meta_str = bytes_to_str(_noocol_slice_bytes(buf, 8, meta_end));
+    let meta = try json_parse(meta_str) catch nil;
+    if meta == nil or not is_map(meta) or not map_has(meta, "magic") or str(meta["magic"]) != "NOOCOL_IPC_V1" {
+        return map{ ok: false, error: "IPC_CORRUPT_METADATA" };
+    }
+
+    let n_rows = to_int(meta["row_count"]);
+    let body_len = to_int(meta["body_length"]);
+    if (body_start + body_len) > (total - 8) {
+        return map{ ok: false, error: "IPC_BODY_TRUNCATED" };
+    }
+
+    let schema = meta["schema"];
+    let bufs = meta["buffers"];
+    let cols = map{};
+
+    let ci = 0;
+    while ci < len(bufs) {
+        let bd = bufs[ci];
+        let cname = str(bd["name"]);
+        let dtype = str(bd["dtype"]);
+        let val_base = body_start + to_int(bd["validity_offset"]);
+        let col_vals = [];
+
+        if dtype == "string" {
+            let off_base = body_start + to_int(bd["offsets_offset"]);
+            let data_base = body_start + to_int(bd["data_offset"]);
+            let ri = 0;
+            while ri < n_rows {
+                let bm_byte = to_int(buf[val_base + to_int(num_floor(ri / 8))]);
+                let is_valid = bit_and(bit_shr(bm_byte, ri % 8), 1) == 1;
+                if not is_valid {
+                    array_push(col_vals, nil);
+                } else {
+                    let s0 = _noocol_read_u32_le(buf, off_base + (ri * 4));
+                    let s1 = _noocol_read_u32_le(buf, off_base + ((ri + 1) * 4));
+                    let sb = _noocol_slice_bytes(buf, data_base + s0, data_base + s1);
+                    array_push(col_vals, bytes_to_str(sb));
+                }
+                ri = ri + 1;
+            }
+        } elif dtype == "bool" {
+            let data_base = body_start + to_int(bd["data_offset"]);
+            let ri = 0;
+            while ri < n_rows {
+                let b_idx = to_int(num_floor(ri / 8));
+                let bit = ri % 8;
+                let is_valid = bit_and(bit_shr(to_int(buf[val_base + b_idx]), bit), 1) == 1;
+                if not is_valid {
+                    array_push(col_vals, nil);
+                } else {
+                    let bval = bit_and(bit_shr(to_int(buf[data_base + b_idx]), bit), 1) == 1;
+                    array_push(col_vals, bval);
+                }
+                ri = ri + 1;
+            }
+        } else {
+            let data_base = body_start + to_int(bd["data_offset"]);
+            let ri = 0;
+            while ri < n_rows {
+                let bm_byte = to_int(buf[val_base + to_int(num_floor(ri / 8))]);
+                let is_valid = bit_and(bit_shr(bm_byte, ri % 8), 1) == 1;
+                if not is_valid {
+                    array_push(col_vals, nil);
+                } else {
+                    let pos = data_base + (ri * 8);
+                    let num = num_from_le_bytes(_noocol_slice_bytes(buf, pos, pos + 8));
+                    if dtype == "int" {
+                        array_push(col_vals, to_int(num));
+                    } else {
+                        array_push(col_vals, num);
+                    }
+                }
+                ri = ri + 1;
+            }
+        }
+
+        cols[cname] = col_vals;
+        ci = ci + 1;
+    }
+
+    let tbl = noocol_table_new(schema, cols);
+    if not tbl["ok"] {
+        return tbl;
+    }
+    return map{
+        ok: true,
+        table: tbl,
+        metadata: meta
+    };
+}
+
+export NOO_COLUMNAR_VERSION;
+export noocol_table_new, noocol_table_from_rows, noocol_table_to_rows;
+export noocol_filter_eq, noocol_filter_gt, noocol_project;
+export noocol_groupby_agg, noocol_hash_join, noocol_window_moving_avg;
+export noocol_write_par1_bytes, noocol_read_par1_bytes;
+export noocol_encode_ipc_batch, noocol_decode_ipc_batch;
