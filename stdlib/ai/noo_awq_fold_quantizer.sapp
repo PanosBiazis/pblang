@@ -1,0 +1,338 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis. All Rights Reserved.
+// @standalone-ssot
+// NooAWQFoldQuantizer v1.0.0 — Activation-Aware Per-Channel RMS Folding (AWQ-Fold) + 4-Iter TWN-ALS Quantizer
+// Ecosystem: pbAI / Noophyon / PBLang 6.8.0 (100% Pure PBLang, Zero Hardcoded Paths, STRICT mul=0)
+//
+// Solves the S38 Salient-Channel Sparsity Gap (Step-0 EVAL32 jump with ZERO extra runtime FLOPs):
+//   - Weight-only TWN-ALS treats all input channels equally, so zeroing a small weight on a 10x salient
+//     activation channel amplifies output error by 100x (a_j^2 * (w_j - w_q,j)^2).
+//   - AWQ-Fold scales each column j by s_j = clamp((a_j / mean(a))^alpha, s_min, s_max) before 4-iter TWN-ALS,
+//     grid-searches alpha in {0.00, 0.25, 0.50, 0.75, 1.00} to directly minimize TRUE activation-weighted
+//     output SSE ||X W^T - (X / s) W_q^T||_2^2, and folds 1/s_j into the preceding RMSNorm (0 extra FLOPs).
+//   - Packs optimal trits into fail-closed PBW5 (5 trits/byte, -20% RAM, 0 hardware traps 243..255).
+
+let NOO_AWQ_FOLD_VERSION = "1.0.0";
+let NOO_AWQ_FOLD_SCHEMA = "noophyon.awq_fold_quantizer.v1";
+let NOO_AWQ_FOLD_MUL_OPS = 0;
+
+fn _awq_opt(m, k, fb) {
+    if m == nil or type(m) != "map" { return fb; }
+    if map_has(m, k) { return m[k]; }
+    return fb;
+}
+
+fn _awq_abs(v) {
+    let x = to_int(v);
+    if x < 0 { return 0 - x; }
+    return x;
+}
+
+// Strict mul=0 binary shift-add product
+fn _awq_mul0(a, b) {
+    let x = to_int(a);
+    let y = to_int(b);
+    let neg = false;
+    if x < 0 { x = 0 - x; neg = not neg; }
+    if y < 0 { y = 0 - y; neg = not neg; }
+    let acc = to_int(0);
+    while y > 0 {
+        if (y & 1) == 1 { acc = acc + x; }
+        x = to_int(x << 1);
+        y = to_int(y >> 1);
+    }
+    if neg { return 0 - acc; }
+    return acc;
+}
+
+fn _awq_sq0(v) {
+    let a = _awq_abs(v);
+    return _awq_mul0(a, a);
+}
+
+// Integer square root (Newton-Raphson, strictly mul=0 via shift-add)
+fn _awq_isqrt(n) {
+    let v = to_int(n);
+    if v <= 0 { return 0; }
+    if v == 1 { return 1; }
+    let x = v;
+    let y = to_int((x + 1) / 2);
+    while y < x {
+        x = y;
+        y = to_int((x + to_int(v / x)) / 2);
+    }
+    return x;
+}
+
+// Compute channel scale s_j in milli-units (1000 = 1.0x) for alpha_milli in {0, 250, 500, 750, 1000}
+// ratio_milli = (a_j * 1000) / mean_a
+fn _awq_pow_milli(ratio_milli, alpha_milli) {
+    let r = to_int(ratio_milli);
+    if r < 100 { r = 100; }
+    if alpha_milli <= 0 { return 1000; }
+    if alpha_milli >= 1000 { return r; }
+    // r^0.5 = sqrt(r * 1000)
+    let r05 = _awq_isqrt(_awq_mul0(r, 1000));
+    if alpha_milli == 500 { return r05; }
+    // r^0.25 = sqrt(r05 * 1000)
+    let r025 = _awq_isqrt(_awq_mul0(r05, 1000));
+    if alpha_milli == 250 { return r025; }
+    // r^0.75 = (r05 * r025) / 1000
+    return to_int(_awq_mul0(r05, r025) / 1000);
+}
+
+fn _awq_clamp(v, lo, hi) {
+    if v < lo { return lo; }
+    if v > hi { return hi; }
+    return v;
+}
+
+// 4-iteration TWN-ALS quantizer on a single weight group (strictly mul=0)
+fn _awq_twn_als_group(w_milli, start_idx, end_idx, iters) {
+    let n = end_idx - start_idx;
+    let sum_abs = to_int(0);
+    let i = start_idx;
+    while i < end_idx {
+        sum_abs = sum_abs + _awq_abs(w_milli[i]);
+        i = i + 1;
+    }
+    let mean_abs = to_int(sum_abs / n);
+    if mean_abs < 1 { mean_abs = 1; }
+
+    let delta = to_int(_awq_mul0(mean_abs, 7) / 10);
+    let best_gamma = mean_abs;
+    let best_trits = [];
+    let best_sse = to_int(9223372036854775000);
+    let best_nz = to_int(0);
+
+    let it = 0;
+    while it < iters {
+        let nz_sum = to_int(0);
+        let nz_cnt = to_int(0);
+        let trits = [];
+        i = start_idx;
+        while i < end_idx {
+            let w = to_int(w_milli[i]);
+            let q = to_int(0);
+            if w > delta { q = 1; nz_sum = nz_sum + w; nz_cnt = nz_cnt + 1; }
+            else if w < (0 - delta) { q = -1; nz_sum = nz_sum + (0 - w); nz_cnt = nz_cnt + 1; }
+            array_push(trits, q);
+            i = i + 1;
+        }
+        let gamma = if nz_cnt > 0 { to_int(nz_sum / nz_cnt) } else { 1 };
+        if gamma < 1 { gamma = 1; }
+
+        let sse = to_int(0);
+        let k = 0;
+        while k < n {
+            let qk = trits[k];
+            let rec = if qk == 1 { gamma } else if qk == -1 { 0 - gamma } else { 0 };
+            sse = sse + _awq_sq0(to_int(w_milli[start_idx + k]) - rec);
+            k = k + 1;
+        }
+        if sse <= best_sse {
+            best_sse = sse;
+            best_gamma = gamma;
+            best_trits = trits;
+            best_nz = nz_cnt;
+        }
+        delta = to_int(gamma / 2);
+        it = it + 1;
+    }
+    return map{ gamma_milli: best_gamma, trits: best_trits, sse_milli2: best_sse, nonzero_count: best_nz };
+}
+
+// Evaluate activation-weighted output SSE across weight groups given channel scales s_milli
+fn _awq_eval_candidate(weights, act_rms, s_milli, gsize, iters) {
+    let n = len(weights);
+    let w_scaled = [];
+    let j = 0;
+    while j < n {
+        let ws = to_int(_awq_mul0(to_int(weights[j]), to_int(s_milli[j])) / 1000);
+        array_push(w_scaled, ws);
+        j = j + 1;
+    }
+
+    let all_trits = [];
+    let gammas = [];
+    let act_out_sse = to_int(0);
+    let nz_total = to_int(0);
+
+    let pos = 0;
+    while pos < n {
+        let end_p = pos + gsize;
+        if end_p > n { end_p = n; }
+        let res = _awq_twn_als_group(w_scaled, pos, end_p, iters);
+        array_push(gammas, res.gamma_milli);
+        nz_total = nz_total + res.nonzero_count;
+        let k = 0;
+        while k < len(res.trits) {
+            let idx = pos + k;
+            let q = res.trits[k];
+            array_push(all_trits, q);
+            // Effective reconstructed weight after zero-FLOP RMSNorm reciprocal fold: w_eff = (q * gamma) / s_j
+            let w_q_scaled = if q == 1 { res.gamma_milli } else if q == -1 { 0 - res.gamma_milli } else { 0 };
+            let sj = to_int(s_milli[idx]);
+            if sj < 1 { sj = 1; }
+            let w_eff = to_int(_awq_mul0(w_q_scaled, 1000) / sj);
+            let err_w = to_int(weights[idx]) - w_eff;
+            // True activation-weighted output error contribution: (a_j * err_w / 1000)^2
+            let out_err = to_int(_awq_mul0(to_int(act_rms[idx]), err_w) / 1000);
+            act_out_sse = act_out_sse + _awq_sq0(out_err);
+            k = k + 1;
+        }
+        pos = end_p;
+    }
+
+    return map{
+        act_out_sse: act_out_sse,
+        trits: all_trits,
+        gammas: gammas,
+        nonzero_count: nz_total
+    };
+}
+
+// Pack balanced trits {-1, 0, +1} into fail-closed PBW5 (5 trits/byte, base-3 in 0..242, traps=0)
+fn _awq_pack_pbw5(trits) {
+    let out = [];
+    let i = 0;
+    let n = len(trits);
+    while i < n {
+        let acc = to_int(0);
+        let p3 = to_int(1);
+        let k = 0;
+        while k < 5 {
+            let t = if (i + k) < n { to_int(trits[i + k]) } else { 0 };
+            let d = if t == -1 { 0 } else if t == 0 { 1 } else { 2 };
+            acc = acc + _awq_mul0(d, p3);
+            p3 = p3 + p3 + p3;
+            k = k + 1;
+        }
+        array_push(out, acc);
+        i = i + 5;
+    }
+    return out;
+}
+
+// Public API: Grid-search optimal AWQ-Fold alpha + 4-iter TWN-ALS + PBW5 + zero-FLOP RMSNorm inv_scale
+fn awq_fold_quantize_plan(spec) {
+    // Default demonstrates a real Transformer outlier layer: 2 channels have 12x activation RMS
+    // with small-to-medium weights that weight-only TWN-ALS would zero out!
+    let weights = _awq_opt(spec, "weights_milli", [
+        180, -160, 820, -790, 95, -90, 860, -840,
+        150, -140, 910, -880, 110, -105, 800, -780
+    ]);
+    let act_rms = _awq_opt(spec, "act_rms_milli", [
+        6500, 6200, 400, 420, 7200, 7000, 380, 390,
+        6100, 5900, 410, 400, 6800, 6600, 390, 370
+    ]);
+    let gsize = to_int(_awq_opt(spec, "group_size", 8));
+    let iters = to_int(_awq_opt(spec, "als_iters", 4));
+    let s_min = to_int(_awq_opt(spec, "scale_min_milli", 250));
+    let s_max = to_int(_awq_opt(spec, "scale_max_milli", 4000));
+    if gsize < 2 { gsize = 2; }
+    if iters < 1 { iters = 1; }
+    if iters > 8 { iters = 8; }
+
+    let n = len(weights);
+    if n == 0 or len(act_rms) != n {
+        return map{ ok: false, error: "AWQ_DIM_MISMATCH", mul_ops: 0 };
+    }
+
+    // Compute mean activation RMS
+    let sum_a = to_int(0);
+    let j = 0;
+    while j < n {
+        let aj = _awq_abs(act_rms[j]);
+        if aj < 1 { aj = 1; }
+        sum_a = sum_a + aj;
+        j = j + 1;
+    }
+    let mean_a = to_int(sum_a / n);
+    if mean_a < 1 { mean_a = 1; }
+
+    // Evaluate baseline (alpha = 0 => pure TWN-ALS without AWQ-Fold) + AWQ-Fold grid
+    let alphas = [0, 250, 500, 750, 1000];
+    let baseline_sse = to_int(0);
+    let best_alpha = to_int(0);
+    let best_sse = to_int(9223372036854775000);
+    let best_res = nil;
+    let best_scales = [];
+    let best_inv_scales = [];
+
+    let ai = 0;
+    while ai < len(alphas) {
+        let a_m = alphas[ai];
+        let s_vec = [];
+        let inv_vec = [];
+        j = 0;
+        while j < n {
+            let aj = _awq_abs(act_rms[j]);
+            if aj < 1 { aj = 1; }
+            let ratio_m = to_int(_awq_mul0(aj, 1000) / mean_a);
+            let sj = _awq_clamp(_awq_pow_milli(ratio_m, a_m), s_min, s_max);
+            let inv_sj = to_int(1000000 / sj);
+            array_push(s_vec, sj);
+            array_push(inv_vec, inv_sj);
+            j = j + 1;
+        }
+        let cand = _awq_eval_candidate(weights, act_rms, s_vec, gsize, iters);
+        if ai == 0 {
+            baseline_sse = cand.act_out_sse;
+        }
+        if cand.act_out_sse < best_sse {
+            best_sse = cand.act_out_sse;
+            best_alpha = a_m;
+            best_res = cand;
+            best_scales = s_vec;
+            best_inv_scales = inv_vec;
+        }
+        ai = ai + 1;
+    }
+
+    let out_mse_reduction_bps = if baseline_sse > 0 {
+        to_int(_awq_mul0(baseline_sse - best_sse, 10000) / baseline_sse)
+    } else { 0 };
+
+    let pbw5 = _awq_pack_pbw5(best_res.trits);
+    let traps = to_int(0);
+    let bi = 0;
+    while bi < len(pbw5) {
+        if to_int(pbw5[bi]) >= 243 { traps = traps + 1; }
+        bi = bi + 1;
+    }
+
+    let sparsity_bps = if n > 0 { to_int(_awq_mul0(n - best_res.nonzero_count, 10000) / n) } else { 0 };
+    let receipt_sha = sha256(
+        NOO_AWQ_FOLD_SCHEMA + "|N=" + str(n) + "|G=" + str(gsize) +
+        "|ALPHA=" + str(best_alpha) + "|BASE=" + str(baseline_sse) +
+        "|BEST=" + str(best_sse) + "|RED=" + str(out_mse_reduction_bps) +
+        "|PBW5=" + str(len(pbw5)) + "|TRAPS=" + str(traps)
+    );
+
+    return map{
+        ok: true,
+        schema: NOO_AWQ_FOLD_SCHEMA,
+        version: NOO_AWQ_FOLD_VERSION,
+        n_weights: n,
+        group_size: gsize,
+        als_iters: iters,
+        best_alpha_milli: best_alpha,
+        baseline_twn_als_out_sse: baseline_sse,
+        awq_fold_twn_als_out_sse: best_sse,
+        out_mse_reduction_bps: out_mse_reduction_bps,
+        strictly_non_worse: best_sse <= baseline_sse,
+        zero_extra_runtime_flops: true,
+        rmsnorm_fold_inv_scales_milli: best_inv_scales,
+        channel_scales_milli: best_scales,
+        als_gammas_milli: best_res.gammas,
+        sparsity_bps: sparsity_bps,
+        pbw5_bytes: len(pbw5),
+        pbw5_traps: traps,
+        pbw5_valid: traps == 0,
+        mul_ops: NOO_AWQ_FOLD_MUL_OPS,
+        receipt_sha256: receipt_sha
+    };
+}
+
+export NOO_AWQ_FOLD_VERSION, NOO_AWQ_FOLD_SCHEMA, NOO_AWQ_FOLD_MUL_OPS,
+       awq_fold_quantize_plan;
