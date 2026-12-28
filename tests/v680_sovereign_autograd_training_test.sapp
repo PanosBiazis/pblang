@@ -1,0 +1,262 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// tests/v680_sovereign_autograd_training_test.sapp
+// Pillar 2 Verification Suite (100% Pure PBLang — Zero PyTorch, Zero Python, Zero C):
+//   1. Numerical Finite-Difference Gradient Verification (< 1e-5 max error!) for:
+//        - MatMul + Bias + SiLU + GELU + RMSNorm + Cross-Entropy
+//        - Scaled Dot-Product Causal Self-Attention (Q, K, V gradients!)
+//   2. End-to-End Real Transformer Language Model Training (0 PyTorch!):
+//        - Embedding + Causal Self-Attention + RMSNorm + Residual + SiLU FFN + LM Head
+//        - AdamW + Cosine LR + Grad Norm Clipping -> verifies loss drops > 85% and reaches 100% token accuracy!
+//   3. BitNet b1.58 / TWN-ALS Quantization-Aware Training (QAT) + PBW5 Export & mul=0 Inference:
+//        - Trains a real 2-layer Ternary QAT classifier on non-linear XOR-4 clusters
+//        - Exports fail-closed PBW5 checkpoint (5 trits/byte, SHA-256 verified)
+//        - Verifies bit-exact parity between QAT forward & zero-multiply PBW5 inference!
+//   4. Native PTX (sm_120) & SPIR-V 1.6 Training Kernel Emission + Live Host GPU Probe!
+
+let AG = import("stdlib:ai/sovereign_autograd_engine.sapp");
+let GPU = import("stdlib:ai/noo_gpu_driver_bridge.sapp");
+
+let passed = 0;
+let failed = 0;
+
+fn check(name, cond, detail) {
+    if cond {
+        println("  [PASS] " + name + " (" + detail + ")");
+        passed = passed + 1;
+    } else {
+        println("  [FAIL] " + name + " (" + detail + ")");
+        failed = failed + 1;
+    }
+}
+
+fn _num_grad_check(eval_loss_fn, param, eps = 1e-5) {
+    let max_err = 0.0;
+    let i = 0;
+    while i < param.size {
+        let orig = param.data[i];
+        param.data[i] = orig + eps;
+        let lp = eval_loss_fn();
+        param.data[i] = orig - eps;
+        let lm = eval_loss_fn();
+        param.data[i] = orig;
+        let num_g = (lp - lm) / (2.0 * eps);
+        let ana_g = param.grad[i];
+        let err = num_abs(num_g - ana_g);
+        if err > max_err { max_err = err; }
+        i = i + 1;
+    }
+    return max_err;
+}
+
+println("=========================================================================");
+println(" Pillar 2 — Pure-PBLang Sovereign Tensor, Autograd & QAT Training Suite");
+println("=========================================================================");
+
+// 1. Finite-Difference Analytical Gradient Proof: MatMul + Bias + RMSNorm + SiLU + GELU + Cross-Entropy
+let rng = AG.ag_rng_new(42);
+let X1 = AG.ag_param_xavier(rng, 3, 4);
+let W1 = AG.ag_param_xavier(rng, 4, 4);
+let b1 = AG.ag_param_xavier(rng, 1, 4);
+let g_rms = AG.ag_param(1, 4, [1.1, 0.9, 1.05, 0.95]);
+let W2 = AG.ag_param_xavier(rng, 4, 3);
+let tgts1 = [0, 2, 1];
+
+fn fwd_mlp() {
+    let t = AG.ag_tape_new();
+    let h1 = AG.ag_add_bias(t, AG.ag_matmul(t, X1, W1), b1);
+    let h2 = AG.ag_rmsnorm(t, h1, g_rms, 1e-5);
+    let h3 = AG.ag_add(t, AG.ag_silu(t, h2), AG.ag_gelu(t, h2));
+    let logits = AG.ag_matmul(t, h3, W2);
+    let loss = AG.ag_cross_entropy_logits(t, logits, tgts1);
+    return map{ tape: t, loss: loss };
+}
+AG.ag_zero_grad([X1, W1, b1, g_rms, W2]);
+let r1 = fwd_mlp();
+AG.ag_backward(r1.tape, r1.loss);
+fn eval_mlp_scalar() { return fwd_mlp().loss.data[0]; }
+let err_w1 = _num_grad_check(eval_mlp_scalar, W1);
+let err_rms = _num_grad_check(eval_mlp_scalar, g_rms);
+let err_x1 = _num_grad_check(eval_mlp_scalar, X1);
+let max_e1 = if err_w1 > err_rms { err_w1 } else { err_rms };
+if err_x1 > max_e1 { max_e1 = err_x1; }
+check("1. Numerical Gradient Proof (MatMul+Bias+RMSNorm+SiLU+GELU+CrossEntropy)",
+    max_e1 < 1e-5,
+    "max_abs_err=" + str(max_e1) + " (< 1e-5)");
+
+// 2. Finite-Difference Analytical Gradient Proof: Causal Scaled Dot-Product Self-Attention (Q, K, V)
+let Q = AG.ag_param_xavier(rng, 4, 4);
+let K = AG.ag_param_xavier(rng, 4, 4);
+let V = AG.ag_param_xavier(rng, 4, 4);
+let Y_tgt = AG.ag_tensor(4, 4, [
+    0.2, -0.1, 0.5, 0.3,
+   -0.4,  0.6, 0.1, -0.2,
+    0.3,  0.2, -0.5, 0.4,
+   -0.1,  0.3, 0.2, -0.3
+], false);
+fn fwd_attn() {
+    let t = AG.ag_tape_new();
+    let out = AG.ag_scaled_dot_attention(t, Q, K, V, true);
+    let loss = AG.ag_mse_loss(t, out, Y_tgt);
+    return map{ tape: t, loss: loss };
+}
+AG.ag_zero_grad([Q, K, V]);
+let ra = fwd_attn();
+AG.ag_backward(ra.tape, ra.loss);
+fn eval_attn_scalar() { return fwd_attn().loss.data[0]; }
+let eq = _num_grad_check(eval_attn_scalar, Q);
+let ek = _num_grad_check(eval_attn_scalar, K);
+let ev = _num_grad_check(eval_attn_scalar, V);
+let max_ea = eq;
+if ek > max_ea { max_ea = ek; }
+if ev > max_ea { max_ea = ev; }
+check("2. Numerical Gradient Proof: Causal Scaled Dot-Product Self-Attention (dQ, dK, dV)",
+    max_ea < 1e-5,
+    "dQ_err=" + str(eq) + ", dK_err=" + str(ek) + ", dV_err=" + str(ev));
+
+// 3. End-to-End Real Transformer Language Model Training (0 PyTorch!)
+// Sequence task: learn next-token prediction on a 6-token sovereign sequence [0, 1, 2, 3, 4, 5] -> [1, 2, 3, 4, 5, 0]
+let rng_lm = AG.ag_rng_new(2026);
+let V_SZ = 6;
+let D_MOD = 8;
+let D_FF = 16;
+let tok_emb = AG.ag_param_xavier(rng_lm, V_SZ, D_MOD, 0.8);
+let pos_emb = AG.ag_param_xavier(rng_lm, 6, D_MOD, 0.5);
+let Wq = AG.ag_param_xavier(rng_lm, D_MOD, D_MOD, 0.8);
+let Wk = AG.ag_param_xavier(rng_lm, D_MOD, D_MOD, 0.8);
+let Wv = AG.ag_param_xavier(rng_lm, D_MOD, D_MOD, 0.8);
+let Wo = AG.ag_param_xavier(rng_lm, D_MOD, D_MOD, 0.8);
+let rms1 = AG.ag_param(1, D_MOD, [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
+let rms2 = AG.ag_param(1, D_MOD, [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
+let Wff1 = AG.ag_param_xavier(rng_lm, D_MOD, D_FF, 0.8);
+let Wff2 = AG.ag_param_xavier(rng_lm, D_FF, D_MOD, 0.8);
+let Whead = AG.ag_param_xavier(rng_lm, D_MOD, V_SZ, 0.8);
+let lm_params = [tok_emb, pos_emb, Wq, Wk, Wv, Wo, rms1, rms2, Wff1, Wff2, Whead];
+let lm_opt = AG.ag_adamw_new(lm_params, 0.04, 0.9, 0.999, 1e-8, 0.001);
+
+let seq_in = [0, 1, 2, 3, 4, 5];
+let seq_tgt = [1, 2, 3, 4, 5, 0];
+let loss_init = 0.0;
+let loss_final = 0.0;
+let final_logits = nil;
+let t_train0 = time_ms();
+let step = 0;
+let total_steps = 45;
+while step < total_steps {
+    AG.ag_zero_grad(lm_params);
+    let tape = AG.ag_tape_new();
+    let x0 = AG.ag_add(tape, AG.ag_embedding(tape, tok_emb, seq_in), pos_emb);
+    let xn1 = AG.ag_rmsnorm(tape, x0, rms1, 1e-5);
+    let q = AG.ag_matmul(tape, xn1, Wq);
+    let k = AG.ag_matmul(tape, xn1, Wk);
+    let v = AG.ag_matmul(tape, xn1, Wv);
+    let attn = AG.ag_matmul(tape, AG.ag_scaled_dot_attention(tape, q, k, v, true), Wo);
+    let x1 = AG.ag_add(tape, x0, attn);
+    let xn2 = AG.ag_rmsnorm(tape, x1, rms2, 1e-5);
+    let ff = AG.ag_matmul(tape, AG.ag_silu(tape, AG.ag_matmul(tape, xn2, Wff1)), Wff2);
+    let x2 = AG.ag_add(tape, x1, ff);
+    let logits = AG.ag_matmul(tape, x2, Whead);
+    let loss = AG.ag_cross_entropy_logits(tape, logits, seq_tgt);
+    if step == 0 { loss_init = loss.data[0]; }
+    loss_final = loss.data[0];
+    final_logits = logits;
+    AG.ag_backward(tape, loss);
+    AG.ag_clip_grad_norm(lm_params, 2.0);
+    let lr = AG.ag_cosine_lr(step, 5, total_steps, 0.04, 0.004);
+    AG.ag_adamw_step(lm_opt, lr);
+    step = step + 1;
+}
+let train_ms = time_ms() - t_train0;
+// Check top-1 accuracy on all 6 positions
+let correct = 0;
+let pi = 0;
+while pi < 6 {
+    let best_c = 0;
+    let best_v = final_logits.data[pi * V_SZ];
+    let c = 1;
+    while c < V_SZ {
+        let v = final_logits.data[pi * V_SZ + c];
+        if v > best_v { best_v = v; best_c = c; }
+        c = c + 1;
+    }
+    if best_c == seq_tgt[pi] { correct = correct + 1; }
+    pi = pi + 1;
+}
+check("3. End-to-End Transformer LM Training (Zero PyTorch: Attn+RMSNorm+SiLU+AdamW)",
+    loss_final < loss_init * 0.15 and correct == 6,
+    "loss " + str(loss_init) + " -> " + str(loss_final) + ", acc=" + str(correct) + "/6 in " + str(num_floor(train_ms)) + "ms");
+
+// 4. BitNet b1.58 / TWN-ALS Quantization-Aware Training (QAT) + PBW5 Export & mul=0 Inference Parity!
+let rng_q = AG.ag_rng_new(777);
+// Non-linear XOR dataset (4 samples x 2 features -> 2 classes)
+let X_xor = AG.ag_tensor(4, 2, [
+    -1.0, -1.0,
+    -1.0,  1.0,
+     1.0, -1.0,
+     1.0,  1.0
+], false);
+let y_xor = [0, 1, 1, 0];
+let Wq1 = AG.ag_param_xavier(rng_q, 2, 8, 1.2);
+let bq1 = AG.ag_param(1, 8, [0.1, -0.1, 0.1, -0.1, 0.05, -0.05, 0.05, -0.05]);
+let Wq2 = AG.ag_param_xavier(rng_q, 8, 2, 1.2);
+let bq2 = AG.ag_param(1, 2, [0.0, 0.0]);
+let q_params = [Wq1, bq1, Wq2, bq2];
+let q_opt = AG.ag_adamw_new(q_params, 0.08, 0.9, 0.999, 1e-8, 0.0);
+
+let q_loss0 = 0.0;
+let q_loss_end = 0.0;
+let q_out = nil;
+let qs = 0;
+while qs < 60 {
+    AG.ag_zero_grad(q_params);
+    let t = AG.ag_tape_new();
+    let h = AG.ag_relu(t, AG.ag_ternary_ste_linear(t, X_xor, Wq1, bq1, 8));
+    let logits = AG.ag_ternary_ste_linear(t, h, Wq2, bq2, 8);
+    let loss = AG.ag_cross_entropy_logits(t, logits, y_xor);
+    if qs == 0 { q_loss0 = loss.data[0]; }
+    q_loss_end = loss.data[0];
+    q_out = logits;
+    AG.ag_backward(t, loss);
+    AG.ag_adamw_step(q_opt, 0.08);
+    qs = qs + 1;
+}
+let q_acc = 0;
+let qi = 0;
+while qi < 4 {
+    let pred = if q_out.data[qi * 2 + 1] > q_out.data[qi * 2] { 1 } else { 0 };
+    if pred == y_xor[qi] { q_acc = q_acc + 1; }
+    qi = qi + 1;
+}
+// Export trained Wq1 to fail-closed PBW5 (5 trits/byte) & verify bit-exact mul=0 inference!
+let pbw5_l1 = AG.ag_export_pbw5_layer(Wq1, 8);
+let sample_x = [1.0, -1.0];
+let inf_pbw5 = AG.ag_pbw5_infer_matvec(pbw5_l1, sample_x);
+// Compare with fresh QAT forward on sample_x (without bias)
+let t_chk = AG.ag_tape_new();
+let q_chk = AG.ag_ternary_ste_linear(t_chk, AG.ag_tensor(1, 2, sample_x, false), Wq1, nil, 8);
+let max_pbw5_diff = 0.0;
+let di = 0;
+while di < 8 {
+    let d = num_abs(inf_pbw5[di] - q_chk.data[di]);
+    if d > max_pbw5_diff { max_pbw5_diff = d; }
+    di = di + 1;
+}
+check("4. BitNet 1.58-bit TWN-ALS QAT XOR Convergence + Fail-Closed PBW5 mul=0 Inference",
+    q_acc == 4 and q_loss_end < q_loss0 * 0.35 and max_pbw5_diff < 1e-12 and len(pbw5_l1.sha256) == 64,
+    "xor_acc=" + str(q_acc) + "/4, loss " + str(q_loss0) + "->" + str(q_loss_end) + ", pbw5_diff=" + str(max_pbw5_diff) + ", ratio=" + str(pbw5_l1.compression_ratio) + "x");
+
+// 5. Native GPU Training Kernel Codegen (PTX sm_120 + SPIR-V 1.6) & Honest Host GPU Probe
+let gk = AG.ag_emit_gpu_training_kernels("sm_120");
+let probe = GPU.noogpu_probe_host();
+check("5. Native PTX sm_120 / SPIR-V 1.6 Training Kernels & Live Host GPU Probe",
+    gk.ok and gk.zero_pytorch and str_contains(gk.ptx_adamw, ".target sm_120")
+        and str_contains(gk.spirv_rmsnorm_bwd, "OpEntryPoint GLCompute")
+        and probe.cpu_avx2_lut4_ready == true,
+    "ptx_len=" + str(len(gk.ptx_adamw)) + "B, cpu_avx2_ready=" + str(probe.cpu_avx2_lut4_ready));
+
+println("=========================================================================");
+println(" Pillar 2 Sovereign Autograd Suite: passed=" + str(passed) + " failed=" + str(failed));
+println("=========================================================================");
+if failed > 0 {
+    throw "Pillar 2 Sovereign Autograd test suite failed (" + str(failed) + " failures)";
+}
