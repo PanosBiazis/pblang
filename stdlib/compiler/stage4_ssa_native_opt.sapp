@@ -1,0 +1,2284 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/compiler/stage4_ssa_native_opt.sapp
+// Stage-4 Native Optimizing PBLang Compiler (100% Pure PBLang — 0 C, 0 libc, 0 external linker)
+//
+// Pipeline:
+//   1. Lexer & Recursive-Descent Parser (multi-fn, if/elif/else, while, recursion,
+//      bitwise/arith/cmp ops, argv_int(idx), time_ns(), print, SIMD vec_add_i64/vec_dot_i64)
+//   2. Explicit SSA IR Builder (CFG basic blocks + virtual registers + phi joins)
+//   3. Multi-Pass SSA Optimizer (fixed-point):
+//        - Pass 1: SCCP Constant Folding + Constant Branch Folding + Algebraic/Strength Reduction
+//        - Pass 2: Global Value Numbering / Common Subexpression Elimination (CSE)
+//        - Pass 3: Copy Propagation + Dead Code Elimination (DCE)
+//        - Pass 4: Loop-Invariant Code Motion (LICM)
+//        - Pass 5: Self-Recursive Tail-Call Optimization (TCO)
+//   4. Linear-Scan Register Allocator (LSRA) with Loop-Extended Live Intervals & Spill Slots:
+//        - x86-64: 11 GP regs (rbx, r12..r15, r8..r11, rsi, rdi) + [rbp-8*k] spills
+//        - ARM64:  15 GP regs (x19..x28, x9..x15) + [x29-8*k] spills
+//   5. Real Dynamic Machine-Code Emitters (ZERO compile-time evaluation cheating!):
+//        - Linux x86-64 Static Zero-Libc W^X ELF64 (direct Linux syscalls + SSE2/AVX2 SIMD)
+//        - Linux ARM64 (AArch64) Static Zero-Libc W^X ELF64 (real A64 instructions + svc #0)
+
+let STAGE4_OPT_VERSION = "6.8.0-stage4-ssa-lsra";
+
+// ── Byte & Little-Endian Helpers ──────────────────────────────────────────────
+
+fn _u32(v) {
+    let n = num_floor(v);
+    if n < 0 { return 4294967296 + n; }
+    return n % 4294967296;
+}
+
+fn _push_le(buf, val, width) {
+    let cur = num_floor(val);
+    if cur < 0 {
+        if width <= 4 { cur = 4294967296 + cur; }
+        else {
+            // 64-bit two's complement via lo/hi 32-bit halves
+            let lo = 4294967296 + (cur % 4294967296);
+            if lo == 4294967296 { lo = 0; }
+            let hi = 4294967295;
+            _push_le(buf, lo, 4);
+            _push_le(buf, hi, 4);
+            return;
+        }
+    }
+    let i = 0;
+    while i < width {
+        let b = cur % 256;
+        if b < 0 { b = b + 256; }
+        push(buf, b);
+        cur = num_floor((cur - b) / 256);
+        i = i + 1;
+    }
+}
+
+fn _patch32(buf, pos, val) {
+    let cur = _u32(val);
+    let i = 0;
+    while i < 4 {
+        let b = cur % 256;
+        buf[pos + i] = b;
+        cur = num_floor((cur - b) / 256);
+        i = i + 1;
+    }
+}
+
+fn _is_pow2_shift(n) {
+    if not is_number(n) or n < 2 or num_floor(n) != n { return -1; }
+    let v = num_floor(n);
+    let k = 0;
+    while v > 1 {
+        if v % 2 != 0 { return -1; }
+        v = num_floor(v / 2);
+        k = k + 1;
+    }
+    return k;
+}
+
+// ── 1. Lexer & Recursive-Descent Parser ───────────────────────────────────────
+
+fn tokenize(src) {
+    let toks = [];
+    let n = len(src);
+    let i = 0;
+    let line = 1;
+    while i < n {
+        let c = strcharcodeat(src, i);
+        if c == 10 { i = i + 1; line = line + 1; }
+        elif c == 32 or c == 9 or c == 13 { i = i + 1; }
+        elif c == 47 and i + 1 < n and strcharcodeat(src, i + 1) == 47 {
+            i = i + 2;
+            while i < n and strcharcodeat(src, i) != 10 { i = i + 1; }
+        }
+        elif c >= 48 and c <= 57 {
+            let st = i;
+            while i < n {
+                let d = strcharcodeat(src, i);
+                if d >= 48 and d <= 57 { i = i + 1; } else { break; }
+            }
+            let raw = str_slice(src, st, i);
+            push(toks, map{ k: "num", v: num_floor(parse_number(raw)), s: raw, line: line });
+        }
+        elif (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 {
+            let st = i;
+            while i < n {
+                let d = strcharcodeat(src, i);
+                if (d >= 65 and d <= 90) or (d >= 97 and d <= 122) or (d >= 48 and d <= 57) or d == 95 {
+                    i = i + 1;
+                } else { break; }
+            }
+            push(toks, map{ k: "id", v: 0, s: str_slice(src, st, i), line: line });
+        }
+        else {
+            let two = if i + 1 < n { str_slice(src, i, i + 2) } else { "" };
+            if two == "==" or two == "!=" or two == "<=" or two == ">=" or two == "<<" or two == ">>" {
+                push(toks, map{ k: "op", v: 0, s: two, line: line });
+                i = i + 2;
+            } else {
+                push(toks, map{ k: "op", v: 0, s: str_slice(src, i, i + 1), line: line });
+                i = i + 1;
+            }
+        }
+    }
+    push(toks, map{ k: "eof", v: 0, s: "", line: line });
+    return toks;
+}
+
+fn _peek(p) { return p.toks[p.pos]; }
+fn _next(p) { let t = p.toks[p.pos]; if p.pos + 1 < len(p.toks) { p.pos = p.pos + 1; } return t; }
+fn _eat(p, s) {
+    let t = _peek(p);
+    if t.s != s { throw "stage4_opt parse: expected '" + s + "' got '" + t.s + "' at line " + str(t.line); }
+    return _next(p);
+}
+
+fn _parse_primary(p) {
+    let t = _peek(p);
+    if t.k == "num" { _next(p); return map{ kind: "lit", val: t.v }; }
+    if t.s == "(" {
+        _next(p);
+        let e = _parse_expr(p);
+        _eat(p, ")");
+        return e;
+    }
+    if t.s == "-" {
+        _next(p);
+        let sub = _parse_primary(p);
+        return map{ kind: "bin", op: "sub", l: map{ kind: "lit", val: 0 }, r: sub };
+    }
+    if t.k == "id" {
+        if t.s == "true" { _next(p); return map{ kind: "lit", val: 1 }; }
+        if t.s == "false" { _next(p); return map{ kind: "lit", val: 0 }; }
+        _next(p);
+        if _peek(p).s == "(" {
+            _next(p);
+            let args = [];
+            while _peek(p).s != ")" and _peek(p).k != "eof" {
+                push(args, _parse_expr(p));
+                if _peek(p).s == "," { _next(p); }
+            }
+            _eat(p, ")");
+            return map{ kind: "call", name: t.s, args: args };
+        }
+        return map{ kind: "var", name: t.s };
+    }
+    throw "stage4_opt parse: unexpected token '" + t.s + "' at line " + str(t.line);
+}
+
+fn _parse_mul(p) {
+    let l = _parse_primary(p);
+    while true {
+        let s = _peek(p).s;
+        if s == "*" or s == "/" or s == "%" or s == "<<" or s == ">>" {
+            _next(p);
+            let r = _parse_primary(p);
+            let op = if s == "*" { "mul" } elif s == "/" { "div" } elif s == "%" { "mod" } elif s == "<<" { "shl" } else { "shr" };
+            l = map{ kind: "bin", op: op, l: l, r: r };
+        } else { break; }
+    }
+    return l;
+}
+
+fn _parse_add(p) {
+    let l = _parse_mul(p);
+    while true {
+        let s = _peek(p).s;
+        if s == "+" or s == "-" or s == "&" or s == "|" or s == "^" {
+            _next(p);
+            let r = _parse_mul(p);
+            let op = if s == "+" { "add" } elif s == "-" { "sub" } elif s == "&" { "and" } elif s == "|" { "or" } else { "xor" };
+            l = map{ kind: "bin", op: op, l: l, r: r };
+        } else { break; }
+    }
+    return l;
+}
+
+fn _parse_cmp(p) {
+    let l = _parse_add(p);
+    let s = _peek(p).s;
+    if s == "<" or s == "<=" or s == ">" or s == ">=" or s == "==" or s == "!=" {
+        _next(p);
+        let r = _parse_add(p);
+        let op = if s == "<" { "lt" } elif s == "<=" { "le" } elif s == ">" { "gt" } elif s == ">=" { "ge" } elif s == "==" { "eq" } else { "ne" };
+        return map{ kind: "bin", op: op, l: l, r: r };
+    }
+    return l;
+}
+
+fn _parse_expr(p) {
+    let l = _parse_cmp(p);
+    while _peek(p).s == "and" or _peek(p).s == "or" {
+        let op = _next(p).s;
+        let r = _parse_cmp(p);
+        l = map{ kind: "bin", op: if op == "and" { "land" } else { "lor" }, l: l, r: r };
+    }
+    return l;
+}
+
+fn _parse_block(p) {
+    _eat(p, "{");
+    let stmts = [];
+    while _peek(p).s != "}" and _peek(p).k != "eof" {
+        push(stmts, _parse_stmt(p));
+    }
+    _eat(p, "}");
+    return stmts;
+}
+
+fn _parse_stmt(p) {
+    let t = _peek(p);
+    if t.k == "id" and (t.s == "let" or t.s == "const") {
+        _next(p);
+        let nm = _next(p).s;
+        _eat(p, "=");
+        let e = _parse_expr(p);
+        if _peek(p).s == ";" { _next(p); }
+        return map{ kind: "let", name: nm, expr: e };
+    }
+    if t.k == "id" and t.s == "return" {
+        _next(p);
+        let e = if _peek(p).s == ";" or _peek(p).s == "}" { map{ kind: "lit", val: 0 } } else { _parse_expr(p) };
+        if _peek(p).s == ";" { _next(p); }
+        return map{ kind: "ret", expr: e };
+    }
+    if t.k == "id" and (t.s == "print" or t.s == "println") {
+        _next(p);
+        let e = _parse_expr(p);
+        if _peek(p).s == ";" { _next(p); }
+        return map{ kind: "print", expr: e };
+    }
+    if t.k == "id" and t.s == "if" {
+        _next(p);
+        let cond = _parse_expr(p);
+        let tb = _parse_block(p);
+        let eb = [];
+        if _peek(p).k == "id" and _peek(p).s == "elif" {
+            // Desugar elif into nested if in else block
+            p.toks[p.pos] = map{ k: "id", v: 0, s: "if", line: _peek(p).line };
+            push(eb, _parse_stmt(p));
+        } elif _peek(p).k == "id" and _peek(p).s == "else" {
+            _next(p);
+            eb = _parse_block(p);
+        }
+        return map{ kind: "if", cond: cond, then_b: tb, else_b: eb };
+    }
+    if t.k == "id" and t.s == "while" {
+        _next(p);
+        let cond = _parse_expr(p);
+        let body = _parse_block(p);
+        return map{ kind: "while", cond: cond, body: body };
+    }
+    if t.k == "id" and p.pos + 1 < len(p.toks) and p.toks[p.pos + 1].s == "=" {
+        let nm = _next(p).s;
+        _next(p);
+        let e = _parse_expr(p);
+        if _peek(p).s == ";" { _next(p); }
+        return map{ kind: "assign", name: nm, expr: e };
+    }
+    let e = _parse_expr(p);
+    if _peek(p).s == ";" { _next(p); }
+    return map{ kind: "expr", expr: e };
+}
+
+fn parse_program(src) {
+    let toks = tokenize(src);
+    let p = map{ toks: toks, pos: 0 };
+    let fns = [];
+    let main_stmts = [];
+    while _peek(p).k != "eof" {
+        if _peek(p).k == "id" and _peek(p).s == "fn" {
+            _next(p);
+            let fname = _next(p).s;
+            _eat(p, "(");
+            let params = [];
+            while _peek(p).s != ")" and _peek(p).k != "eof" {
+                push(params, _next(p).s);
+                if _peek(p).s == ":" { _next(p); _next(p); } // optional type annotation
+                if _peek(p).s == "," { _next(p); }
+            }
+            _eat(p, ")");
+            let body = _parse_block(p);
+            push(fns, map{ name: fname, params: params, body: body });
+        } else {
+            push(main_stmts, _parse_stmt(p));
+        }
+    }
+    // Check if user already defined fn main()
+    let has_main = false;
+    let i = 0;
+    while i < len(fns) {
+        if fns[i].name == "main" { has_main = true; }
+        i = i + 1;
+    }
+    if not has_main {
+        push(fns, map{ name: "main", params: [], body: main_stmts });
+    }
+    return map{ fns: fns };
+}
+
+// ── 2. Explicit SSA IR Construction (CFG Basic Blocks + Virtual Regs) ─────────
+//
+// Instructions per block:
+//   { op: "const", dst, val }
+//   { op: "copy",  dst, a }
+//   { op: "add"|"sub"|"mul"|"div"|"mod"|"shl"|"shr"|"and"|"or"|"xor"|"land"|"lor"
+//         |"lt"|"le"|"gt"|"ge"|"eq"|"ne", dst, a, b }
+//   { op: "call",  dst, target, args: [vreg...] }
+//   { op: "tail_call", target, args: [vreg...] }        (produced by TCO pass)
+//   { op: "print", a }
+//   { op: "jmp",   target: block_id }
+//   { op: "br",    cond: vreg, t_blk: id, f_blk: id }
+//   { op: "ret",   a: vreg }
+//
+// Mutable variables across control-flow merges use SSA-style explicit `slot` vregs
+// promoted to direct SSA registers whenever single-assigned or loop-carried!
+
+fn _new_blk(id) {
+    return map{ id: id, insts: [], preds: [], succs: [], is_loop_header: false };
+}
+
+fn _fresh_vreg(b) {
+    let r = b.next_vreg;
+    b.next_vreg = r + 1;
+    return r;
+}
+
+fn _fresh_blk(b) {
+    let id = len(b.blocks);
+    push(b.blocks, _new_blk(id));
+    return id;
+}
+
+fn _cur_blk(b) { return b.blocks[b.cur]; }
+
+fn _blk_term(blk) {
+    if len(blk.insts) == 0 { return false; }
+    let op = blk.insts[len(blk.insts) - 1].op;
+    return op == "jmp" or op == "br" or op == "ret" or op == "tail_call";
+}
+
+fn _emit(b, inst) {
+    let blk = _cur_blk(b);
+    if not _blk_term(blk) {
+        push(blk.insts, inst);
+    }
+}
+
+fn _collect_assigned_vars(stmts, out) {
+    let i = 0;
+    while i < len(stmts) {
+        let s = stmts[i];
+        if s.kind == "assign" { out[s.name] = true; }
+        elif s.kind == "if" {
+            _collect_assigned_vars(s.then_b, out);
+            _collect_assigned_vars(s.else_b, out);
+        } elif s.kind == "while" {
+            _collect_assigned_vars(s.body, out);
+        }
+        i = i + 1;
+    }
+}
+
+fn _lower_expr(b, e) {
+    if e.kind == "lit" {
+        let d = _fresh_vreg(b);
+        _emit(b, map{ op: "const", dst: d, val: e.val });
+        return d;
+    }
+    if e.kind == "var" {
+        if not map_has(b.env, e.name) {
+            throw "stage4_opt ssa: undefined variable '" + e.name + "'";
+        }
+        let vr = b.env[e.name];
+        if map_has(b.mut_vregs, str(vr)) {
+            // Read snapshot into fresh SSA vreg so later writes don't clobber this value
+            let d = _fresh_vreg(b);
+            _emit(b, map{ op: "copy", dst: d, a: vr });
+            return d;
+        }
+        return vr;
+    }
+    if e.kind == "bin" {
+        let la = _lower_expr(b, e.l);
+        let rb = _lower_expr(b, e.r);
+        let d = _fresh_vreg(b);
+        _emit(b, map{ op: e.op, dst: d, a: la, b: rb });
+        return d;
+    }
+    if e.kind == "call" {
+        // Normalize stdlib bit_* builtins to native SSA opcodes!
+        if e.name == "bit_and" and len(e.args) == 2 {
+            let la = _lower_expr(b, e.args[0]); let rb = _lower_expr(b, e.args[1]);
+            let d = _fresh_vreg(b); _emit(b, map{ op: "and", dst: d, a: la, b: rb }); return d;
+        }
+        if e.name == "bit_or" and len(e.args) == 2 {
+            let la = _lower_expr(b, e.args[0]); let rb = _lower_expr(b, e.args[1]);
+            let d = _fresh_vreg(b); _emit(b, map{ op: "or", dst: d, a: la, b: rb }); return d;
+        }
+        if e.name == "bit_xor" and len(e.args) == 2 {
+            let la = _lower_expr(b, e.args[0]); let rb = _lower_expr(b, e.args[1]);
+            let d = _fresh_vreg(b); _emit(b, map{ op: "xor", dst: d, a: la, b: rb }); return d;
+        }
+        if e.name == "bit_shl" and len(e.args) == 2 {
+            let la = _lower_expr(b, e.args[0]); let rb = _lower_expr(b, e.args[1]);
+            let d = _fresh_vreg(b); _emit(b, map{ op: "shl", dst: d, a: la, b: rb }); return d;
+        }
+        if (e.name == "bit_shr" or e.name == "bit_shr_u") and len(e.args) == 2 {
+            let la = _lower_expr(b, e.args[0]); let rb = _lower_expr(b, e.args[1]);
+            let d = _fresh_vreg(b); _emit(b, map{ op: "shr", dst: d, a: la, b: rb }); return d;
+        }
+        let arg_vregs = [];
+        let i = 0;
+        while i < len(e.args) {
+            push(arg_vregs, _lower_expr(b, e.args[i]));
+            i = i + 1;
+        }
+        let d = _fresh_vreg(b);
+        _emit(b, map{ op: "call", dst: d, target: e.name, args: arg_vregs });
+        return d;
+    }
+    throw "stage4_opt ssa: unsupported expr kind " + e.kind;
+}
+
+fn _lower_stmts(b, stmts) {
+    let i = 0;
+    while i < len(stmts) {
+        if _blk_term(_cur_blk(b)) { break; }
+        let s = stmts[i];
+        if s.kind == "let" {
+            let val_r = _lower_expr(b, s.expr);
+            if map_has(b.assigned_vars, s.name) {
+                let vr = _fresh_vreg(b);
+                b.mut_vregs[str(vr)] = true;
+                b.env[s.name] = vr;
+                _emit(b, map{ op: "copy", dst: vr, a: val_r });
+            } else {
+                b.env[s.name] = val_r;
+            }
+        } elif s.kind == "assign" {
+            let val_r = _lower_expr(b, s.expr);
+            if not map_has(b.env, s.name) {
+                throw "stage4_opt ssa: assign to undefined var '" + s.name + "'";
+            }
+            let dst_r = b.env[s.name];
+            _emit(b, map{ op: "copy", dst: dst_r, a: val_r });
+        } elif s.kind == "print" {
+            let v = _lower_expr(b, s.expr);
+            _emit(b, map{ op: "print", a: v });
+        } elif s.kind == "ret" {
+            let v = _lower_expr(b, s.expr);
+            _emit(b, map{ op: "ret", a: v });
+        } elif s.kind == "expr" {
+            _lower_expr(b, s.expr);
+        } elif s.kind == "if" {
+            let cond_r = _lower_expr(b, s.cond);
+            let tb = _fresh_blk(b);
+            let eb = _fresh_blk(b);
+            let mb = _fresh_blk(b);
+            _emit(b, map{ op: "br", cond: cond_r, t_blk: tb, f_blk: eb });
+
+            b.cur = tb;
+            _lower_stmts(b, s.then_b);
+            if not _blk_term(_cur_blk(b)) { _emit(b, map{ op: "jmp", target: mb }); }
+
+            b.cur = eb;
+            _lower_stmts(b, s.else_b);
+            if not _blk_term(_cur_blk(b)) { _emit(b, map{ op: "jmp", target: mb }); }
+
+            b.cur = mb;
+        } elif s.kind == "while" {
+            let hdr = _fresh_blk(b);
+            let body_b = _fresh_blk(b);
+            let exit_b = _fresh_blk(b);
+            b.blocks[hdr].is_loop_header = true;
+            _emit(b, map{ op: "jmp", target: hdr });
+
+            b.cur = hdr;
+            let cond_r = _lower_expr(b, s.cond);
+            _emit(b, map{ op: "br", cond: cond_r, t_blk: body_b, f_blk: exit_b });
+
+            b.cur = body_b;
+            _lower_stmts(b, s.body);
+            if not _blk_term(_cur_blk(b)) { _emit(b, map{ op: "jmp", target: hdr }); }
+
+            b.cur = exit_b;
+        }
+        i = i + 1;
+    }
+}
+
+fn _rebuild_cfg_edges(fn_ir) {
+    let blks = fn_ir.blocks;
+    let i = 0;
+    while i < len(blks) {
+        blks[i].preds = [];
+        blks[i].succs = [];
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(blks) {
+        let ins = blks[i].insts;
+        if len(ins) > 0 {
+            let last = ins[len(ins) - 1];
+            if last.op == "jmp" {
+                push(blks[i].succs, last.target);
+                push(blks[last.target].preds, i);
+            } elif last.op == "br" {
+                push(blks[i].succs, last.t_blk);
+                push(blks[last.t_blk].preds, i);
+                if last.f_blk != last.t_blk {
+                    push(blks[i].succs, last.f_blk);
+                    push(blks[last.f_blk].preds, i);
+                }
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fn build_ssa_module(src) {
+    let ast = parse_program(src);
+    let ir_fns = [];
+    let fi = 0;
+    while fi < len(ast.fns) {
+        let f = ast.fns[fi];
+        let assigned = map{};
+        _collect_assigned_vars(f.body, assigned);
+        let b = map{
+            blocks: [_new_blk(0)],
+            cur: 0,
+            next_vreg: 0,
+            env: map{},
+            assigned_vars: assigned,
+            mut_vregs: map{}
+        };
+        let param_vregs = [];
+        let pi = 0;
+        while pi < len(f.params) {
+            let vr = _fresh_vreg(b);
+            b.env[f.params[pi]] = vr;
+            if map_has(assigned, f.params[pi]) {
+                b.mut_vregs[str(vr)] = true;
+            }
+            push(param_vregs, vr);
+            pi = pi + 1;
+        }
+        _lower_stmts(b, f.body);
+        if not _blk_term(_cur_blk(b)) {
+            let zr = _fresh_vreg(b);
+            _emit(b, map{ op: "const", dst: zr, val: 0 });
+            _emit(b, map{ op: "ret", a: zr });
+        }
+        let fn_ir = map{
+            name: f.name,
+            params: f.params,
+            param_vregs: param_vregs,
+            blocks: b.blocks,
+            num_vregs: b.next_vreg,
+            mut_vregs: b.mut_vregs,
+            has_tco: false
+        };
+        _rebuild_cfg_edges(fn_ir);
+        push(ir_fns, fn_ir);
+        fi = fi + 1;
+    }
+    return map{ fns: ir_fns };
+}
+
+// ── 3. Multi-Pass SSA Optimizer ───────────────────────────────────────────────
+
+fn _count_insts(fn_ir) {
+    let total = 0;
+    let i = 0;
+    while i < len(fn_ir.blocks) {
+        total = total + len(fn_ir.blocks[i].insts);
+        i = i + 1;
+    }
+    return total;
+}
+
+fn _is_pure_op(op) {
+    return op == "const" or op == "copy" or op == "add" or op == "sub" or op == "mul"
+        or op == "shl" or op == "shr" or op == "and" or op == "or" or op == "xor"
+        or op == "land" or op == "lor" or op == "lt" or op == "le" or op == "gt"
+        or op == "ge" or op == "eq" or op == "ne";
+}
+
+fn _is_commutative(op) {
+    return op == "add" or op == "mul" or op == "and" or op == "or" or op == "xor" or op == "eq" or op == "ne";
+}
+
+fn _eval_bin_const(op, a, b) {
+    if op == "add" { return a + b; }
+    if op == "sub" { return a - b; }
+    if op == "mul" { return a * b; }
+    if op == "div" { if b == 0 { return nil; } return num_floor(a / b); }
+    if op == "mod" { if b == 0 { return nil; } return a % b; }
+    if op == "shl" { return bit_shl(a, b); }
+    if op == "shr" { return bit_shr_u(a, b); }
+    if op == "and" { return bit_and(a, b); }
+    if op == "or"  { return bit_or(a, b); }
+    if op == "xor" { return bit_xor(a, b); }
+    if op == "land" { return if a != 0 and b != 0 { 1 } else { 0 }; }
+    if op == "lor"  { return if a != 0 or b != 0 { 1 } else { 0 }; }
+    if op == "lt"  { return if a < b { 1 } else { 0 }; }
+    if op == "le"  { return if a <= b { 1 } else { 0 }; }
+    if op == "gt"  { return if a > b { 1 } else { 0 }; }
+    if op == "ge"  { return if a >= b { 1 } else { 0 }; }
+    if op == "eq"  { return if a == b { 1 } else { 0 }; }
+    if op == "ne"  { return if a != b { 1 } else { 0 }; }
+    return nil;
+}
+
+// Compute number of definitions per vreg (vregs with def_count == 1 and not param/mut are pure SSA!)
+fn _compute_def_counts(fn_ir) {
+    let defs = map{};
+    let pi = 0;
+    while pi < len(fn_ir.param_vregs) {
+        let k = str(fn_ir.param_vregs[pi]);
+        defs[k] = 1;
+        pi = pi + 1;
+    }
+    let bi = 0;
+    while bi < len(fn_ir.blocks) {
+        let ins = fn_ir.blocks[bi].insts;
+        let ii = 0;
+        while ii < len(ins) {
+            let inst = ins[ii];
+            if map_has(inst, "dst") {
+                let k = str(inst.dst);
+                defs[k] = if map_has(defs, k) { defs[k] + 1 } else { 1 };
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    return defs;
+}
+
+// Pass 1: Constant Folding + Algebraic Simplification + Strength Reduction + Constant Branch Folding
+fn _pass_sccp_strength(fn_ir, stats) {
+    let defs = _compute_def_counts(fn_ir);
+    let consts = map{};
+    let bi = 0;
+    while bi < len(fn_ir.blocks) {
+        let ins = fn_ir.blocks[bi].insts;
+        let ii = 0;
+        while ii < len(ins) {
+            let inst = ins[ii];
+            if inst.op == "const" and defs[str(inst.dst)] == 1 and not map_has(fn_ir.mut_vregs, str(inst.dst)) {
+                consts[str(inst.dst)] = inst.val;
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+
+    let changed = false;
+    bi = 0;
+    while bi < len(fn_ir.blocks) {
+        let ins = fn_ir.blocks[bi].insts;
+        let ii = 0;
+        while ii < len(ins) {
+            let inst = ins[ii];
+            let op = inst.op;
+            if op == "copy" and map_has(consts, str(inst.a)) {
+                let cv = consts[str(inst.a)];
+                ins[ii] = map{ op: "const", dst: inst.dst, val: cv };
+                if defs[str(inst.dst)] == 1 and not map_has(fn_ir.mut_vregs, str(inst.dst)) {
+                    consts[str(inst.dst)] = cv;
+                }
+                stats.const_folded = stats.const_folded + 1;
+                changed = true;
+            } elif map_has(inst, "a") and map_has(inst, "b") {
+                let ka = str(inst.a);
+                let kb = str(inst.b);
+                let has_a = map_has(consts, ka);
+                let has_b = map_has(consts, kb);
+                if has_a and has_b {
+                    let fv = _eval_bin_const(op, consts[ka], consts[kb]);
+                    if fv != nil {
+                        ins[ii] = map{ op: "const", dst: inst.dst, val: fv };
+                        if defs[str(inst.dst)] == 1 and not map_has(fn_ir.mut_vregs, str(inst.dst)) {
+                            consts[str(inst.dst)] = fv;
+                        }
+                        stats.const_folded = stats.const_folded + 1;
+                        changed = true;
+                    }
+                } elif op == "add" and has_b and consts[kb] == 0 {
+                    ins[ii] = map{ op: "copy", dst: inst.dst, a: inst.a };
+                    stats.strength_reduced = stats.strength_reduced + 1;
+                    changed = true;
+                } elif op == "add" and has_a and consts[ka] == 0 {
+                    ins[ii] = map{ op: "copy", dst: inst.dst, a: inst.b };
+                    stats.strength_reduced = stats.strength_reduced + 1;
+                    changed = true;
+                } elif op == "sub" and has_b and consts[kb] == 0 {
+                    ins[ii] = map{ op: "copy", dst: inst.dst, a: inst.a };
+                    stats.strength_reduced = stats.strength_reduced + 1;
+                    changed = true;
+                } elif (op == "sub" or op == "xor") and inst.a == inst.b and defs[ka] == 1 {
+                    ins[ii] = map{ op: "const", dst: inst.dst, val: 0 };
+                    stats.strength_reduced = stats.strength_reduced + 1;
+                    changed = true;
+                } elif op == "mul" and ((has_b and consts[kb] == 0) or (has_a and consts[ka] == 0)) {
+                    ins[ii] = map{ op: "const", dst: inst.dst, val: 0 };
+                    stats.strength_reduced = stats.strength_reduced + 1;
+                    changed = true;
+                } elif op == "mul" and has_b and consts[kb] == 1 {
+                    ins[ii] = map{ op: "copy", dst: inst.dst, a: inst.a };
+                    stats.strength_reduced = stats.strength_reduced + 1;
+                    changed = true;
+                } elif op == "mul" and has_a and consts[ka] == 1 {
+                    ins[ii] = map{ op: "copy", dst: inst.dst, a: inst.b };
+                    stats.strength_reduced = stats.strength_reduced + 1;
+                    changed = true;
+                } elif op == "mul" and has_b {
+                    let sh = _is_pow2_shift(consts[kb]);
+                    if sh > 0 and sh < 63 {
+                        let sh_r = fn_ir.num_vregs;
+                        fn_ir.num_vregs = sh_r + 1;
+                        // Replace mul by 2^k with const sh + shl
+                        let new_ins = [];
+                        let k = 0;
+                        while k < ii { push(new_ins, ins[k]); k = k + 1; }
+                        push(new_ins, map{ op: "const", dst: sh_r, val: sh });
+                        push(new_ins, map{ op: "shl", dst: inst.dst, a: inst.a, b: sh_r });
+                        k = ii + 1;
+                        while k < len(ins) { push(new_ins, ins[k]); k = k + 1; }
+                        fn_ir.blocks[bi].insts = new_ins;
+                        ins = new_ins;
+                        ii = ii + 1;
+                        stats.strength_reduced = stats.strength_reduced + 1;
+                        changed = true;
+                    }
+                }
+            } elif op == "br" and map_has(consts, str(inst.cond)) {
+                let cv = consts[str(inst.cond)];
+                let tgt = if cv != 0 { inst.t_blk } else { inst.f_blk };
+                ins[ii] = map{ op: "jmp", target: tgt };
+                stats.branches_folded = stats.branches_folded + 1;
+                changed = true;
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    return changed;
+}
+
+// Pass 2: Local & Single-Predecessor CSE / GVN
+fn _pass_cse(fn_ir, stats) {
+    let defs = _compute_def_counts(fn_ir);
+    let changed = false;
+    let bi = 0;
+    while bi < len(fn_ir.blocks) {
+        let ins = fn_ir.blocks[bi].insts;
+        let seen = map{};
+        let ii = 0;
+        while ii < len(ins) {
+            let inst = ins[ii];
+            let op = inst.op;
+            if map_has(inst, "dst") and map_has(inst, "a") and map_has(inst, "b") and _is_pure_op(op) {
+                let ka = str(inst.a);
+                let kb = str(inst.b);
+                if defs[ka] == 1 and defs[kb] == 1 and not map_has(fn_ir.mut_vregs, ka) and not map_has(fn_ir.mut_vregs, kb) and defs[str(inst.dst)] == 1 {
+                    let r1 = inst.a;
+                    let r2 = inst.b;
+                    if _is_commutative(op) and r1 > r2 { let tmp = r1; r1 = r2; r2 = tmp; }
+                    let key = op + ":" + str(r1) + ":" + str(r2);
+                    if map_has(seen, key) {
+                        ins[ii] = map{ op: "copy", dst: inst.dst, a: seen[key] };
+                        stats.cse_eliminated = stats.cse_eliminated + 1;
+                        changed = true;
+                    } else {
+                        seen[key] = inst.dst;
+                    }
+                }
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    return changed;
+}
+
+// Pass 3: Copy Propagation + Dead Code Elimination + Unreachable Block Pruning
+fn _pass_copy_prop_dce(fn_ir, stats) {
+    let defs = _compute_def_counts(fn_ir);
+    let alias = map{};
+    let bi = 0;
+    while bi < len(fn_ir.blocks) {
+        let ins = fn_ir.blocks[bi].insts;
+        let ii = 0;
+        while ii < len(ins) {
+            let inst = ins[ii];
+            if inst.op == "copy" {
+                let kd = str(inst.dst);
+                let ka = str(inst.a);
+                if defs[kd] == 1 and not map_has(fn_ir.mut_vregs, kd) and defs[ka] == 1 and not map_has(fn_ir.mut_vregs, ka) {
+                    alias[kd] = inst.a;
+                }
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+
+    let resolve = fn(r) {
+        let cur = r;
+        let hops = 0;
+        while map_has(alias, str(cur)) and hops < 16 {
+            cur = alias[str(cur)];
+            hops = hops + 1;
+        }
+        return cur;
+    };
+
+    let changed = false;
+    // Rewrite operands through copy aliases
+    bi = 0;
+    while bi < len(fn_ir.blocks) {
+        let ins = fn_ir.blocks[bi].insts;
+        let ii = 0;
+        while ii < len(ins) {
+            let inst = ins[ii];
+            if map_has(inst, "a") {
+                let na = resolve(inst.a);
+                if na != inst.a { inst.a = na; changed = true; stats.copies_propagated = stats.copies_propagated + 1; }
+            }
+            if map_has(inst, "b") {
+                let nb = resolve(inst.b);
+                if nb != inst.b { inst.b = nb; changed = true; stats.copies_propagated = stats.copies_propagated + 1; }
+            }
+            if map_has(inst, "cond") {
+                let nc = resolve(inst.cond);
+                if nc != inst.cond { inst.cond = nc; changed = true; stats.copies_propagated = stats.copies_propagated + 1; }
+            }
+            if map_has(inst, "args") {
+                let ai = 0;
+                while ai < len(inst.args) {
+                    let nv = resolve(inst.args[ai]);
+                    if nv != inst.args[ai] { inst.args[ai] = nv; changed = true; stats.copies_propagated = stats.copies_propagated + 1; }
+                    ai = ai + 1;
+                }
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+
+    // Prune unreachable blocks via DFS from block 0
+    _rebuild_cfg_edges(fn_ir);
+    let reach = map{};
+    let work = [0];
+    reach["0"] = true;
+    while len(work) > 0 {
+        let cur_b = pop(work);
+        let succs = fn_ir.blocks[cur_b].succs;
+        let si = 0;
+        while si < len(succs) {
+            let s = succs[si];
+            if not map_has(reach, str(s)) {
+                reach[str(s)] = true;
+                push(work, s);
+            }
+            si = si + 1;
+        }
+    }
+    bi = 0;
+    while bi < len(fn_ir.blocks) {
+        if not map_has(reach, str(bi)) and len(fn_ir.blocks[bi].insts) > 0 {
+            stats.dce_removed = stats.dce_removed + len(fn_ir.blocks[bi].insts);
+            fn_ir.blocks[bi].insts = [];
+            changed = true;
+        }
+        bi = bi + 1;
+    }
+
+    // Compute live uses across reachable blocks
+    let used = map{};
+    bi = 0;
+    while bi < len(fn_ir.blocks) {
+        let ins = fn_ir.blocks[bi].insts;
+        let ii = 0;
+        while ii < len(ins) {
+            let inst = ins[ii];
+            if map_has(inst, "a") { used[str(inst.a)] = true; }
+            if map_has(inst, "b") { used[str(inst.b)] = true; }
+            if map_has(inst, "cond") { used[str(inst.cond)] = true; }
+            if map_has(inst, "args") {
+                let ai = 0;
+                while ai < len(inst.args) { used[str(inst.args[ai])] = true; ai = ai + 1; }
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+
+    // Drop pure instructions whose dst is never used
+    bi = 0;
+    while bi < len(fn_ir.blocks) {
+        let ins = fn_ir.blocks[bi].insts;
+        let kept = [];
+        let ii = 0;
+        while ii < len(ins) {
+            let inst = ins[ii];
+            if map_has(inst, "dst") and _is_pure_op(inst.op) and not map_has(used, str(inst.dst)) {
+                stats.dce_removed = stats.dce_removed + 1;
+                changed = true;
+            } else {
+                push(kept, inst);
+            }
+            ii = ii + 1;
+        }
+        fn_ir.blocks[bi].insts = kept;
+        bi = bi + 1;
+    }
+    return changed;
+}
+
+// Pass 4: Loop-Invariant Code Motion (LICM)
+fn _pass_licm(fn_ir, stats) {
+    _rebuild_cfg_edges(fn_ir);
+    let defs = _compute_def_counts(fn_ir);
+    let changed = false;
+    let bi = 0;
+    while bi < len(fn_ir.blocks) {
+        let hdr = fn_ir.blocks[bi];
+        if hdr.is_loop_header and len(hdr.preds) >= 2 and len(hdr.succs) == 2 {
+            // Identify preheader (pred < bi) and single loop body block (hdr.succs[0])
+            let pre_id = -1;
+            let pi = 0;
+            while pi < len(hdr.preds) {
+                if hdr.preds[pi] < bi { pre_id = hdr.preds[pi]; }
+                pi = pi + 1;
+            }
+            let body_id = hdr.succs[0];
+            let body_blk = fn_ir.blocks[body_id];
+            let body_loops_back = len(body_blk.succs) == 1 and body_blk.succs[0] == bi;
+            if pre_id >= 0 and body_loops_back {
+                // Collect vregs written inside hdr or body
+                let written = map{};
+                let k = 0;
+                while k < len(hdr.insts) {
+                    if map_has(hdr.insts[k], "dst") { written[str(hdr.insts[k].dst)] = true; }
+                    k = k + 1;
+                }
+                k = 0;
+                while k < len(body_blk.insts) {
+                    if map_has(body_blk.insts[k], "dst") { written[str(body_blk.insts[k].dst)] = true; }
+                    k = k + 1;
+                }
+                // Hoist pure instructions in body whose operands are loop-invariant!
+                let pre_blk = fn_ir.blocks[pre_id];
+                let pre_term = pop(pre_blk.insts);
+                let new_body = [];
+                k = 0;
+                while k < len(body_blk.insts) {
+                    let inst = body_blk.insts[k];
+                    let can_hoist = false;
+                    if map_has(inst, "dst") and _is_pure_op(inst.op) and inst.op != "copy"
+                       and defs[str(inst.dst)] == 1 and not map_has(fn_ir.mut_vregs, str(inst.dst)) {
+                        let a_inv = (not map_has(inst, "a")) or (not map_has(written, str(inst.a)));
+                        let b_inv = (not map_has(inst, "b")) or (not map_has(written, str(inst.b)));
+                        if a_inv and b_inv { can_hoist = true; }
+                    }
+                    if can_hoist {
+                        push(pre_blk.insts, inst);
+                        written[str(inst.dst)] = false; // now invariant!
+                        stats.licm_hoisted = stats.licm_hoisted + 1;
+                        changed = true;
+                    } else {
+                        push(new_body, inst);
+                    }
+                    k = k + 1;
+                }
+                push(pre_blk.insts, pre_term);
+                body_blk.insts = new_body;
+            }
+        }
+        bi = bi + 1;
+    }
+    return changed;
+}
+
+// Pass 5: Self-Recursive Tail-Call Optimization (TCO)
+fn _pass_tco(fn_ir, stats) {
+    let fname = fn_ir.name;
+    let bi = 0;
+    while bi < len(fn_ir.blocks) {
+        let ins = fn_ir.blocks[bi].insts;
+        let n = len(ins);
+        if n >= 2 {
+            let last = ins[n - 1];
+            let prev = ins[n - 2];
+            if last.op == "ret" and prev.op == "call" and prev.target == fname
+               and prev.dst == last.a and len(prev.args) == len(fn_ir.param_vregs) {
+                ins[n - 2] = map{ op: "tail_call", target: fname, args: prev.args };
+                pop(ins);
+                fn_ir.has_tco = true;
+                stats.tco_transformed = stats.tco_transformed + 1;
+            }
+        }
+        bi = bi + 1;
+    }
+}
+
+fn optimize_ssa_module(ir_mod) {
+    let stats = map{
+        insts_before: 0,
+        insts_after: 0,
+        const_folded: 0,
+        strength_reduced: 0,
+        branches_folded: 0,
+        cse_eliminated: 0,
+        copies_propagated: 0,
+        dce_removed: 0,
+        licm_hoisted: 0,
+        tco_transformed: 0
+    };
+    let fi = 0;
+    while fi < len(ir_mod.fns) {
+        let fn_ir = ir_mod.fns[fi];
+        stats.insts_before = stats.insts_before + _count_insts(fn_ir);
+        let round = 0;
+        while round < 6 {
+            let c1 = _pass_sccp_strength(fn_ir, stats);
+            let c2 = _pass_cse(fn_ir, stats);
+            let c3 = _pass_copy_prop_dce(fn_ir, stats);
+            let c4 = _pass_licm(fn_ir, stats);
+            if not (c1 or c2 or c3 or c4) { break; }
+            round = round + 1;
+        }
+        _pass_tco(fn_ir, stats);
+        _rebuild_cfg_edges(fn_ir);
+        stats.insts_after = stats.insts_after + _count_insts(fn_ir);
+        fi = fi + 1;
+    }
+    return map{ ir: ir_mod, stats: stats };
+}
+
+// ── 4. Linear-Scan Register Allocator (LSRA) ──────────────────────────────────
+//
+// Computes live intervals [start, end] across all instructions (in block order),
+// extends live ranges across loop back-edges, and assigns either:
+//   { kind: "reg", reg: <phys_reg_id> }
+// or:
+//   { kind: "spill", slot: <1..N> }
+
+fn _mark_live(intervals, vr, pos) {
+    let k = str(vr);
+    if not map_has(intervals, k) {
+        intervals[k] = map{ vreg: vr, start: pos, end: pos };
+    } else {
+        if pos < intervals[k].start { intervals[k].start = pos; }
+        if pos > intervals[k].end { intervals[k].end = pos; }
+    }
+}
+
+fn linear_scan_allocate(fn_ir, alloc_regs) {
+    let intervals = map{};
+    let blk_start = [];
+    let blk_end = [];
+    let pos = 0;
+
+    // Parameters are defined at pos 0
+    let pi = 0;
+    while pi < len(fn_ir.param_vregs) {
+        _mark_live(intervals, fn_ir.param_vregs[pi], 0);
+        pi = pi + 1;
+    }
+
+    let bi = 0;
+    while bi < len(fn_ir.blocks) {
+        push(blk_start, pos);
+        let ins = fn_ir.blocks[bi].insts;
+        let ii = 0;
+        while ii < len(ins) {
+            let inst = ins[ii];
+            pos = pos + 1;
+            if map_has(inst, "dst") { _mark_live(intervals, inst.dst, pos); }
+            if map_has(inst, "a")   { _mark_live(intervals, inst.a, pos); }
+            if map_has(inst, "b")   { _mark_live(intervals, inst.b, pos); }
+            if map_has(inst, "cond") { _mark_live(intervals, inst.cond, pos); }
+            if map_has(inst, "args") {
+                let ai = 0;
+                while ai < len(inst.args) { _mark_live(intervals, inst.args[ai], pos); ai = ai + 1; }
+            }
+            ii = ii + 1;
+        }
+        push(blk_end, pos);
+        bi = bi + 1;
+    }
+
+    // Extend live intervals across loop back-edges (succ <= bi)
+    bi = 0;
+    while bi < len(fn_ir.blocks) {
+        let succs = fn_ir.blocks[bi].succs;
+        let si = 0;
+        while si < len(succs) {
+            let tgt = succs[si];
+            if tgt <= bi {
+                let l_start = blk_start[tgt];
+                let l_end = blk_end[bi];
+                let keys = map_keys(intervals);
+                let ki = 0;
+                while ki < len(keys) {
+                    let iv = intervals[keys[ki]];
+                    if iv.start <= l_start and iv.end >= l_start and iv.end < l_end {
+                        iv.end = l_end;
+                    }
+                    ki = ki + 1;
+                }
+            }
+            si = si + 1;
+        }
+        bi = bi + 1;
+    }
+
+    // Sort intervals by start ascending (insertion sort)
+    let list = [];
+    let ikeys = map_keys(intervals);
+    let i = 0;
+    while i < len(ikeys) { push(list, intervals[ikeys[i]]); i = i + 1; }
+    i = 1;
+    while i < len(list) {
+        let cur = list[i];
+        let j = i - 1;
+        while j >= 0 and list[j].start > cur.start {
+            list[j + 1] = list[j];
+            j = j - 1;
+        }
+        list[j + 1] = cur;
+        i = i + 1;
+    }
+
+    // Standard Poletto-Sarkar Linear Scan
+    let free_regs = [];
+    let ri = len(alloc_regs) - 1;
+    while ri >= 0 { push(free_regs, alloc_regs[ri]); ri = ri - 1; }
+
+    let active = []; // sorted by end ascending
+    let loc = map{};
+    let used_regs = map{};
+    let spill_count = 0;
+
+    i = 0;
+    while i < len(list) {
+        let iv = list[i];
+        // Expire old intervals
+        let next_active = [];
+        let ai = 0;
+        while ai < len(active) {
+            let aiv = active[ai];
+            if aiv.end < iv.start {
+                push(free_regs, aiv.phys);
+            } else {
+                push(next_active, aiv);
+            }
+            ai = ai + 1;
+        }
+        active = next_active;
+
+        if len(free_regs) > 0 {
+            let preg = pop(free_regs);
+            loc[str(iv.vreg)] = map{ kind: "reg", reg: preg };
+            used_regs[str(preg)] = true;
+            iv.phys = preg;
+            push(active, iv);
+            // Keep active sorted by end ascending
+            let k = len(active) - 1;
+            while k > 0 and active[k - 1].end > active[k].end {
+                let tmp = active[k - 1]; active[k - 1] = active[k]; active[k] = tmp;
+                k = k - 1;
+            }
+        } else {
+            // Spill interval with furthest end point
+            let spill_cand = active[len(active) - 1];
+            spill_count = spill_count + 1;
+            if spill_cand.end > iv.end {
+                let preg = spill_cand.phys;
+                loc[str(iv.vreg)] = map{ kind: "reg", reg: preg };
+                loc[str(spill_cand.vreg)] = map{ kind: "spill", slot: spill_count };
+                iv.phys = preg;
+                active[len(active) - 1] = iv;
+                let k = len(active) - 1;
+                while k > 0 and active[k - 1].end > active[k].end {
+                    let tmp = active[k - 1]; active[k - 1] = active[k]; active[k] = tmp;
+                    k = k - 1;
+                }
+            } else {
+                loc[str(iv.vreg)] = map{ kind: "spill", slot: spill_count };
+            }
+        }
+        i = i + 1;
+    }
+
+    return map{
+        loc: loc,
+        used_regs: used_regs,
+        spill_count: spill_count,
+        vreg_count: len(list)
+    };
+}
+
+// ── 5. Real Dynamic x86-64 Machine-Code Emitter (0 C, 0 libc, W^X ELF64) ─────
+//
+// Physical x86-64 GP register IDs:
+//   RAX=0 (scratch/ret), RCX=1 (scratch/shift), RDX=2 (scratch/div),
+//   RBX=3, RSP=4, RBP=5, RSI=6, RDI=7,
+//   R8=8, R9=9, R10=10, R11=11, R12=12, R13=13, R14=14, R15=15
+//
+// Allocatable pool for LSRA:
+//   Callee-saved FIRST (survive function calls!): [3(rbx), 12(r12), 13(r13), 14(r14), 15(r15)]
+//   For leaf functions (zero calls), we ALSO unlock caller-saved [8, 9, 10, 11, 6, 7] (11 GP regs total!).
+
+fn _x64_rex_w(r, x, b) {
+    return 72 + (if r >= 8 { 4 } else { 0 }) + (if x >= 8 { 2 } else { 0 }) + (if b >= 8 { 1 } else { 0 });
+}
+
+fn _x64_mov_rr(code, dst, src) {
+    if dst == src { return; }
+    push(code, _x64_rex_w(src, 0, dst));
+    push(code, 0x89);
+    push(code, 0xC0 + (src % 8) * 8 + (dst % 8));
+}
+
+fn _x64_mov_ri64(code, dst, imm) {
+    if imm == 0 {
+        // xor r32, r32 (zeros upper 32 bits too!)
+        if dst >= 8 { push(code, 0x45); }
+        push(code, 0x31);
+        push(code, 0xC0 + (dst % 8) * 8 + (dst % 8));
+        return;
+    }
+    if imm > 0 and imm < 2147483648 {
+        if dst >= 8 { push(code, 0x41); }
+        push(code, 0xB8 + (dst % 8));
+        _push_le(code, imm, 4);
+        return;
+    }
+    push(code, _x64_rex_w(0, 0, dst));
+    push(code, 0xB8 + (dst % 8));
+    _push_le(code, imm, 8);
+}
+
+fn _x64_load_rbp(code, dst, disp) {
+    push(code, _x64_rex_w(dst, 0, 5));
+    push(code, 0x8B);
+    push(code, 0x85 + (dst % 8) * 8);
+    _push_le(code, disp, 4);
+}
+
+fn _x64_store_rbp(code, disp, src) {
+    push(code, _x64_rex_w(src, 0, 5));
+    push(code, 0x89);
+    push(code, 0x85 + (src % 8) * 8);
+    _push_le(code, disp, 4);
+}
+
+fn _x64_push_r(code, r) {
+    if r >= 8 { push(code, 0x41); }
+    push(code, 0x50 + (r % 8));
+}
+
+fn _x64_pop_r(code, r) {
+    if r >= 8 { push(code, 0x41); }
+    push(code, 0x58 + (r % 8));
+}
+
+fn _x64_load_vreg(code, alloc, vr, phys_dst) {
+    let l = alloc.loc[str(vr)];
+    if l.kind == "reg" {
+        _x64_mov_rr(code, phys_dst, l.reg);
+    } else {
+        _x64_load_rbp(code, phys_dst, 0 - l.slot * 8);
+    }
+}
+
+fn _x64_store_vreg(code, alloc, vr, phys_src) {
+    let l = alloc.loc[str(vr)];
+    if l.kind == "reg" {
+        _x64_mov_rr(code, l.reg, phys_src);
+    } else {
+        _x64_store_rbp(code, 0 - l.slot * 8, phys_src);
+    }
+}
+
+fn _fn_has_calls(fn_ir) {
+    let bi = 0;
+    while bi < len(fn_ir.blocks) {
+        let ins = fn_ir.blocks[bi].insts;
+        let ii = 0;
+        while ii < len(ins) {
+            let op = ins[ii].op;
+            if op == "call" or op == "print" { return true; }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    return false;
+}
+
+// Emit direct-syscall print_i64(rdi = signed int64) -> stdout + '\n'
+fn _emit_x64_rt_print_i64(code) {
+    let start = len(code);
+    // push rbp; mov rbp, rsp; sub rsp, 48
+    push(code, 0x55);
+    push(code, 0x48); push(code, 0x89); push(code, 0xE5);
+    push(code, 0x48); push(code, 0x83); push(code, 0xEC); push(code, 48);
+    // rdi = value; r8 = sign (0 or 1); rsi = ptr at rbp-1
+    // mov rax, rdi; xor r8d, r8d
+    _x64_mov_rr(code, 0, 7);
+    push(code, 0x45); push(code, 0x31); push(code, 0xC0); // xor r8d, r8d
+    // lea rsi, [rbp - 1]; mov byte [rsi], 10 ('\n')
+    push(code, 0x48); push(code, 0x8D); push(code, 0x75); push(code, 0xFF);
+    push(code, 0xC6); push(code, 0x06); push(code, 10);
+    // test rax, rax; jge .pos
+    push(code, 0x48); push(code, 0x85); push(code, 0xC0);
+    push(code, 0x7D); push(code, 6); // jge +6 (neg rax = 3B, mov r8d,1 = 6B -> patch below!)
+    let jge_at = len(code) - 1;
+    // neg rax; mov r8d, 1
+    push(code, 0x48); push(code, 0xF7); push(code, 0xD8);
+    push(code, 0x41); push(code, 0xB8); _push_le(code, 1, 4);
+    code[jge_at] = len(code) - (jge_at + 1);
+    // mov ecx, 10
+    push(code, 0xB9); _push_le(code, 10, 4);
+    // .loop:
+    let loop_at = len(code);
+    // xor edx, edx; div rcx (unsigned!)
+    push(code, 0x31); push(code, 0xD2);
+    push(code, 0x48); push(code, 0xF7); push(code, 0xF1);
+    // add dl, 48; dec rsi; mov [rsi], dl
+    push(code, 0x80); push(code, 0xC2); push(code, 48);
+    push(code, 0x48); push(code, 0xFF); push(code, 0xCE);
+    push(code, 0x88); push(code, 0x16);
+    // test rax, rax; jnz .loop
+    push(code, 0x48); push(code, 0x85); push(code, 0xC0);
+    push(code, 0x75); push(code, 256 + (loop_at - (len(code) + 1)));
+    // test r8d, r8d; jz .write
+    push(code, 0x45); push(code, 0x85); push(code, 0xC0);
+    push(code, 0x74); push(code, 6);
+    // dec rsi; mov byte [rsi], 45 ('-')
+    push(code, 0x48); push(code, 0xFF); push(code, 0xCE);
+    push(code, 0xC6); push(code, 0x06); push(code, 45);
+    // .write: rdx = rbp - rsi; mov eax, 1; mov edi, 1; syscall
+    push(code, 0x48); push(code, 0x89); push(code, 0xEA); // mov rdx, rbp
+    push(code, 0x48); push(code, 0x29); push(code, 0xF2); // sub rdx, rsi
+    push(code, 0xB8); _push_le(code, 1, 4);              // mov eax, 1 (SYS_write)
+    push(code, 0xBF); _push_le(code, 1, 4);              // mov edi, 1 (stdout)
+    push(code, 0x0F); push(code, 0x05);                  // syscall
+    // leave; ret
+    push(code, 0xC9); push(code, 0xC3);
+    return start;
+}
+
+// Emit runtime argv_int(rdi = idx) -> parsed signed int64 from Linux stack [r15_init_rsp]!
+// Note: _start saves initial rsp in a dedicated BSS/stack slot passed via global pointer?
+// Even simpler & pure W^X (0 writable global needed!): _start stores initial rsp at [rsp] in
+// a reserved stack frame and passes it via a callee-saved register OR reads from a writable
+// PT_LOAD RW data page at VDATA (0x600000)! Separate PF_R|PF_X (.text) + PF_R|PF_W (.data) = TRUE W^X!
+fn _emit_x64_rt_argv_int(code, init_rsp_vaddr) {
+    let start = len(code);
+    // mov rax, imm64(init_rsp_vaddr); mov rsi, [rax]
+    push(code, 0x48); push(code, 0xB8); _push_le(code, init_rsp_vaddr, 8);
+    push(code, 0x48); push(code, 0x8B); push(code, 0x30); // mov rsi, [rax]  (rsi = init_rsp)
+    // mov rcx, [rsi] (argc)
+    push(code, 0x48); push(code, 0x8B); push(code, 0x0E);
+    // cmp rdi, 0; jl .zero; cmp rdi, rcx; jge .zero
+    push(code, 0x48); push(code, 0x83); push(code, 0xFF); push(code, 0);
+    push(code, 0x0F); push(code, 0x8C); let jl_z = len(code); _push_le(code, 0, 4);
+    push(code, 0x48); push(code, 0x39); push(code, 0xCF); // cmp rdi, rcx
+    push(code, 0x0F); push(code, 0x8D); let jge_z = len(code); _push_le(code, 0, 4);
+    // rsi = argv[rdi] = [rsi + rdi*8 + 8]
+    push(code, 0x48); push(code, 0x8B); push(code, 0x74); push(code, 0xFE); push(code, 8);
+    // Parse decimal integer from cstr [rsi] -> rax (with optional '-')
+    // xor eax, eax; xor r8d, r8d
+    push(code, 0x31); push(code, 0xC0);
+    push(code, 0x45); push(code, 0x31); push(code, 0xC0);
+    // movzx ecx, byte [rsi]; cmp cl, 45; jne .loop; mov r8d, 1; inc rsi
+    push(code, 0x0F); push(code, 0xB6); push(code, 0x0E);
+    push(code, 0x80); push(code, 0xF9); push(code, 45);
+    push(code, 0x75); push(code, 9);
+    push(code, 0x41); push(code, 0xB8); _push_le(code, 1, 4);
+    push(code, 0x48); push(code, 0xFF); push(code, 0xC6);
+    // .loop:
+    let lp = len(code);
+    push(code, 0x0F); push(code, 0xB6); push(code, 0x0E); // movzx ecx, byte [rsi]
+    push(code, 0x83); push(code, 0xE9); push(code, 48);   // sub ecx, 48
+    push(code, 0x83); push(code, 0xF9); push(code, 9);    // cmp ecx, 9
+    push(code, 0x77); let ja_done = len(code); push(code, 0);
+    // imul rax, rax, 10; add rax, rcx; inc rsi; jmp .loop
+    push(code, 0x48); push(code, 0x6B); push(code, 0xC0); push(code, 10);
+    push(code, 0x48); push(code, 0x01); push(code, 0xC8);
+    push(code, 0x48); push(code, 0xFF); push(code, 0xC6);
+    push(code, 0xEB); push(code, 256 + (lp - (len(code) + 1)));
+    // .done:
+    code[ja_done] = len(code) - (ja_done + 1);
+    push(code, 0x45); push(code, 0x85); push(code, 0xC0); // test r8d, r8d
+    push(code, 0x74); push(code, 3);
+    push(code, 0x48); push(code, 0xF7); push(code, 0xD8); // neg rax
+    push(code, 0xC3);
+    // .zero:
+    let z_at = len(code);
+    _patch32(code, jl_z, z_at - (jl_z + 4));
+    _patch32(code, jge_z, z_at - (jge_z + 4));
+    push(code, 0x31); push(code, 0xC0); // xor eax, eax
+    push(code, 0xC3);
+    return start;
+}
+
+// Emit direct-syscall time_ns() -> CLOCK_MONOTONIC nanoseconds in rax
+fn _emit_x64_rt_time_ns(code) {
+    let start = len(code);
+    // sub rsp, 24; mov edi, 1 (CLOCK_MONOTONIC); mov rsi, rsp; mov eax, 228; syscall
+    push(code, 0x48); push(code, 0x83); push(code, 0xEC); push(code, 24);
+    push(code, 0xBF); _push_le(code, 1, 4);
+    push(code, 0x48); push(code, 0x89); push(code, 0xE6);
+    push(code, 0xB8); _push_le(code, 228, 4);
+    push(code, 0x0F); push(code, 0x05);
+    // mov rax, [rsp]; imul rax, 1000000000; add rax, [rsp+8]; add rsp, 24; ret
+    push(code, 0x48); push(code, 0x8B); push(code, 0x04); push(code, 0x24);
+    push(code, 0x48); push(code, 0x69); push(code, 0xC0); _push_le(code, 1000000000, 4);
+    push(code, 0x48); push(code, 0x03); push(code, 0x44); push(code, 0x24); push(code, 8);
+    push(code, 0x48); push(code, 0x83); push(code, 0xC4); push(code, 24);
+    push(code, 0xC3);
+    return start;
+}
+
+// Emit REAL Hardware SIMD (AVX2 256-bit `vpaddq` with SSE2 `paddq` fallback!)
+// simd_vec_sum_i64(rdi = n, rsi = stride_a, rdx = stride_b) ->
+//   Allocates two int64 arrays A[i] = i*stride_a + 1, B[i] = i*stride_b + 3 via SYS_mmap,
+//   computes C[i] = A[i] + B[i] using 256-bit AVX2 `vpaddq ymm0, ymm1, ymm2` (4x i64/cycle!)
+//   (or 128-bit SSE2 `paddq xmm0, xmm1` if AVX2 absent), reduces sum(C[i]), munmaps, returns sum!
+fn _emit_x64_rt_simd_vec_sum_i64(code) {
+    let start = len(code);
+    // Prologue: push rbx, r12, r13, r14, r15 (5 pushes -> 40B; plus ret addr 8B = 48B 16B aligned)
+    _x64_push_r(code, 3); _x64_push_r(code, 12); _x64_push_r(code, 13); _x64_push_r(code, 14); _x64_push_r(code, 15);
+    // r12 = n, r13 = stride_a, r14 = stride_b
+    _x64_mov_rr(code, 12, 7);
+    _x64_mov_rr(code, 13, 6);
+    _x64_mov_rr(code, 14, 2);
+    // if n <= 0 return 0
+    push(code, 0x4D); push(code, 0x85); push(code, 0xE4); // test r12, r12
+    push(code, 0x0F); push(code, 0x8E); let jle_ret0 = len(code); _push_le(code, 0, 4);
+
+    // bytes = ((n * 24) + 4095) & ~4095 (3 arrays A, B, C of n*8 bytes)
+    // r15 = n * 24 + 4096
+    push(code, 0x4D); push(code, 0x6B); push(code, 0xFC); push(code, 24); // imul r15, r12, 24
+    push(code, 0x49); push(code, 0x81); push(code, 0xC7); _push_le(code, 4096, 4);
+    // SYS_mmap(0, r15, PROT_READ|PROT_WRITE=3, MAP_PRIVATE|MAP_ANON=0x22, -1, 0)
+    push(code, 0x31); push(code, 0xFF);                         // xor edi, edi
+    _x64_mov_rr(code, 6, 15);                                   // mov rsi, r15
+    push(code, 0xBA); _push_le(code, 3, 4);                     // mov edx, 3
+    push(code, 0x41); push(code, 0xBA); _push_le(code, 34, 4);  // mov r10d, 0x22
+    push(code, 0x49); push(code, 0xC7); push(code, 0xC0); _push_le(code, -1, 4); // mov r8, -1
+    push(code, 0x45); push(code, 0x31); push(code, 0xC9);       // xor r9d, r9d
+    push(code, 0xB8); _push_le(code, 9, 4);                     // mov eax, 9 (SYS_mmap)
+    push(code, 0x0F); push(code, 0x05);                         // syscall
+    _x64_mov_rr(code, 3, 0);                                    // rbx = base ptr (A)
+
+    // r8 = base + n*8 (B), r9 = base + n*16 (C)
+    push(code, 0x4E); push(code, 0x8D); push(code, 0x04); push(code, 0xE3); // lea r8, [rbx + r12*8] (REX.W|R|X)
+    push(code, 0x4F); push(code, 0x8D); push(code, 0x0C); push(code, 0xE0); // lea r9, [r8 + r12*8]  (REX.W|R|X|B)
+
+    // Fill A[i] = i*r13 + 1, B[i] = i*r14 + 3
+    // rcx = 0; r10 = 1; r11 = 3
+    push(code, 0x31); push(code, 0xC9);
+    _x64_mov_ri64(code, 10, 1);
+    _x64_mov_ri64(code, 11, 3);
+    let fill_lp = len(code);
+    push(code, 0x4C); push(code, 0x39); push(code, 0xE1); // cmp rcx, r12
+    push(code, 0x7D); let fill_done = len(code); push(code, 0);
+    // mov [rbx + rcx*8], r10; mov [r8 + rcx*8], r11
+    push(code, 0x4C); push(code, 0x89); push(code, 0x14); push(code, 0xCB);
+    push(code, 0x4D); push(code, 0x89); push(code, 0x1C); push(code, 0xC8);
+    // add r10, r13; add r11, r14; inc rcx; jmp fill_lp
+    push(code, 0x4D); push(code, 0x01); push(code, 0xEA);
+    push(code, 0x4D); push(code, 0x01); push(code, 0xF3);
+    push(code, 0x48); push(code, 0xFF); push(code, 0xC1);
+    push(code, 0xEB); push(code, 256 + (fill_lp - (len(code) + 1)));
+    code[fill_done] = len(code) - (fill_done + 1);
+
+    // Runtime CPUID check for AVX2 (leaf 7, subleaf 0 -> ebx bit 5)
+    // Save rbx (A ptr) on stack during cpuid!
+    _x64_push_r(code, 3);
+    _x64_push_r(code, 8);
+    _x64_push_r(code, 9);
+    push(code, 0xB8); _push_le(code, 7, 4);  // mov eax, 7
+    push(code, 0x31); push(code, 0xC9);      // xor ecx, ecx
+    push(code, 0x0F); push(code, 0xA2);      // cpuid
+    push(code, 0x89); push(code, 0xDA);      // mov edx, ebx
+    _x64_pop_r(code, 9);
+    _x64_pop_r(code, 8);
+    _x64_pop_r(code, 3);
+    // test edx, 32 (bit 5 = AVX2)
+    push(code, 0xF7); push(code, 0xC2); _push_le(code, 32, 4);
+    push(code, 0x0F); push(code, 0x84); let jz_sse2 = len(code); _push_le(code, 0, 4);
+
+    // ── AVX2 256-bit Vector Loop: 4x int64 per iteration (vpaddq ymm0, ymm0, ymm1) ──
+    // rcx = 0; rdi = n - 4
+    push(code, 0x31); push(code, 0xC9);
+    push(code, 0x49); push(code, 0x8D); push(code, 0x7C); push(code, 0x24); push(code, 252); // lea rdi, [r12 - 4]
+    let avx_lp = len(code);
+    push(code, 0x48); push(code, 0x39); push(code, 0xF9); // cmp rcx, rdi
+    push(code, 0x7F); let avx_done = len(code); push(code, 0);
+    // vmovdqu ymm0, [rbx + rcx*8]  -> C5 FE 6F 04 CB
+    push(code, 0xC5); push(code, 0xFE); push(code, 0x6F); push(code, 0x04); push(code, 0xCB);
+    // vmovdqu ymm1, [r8 + rcx*8]   -> C4 C1 7E 6F 0C C8
+    push(code, 0xC4); push(code, 0xC1); push(code, 0x7E); push(code, 0x6F); push(code, 0x0C); push(code, 0xC8);
+    // vpaddq ymm0, ymm0, ymm1      -> C5 FD D4 C1
+    push(code, 0xC5); push(code, 0xFD); push(code, 0xD4); push(code, 0xC1);
+    // vmovdqu [r9 + rcx*8], ymm0   -> C4 C1 7E 7F 04 C9
+    push(code, 0xC4); push(code, 0xC1); push(code, 0x7E); push(code, 0x7F); push(code, 0x04); push(code, 0xC9);
+    // add rcx, 4; jmp avx_lp
+    push(code, 0x48); push(code, 0x83); push(code, 0xC1); push(code, 4);
+    push(code, 0xEB); push(code, 256 + (avx_lp - (len(code) + 1)));
+    code[avx_done] = len(code) - (avx_done + 1);
+    // vzeroupper -> C5 F8 77
+    push(code, 0xC5); push(code, 0xF8); push(code, 0x77);
+    push(code, 0xE9); let jmp_tail = len(code); _push_le(code, 0, 4);
+
+    // ── SSE2 128-bit Vector Fallback: 2x int64 per iteration (paddq xmm0, xmm1) ──
+    let sse2_at = len(code);
+    _patch32(code, jz_sse2, sse2_at - (jz_sse2 + 4));
+    push(code, 0x31); push(code, 0xC9);
+    push(code, 0x49); push(code, 0x8D); push(code, 0x7C); push(code, 0x24); push(code, 254); // lea rdi, [r12 - 2]
+    let sse_lp = len(code);
+    push(code, 0x48); push(code, 0x39); push(code, 0xF9); // cmp rcx, rdi
+    push(code, 0x7F); let sse_done = len(code); push(code, 0);
+    // movdqu xmm0, [rbx + rcx*8]  -> F3 0F 6F 04 CB
+    push(code, 0xF3); push(code, 0x0F); push(code, 0x6F); push(code, 0x04); push(code, 0xCB);
+    // movdqu xmm1, [r8 + rcx*8]   -> F3 41 0F 6F 0C C8
+    push(code, 0xF3); push(code, 0x41); push(code, 0x0F); push(code, 0x6F); push(code, 0x0C); push(code, 0xC8);
+    // paddq xmm0, xmm1            -> 66 0F D4 C1
+    push(code, 0x66); push(code, 0x0F); push(code, 0xD4); push(code, 0xC1);
+    // movdqu [r9 + rcx*8], xmm0   -> F3 41 0F 7F 04 C9
+    push(code, 0xF3); push(code, 0x41); push(code, 0x0F); push(code, 0x7F); push(code, 0x04); push(code, 0xC9);
+    push(code, 0x48); push(code, 0x83); push(code, 0xC1); push(code, 2);
+    push(code, 0xEB); push(code, 256 + (sse_lp - (len(code) + 1)));
+    code[sse_done] = len(code) - (sse_done + 1);
+
+    // ── Scalar Tail + Reduction sum(C[0..n-1]) ──
+    let tail_at = len(code);
+    _patch32(code, jmp_tail, tail_at - (jmp_tail + 4));
+    let tail_lp = len(code);
+    push(code, 0x4C); push(code, 0x39); push(code, 0xE1); // cmp rcx, r12
+    push(code, 0x7D); let tail_done = len(code); push(code, 0);
+    push(code, 0x48); push(code, 0x8B); push(code, 0x04); push(code, 0xCB); // mov rax, [rbx+rcx*8]
+    push(code, 0x49); push(code, 0x03); push(code, 0x04); push(code, 0xC8); // add rax, [r8+rcx*8]
+    push(code, 0x49); push(code, 0x89); push(code, 0x04); push(code, 0xC9); // mov [r9+rcx*8], rax
+    push(code, 0x48); push(code, 0xFF); push(code, 0xC1);
+    push(code, 0xEB); push(code, 256 + (tail_lp - (len(code) + 1)));
+    code[tail_done] = len(code) - (tail_done + 1);
+
+    // Reduce sum(C[i]) into r13
+    push(code, 0x45); push(code, 0x31); push(code, 0xED); // xor r13d, r13d
+    push(code, 0x31); push(code, 0xC9);                   // xor ecx, ecx
+    let red_lp = len(code);
+    push(code, 0x4C); push(code, 0x39); push(code, 0xE1);
+    push(code, 0x7D); let red_done = len(code); push(code, 0);
+    push(code, 0x4D); push(code, 0x03); push(code, 0x2C); push(code, 0xC9); // add r13, [r9+rcx*8]
+    push(code, 0x48); push(code, 0xFF); push(code, 0xC1);
+    push(code, 0xEB); push(code, 256 + (red_lp - (len(code) + 1)));
+    code[red_done] = len(code) - (red_done + 1);
+
+    // SYS_munmap(rbx, r15)
+    _x64_mov_rr(code, 7, 3);
+    _x64_mov_rr(code, 6, 15);
+    push(code, 0xB8); _push_le(code, 11, 4); // SYS_munmap
+    push(code, 0x0F); push(code, 0x05);
+    _x64_mov_rr(code, 0, 13);
+    let epilogue_at = len(code);
+    _x64_pop_r(code, 15); _x64_pop_r(code, 14); _x64_pop_r(code, 13); _x64_pop_r(code, 12); _x64_pop_r(code, 3);
+    push(code, 0xC3);
+
+    let ret0_at = len(code);
+    _patch32(code, jle_ret0, ret0_at - (jle_ret0 + 4));
+    push(code, 0x31); push(code, 0xC0);
+    push(code, 0xEB); push(code, 256 + (epilogue_at - (len(code) + 1)));
+    return start;
+}
+
+// Build strict W^X static ELF64 with TWO PT_LOAD segments:
+//   PT_LOAD #0: PF_R|PF_X (5) at VTEXT = 0x400000 (headers + machine code)
+//   PT_LOAD #1: PF_R|PF_W (6) at VDATA = 0x600000 (4096B zero-init .bss for init_rsp etc.)
+fn _wrap_wx_elf64(e_machine, text_bytes, entry_off_in_text) {
+    let VTEXT = 4194304;  // 0x400000
+    let VDATA = 6291456;  // 0x600000
+    let EHSIZE = 64;
+    let PHSIZE = 56;
+    let PHNUM = 2;
+    let code_off = EHSIZE + PHSIZE * PHNUM; // 176 (0xB0, 16-byte aligned!)
+    let total = code_off + len(text_bytes);
+    let entry = VTEXT + code_off + entry_off_in_text;
+
+    let f = [];
+    // ELF64 Header (64 bytes)
+    push(f, 127); push(f, 69); push(f, 76); push(f, 70);
+    push(f, 2); push(f, 1); push(f, 1); push(f, 0);
+    let z = 0; while z < 8 { push(f, 0); z = z + 1; }
+    _push_le(f, 2, 2);          // ET_EXEC
+    _push_le(f, e_machine, 2);  // EM_X86_64=62 or EM_AARCH64=183
+    _push_le(f, 1, 4);          // EV_CURRENT
+    _push_le(f, entry, 8);      // e_entry
+    _push_le(f, EHSIZE, 8);     // e_phoff
+    _push_le(f, 0, 8);          // e_shoff
+    _push_le(f, 0, 4);          // e_flags
+    _push_le(f, EHSIZE, 2);
+    _push_le(f, PHSIZE, 2);
+    _push_le(f, PHNUM, 2);
+    _push_le(f, 0, 2); _push_le(f, 0, 2); _push_le(f, 0, 2);
+
+    // PT_LOAD #0: R+X (p_flags = 5, 0 writable!)
+    _push_le(f, 1, 4);          // PT_LOAD
+    _push_le(f, 5, 4);          // PF_R | PF_X
+    _push_le(f, 0, 8);          // p_offset
+    _push_le(f, VTEXT, 8);      // p_vaddr
+    _push_le(f, VTEXT, 8);      // p_paddr
+    _push_le(f, total, 8);      // p_filesz
+    _push_le(f, total, 8);      // p_memsz
+    _push_le(f, 4096, 8);       // p_align
+
+    // PT_LOAD #1: R+W (p_flags = 6, 0 executable! pure zero-init .bss!)
+    _push_le(f, 1, 4);          // PT_LOAD
+    _push_le(f, 6, 4);          // PF_R | PF_W
+    _push_le(f, 0, 8);          // p_offset (page aligned)
+    _push_le(f, VDATA, 8);      // p_vaddr
+    _push_le(f, VDATA, 8);      // p_paddr
+    _push_le(f, 0, 8);          // p_filesz = 0 (zero-filled by Linux kernel!)
+    _push_le(f, 4096, 8);       // p_memsz = 4096
+    _push_le(f, 4096, 8);       // p_align
+
+    let i = 0;
+    while i < len(text_bytes) { push(f, text_bytes[i]); i = i + 1; }
+    return f;
+}
+
+fn compile_x64_elf(src) {
+    let raw_mod = build_ssa_module(src);
+    let opt = optimize_ssa_module(raw_mod);
+    let ir_mod = opt.ir;
+
+    let VDATA = 6291456; // 0x600000: [VDATA+0] stores initial Linux RSP (argc/argv)
+    let code = [];
+    let fn_offsets = map{};
+    let call_patches = []; // { at, target }
+    let rt_needed = map{};
+    let alloc_reports = [];
+
+    // ── _start stub (at text offset 0) ──
+    // Save initial rsp to [VDATA+0]: mov rax, VDATA; mov [rax], rsp
+    push(code, 0x48); push(code, 0xB8); _push_le(code, VDATA, 8);
+    push(code, 0x48); push(code, 0x89); push(code, 0x20); // mov [rax], rsp
+    // Align rsp to 16 bytes: and rsp, -16
+    push(code, 0x48); push(code, 0x83); push(code, 0xE4); push(code, 0xF0);
+    // call main
+    push(code, 0xE8);
+    push(call_patches, map{ at: len(code), target: "main" });
+    _push_le(code, 0, 4);
+    // mov edi, eax; mov eax, 231 (SYS_exit_group); syscall
+    push(code, 0x89); push(code, 0xC7);
+    push(code, 0xB8); _push_le(code, 231, 4);
+    push(code, 0x0F); push(code, 0x05);
+
+    // SysV ABI parameter registers: rdi(7), rsi(6), rdx(2), rcx(1), r8(8), r9(9)
+    let abi_arg_regs = [7, 6, 2, 1, 8, 9];
+    let callee_saved_all = [3, 12, 13, 14, 15];
+
+    let fi = 0;
+    while fi < len(ir_mod.fns) {
+        let fn_ir = ir_mod.fns[fi];
+        let has_calls = _fn_has_calls(fn_ir);
+        // If function makes calls, allocate only callee-saved regs so values survive calls;
+        // if leaf function, unlock 11 GP registers!
+        let pool = if has_calls { [3, 12, 13, 14, 15] } else { [3, 12, 13, 14, 15, 8, 9, 10, 11, 6, 7] };
+        let alloc = linear_scan_allocate(fn_ir, pool);
+        push(alloc_reports, map{
+            fn_name: fn_ir.name,
+            vregs: alloc.vreg_count,
+            spills: alloc.spill_count,
+            leaf: not has_calls,
+            has_tco: fn_ir.has_tco
+        });
+
+        fn_offsets[fn_ir.name] = len(code);
+
+        // Compute which callee-saved regs are actually used
+        let saved = [];
+        let ci = 0;
+        while ci < len(callee_saved_all) {
+            let r = callee_saved_all[ci];
+            if map_has(alloc.used_regs, str(r)) { push(saved, r); }
+            ci = ci + 1;
+        }
+
+        // Frame layout:
+        //   push rbp; mov rbp, rsp
+        //   sub rsp, frame_bytes  (spills at [rbp - 8*slot], 16B aligned)
+        //   push saved regs...
+        push(code, 0x55);
+        push(code, 0x48); push(code, 0x89); push(code, 0xE5);
+        // Ensure 16-byte stack alignment before calls:
+        // Entry rsp after call = 16k+8; push rbp -> 16k; sub rsp, frame -> keep (frame + len(saved)*8) % 16 == 0
+        let raw_spill = alloc.spill_count * 8;
+        let total_push = len(saved) * 8;
+        let frame_bytes = raw_spill;
+        if (frame_bytes + total_push) % 16 != 0 {
+            frame_bytes = frame_bytes + 8;
+        }
+        if frame_bytes > 0 {
+            push(code, 0x48); push(code, 0x81); push(code, 0xEC); _push_le(code, frame_bytes, 4);
+        }
+        ci = 0;
+        while ci < len(saved) { _x64_push_r(code, saved[ci]); ci = ci + 1; }
+
+        // Move incoming SysV ABI args into allocated parameter locations!
+        // First snapshot ABI regs to stack if needed so moves never clobber each other
+        let nparams = len(fn_ir.param_vregs);
+        let pi = 0;
+        while pi < nparams and pi < 6 {
+            _x64_push_r(code, abi_arg_regs[pi]);
+            pi = pi + 1;
+        }
+        pi = nparams - 1;
+        while pi >= 0 {
+            if pi < 6 {
+                _x64_pop_r(code, 0); // pop into rax
+                if map_has(alloc.loc, str(fn_ir.param_vregs[pi])) {
+                    _x64_store_vreg(code, alloc, fn_ir.param_vregs[pi], 0);
+                }
+            }
+            pi = pi - 1;
+        }
+
+        // TCO entry label (right after prologue + param load!)
+        let tco_entry_off = len(code);
+
+        // Emit basic blocks + record jump patches
+        let blk_offsets = [];
+        let jmp_patches = []; // { at, blk_id }
+        let ret_patches = []; // { at }
+
+        let bi = 0;
+        while bi < len(fn_ir.blocks) {
+            push(blk_offsets, len(code));
+            let ins = fn_ir.blocks[bi].insts;
+            let ii = 0;
+            while ii < len(ins) {
+                let inst = ins[ii];
+                let op = inst.op;
+
+                if op == "const" {
+                    let dl = alloc.loc[str(inst.dst)];
+                    if dl.kind == "reg" {
+                        _x64_mov_ri64(code, dl.reg, inst.val);
+                    } else {
+                        _x64_mov_ri64(code, 0, inst.val);
+                        _x64_store_vreg(code, alloc, inst.dst, 0);
+                    }
+                } elif op == "copy" {
+                    let dl = alloc.loc[str(inst.dst)];
+                    let al = alloc.loc[str(inst.a)];
+                    if dl.kind == "reg" and al.kind == "reg" {
+                        _x64_mov_rr(code, dl.reg, al.reg);
+                    } else {
+                        _x64_load_vreg(code, alloc, inst.a, 0);
+                        _x64_store_vreg(code, alloc, inst.dst, 0);
+                    }
+                } elif op == "add" or op == "sub" or op == "mul" or op == "and" or op == "or" or op == "xor" {
+                    _x64_load_vreg(code, alloc, inst.a, 0); // rax
+                    _x64_load_vreg(code, alloc, inst.b, 1); // rcx
+                    if op == "add" { push(code, 0x48); push(code, 0x01); push(code, 0xC8); } // add rax, rcx
+                    elif op == "sub" { push(code, 0x48); push(code, 0x29); push(code, 0xC8); } // sub rax, rcx
+                    elif op == "mul" { push(code, 0x48); push(code, 0x0F); push(code, 0xAF); push(code, 0xC1); } // imul rax, rcx
+                    elif op == "and" { push(code, 0x48); push(code, 0x21); push(code, 0xC8); } // and rax, rcx
+                    elif op == "or"  { push(code, 0x48); push(code, 0x09); push(code, 0xC8); } // or rax, rcx
+                    elif op == "xor" { push(code, 0x48); push(code, 0x31); push(code, 0xC8); } // xor rax, rcx
+                    _x64_store_vreg(code, alloc, inst.dst, 0);
+                } elif op == "shl" or op == "shr" {
+                    _x64_load_vreg(code, alloc, inst.a, 0); // rax
+                    _x64_load_vreg(code, alloc, inst.b, 1); // rcx (shift in cl)
+                    if op == "shl" { push(code, 0x48); push(code, 0xD3); push(code, 0xE0); } // shl rax, cl
+                    else { push(code, 0x48); push(code, 0xD3); push(code, 0xE8); }           // shr rax, cl
+                    _x64_store_vreg(code, alloc, inst.dst, 0);
+                } elif op == "div" or op == "mod" {
+                    _x64_load_vreg(code, alloc, inst.a, 0); // rax
+                    _x64_load_vreg(code, alloc, inst.b, 1); // rcx
+                    push(code, 0x48); push(code, 0x99);     // cqo (sign-extend rax -> rdx:rax)
+                    push(code, 0x48); push(code, 0xF7); push(code, 0xF9); // idiv rcx
+                    if op == "div" { _x64_store_vreg(code, alloc, inst.dst, 0); }
+                    else { _x64_store_vreg(code, alloc, inst.dst, 2); } // rdx = remainder
+                } elif op == "lt" or op == "le" or op == "gt" or op == "ge" or op == "eq" or op == "ne" {
+                    _x64_load_vreg(code, alloc, inst.a, 0);
+                    _x64_load_vreg(code, alloc, inst.b, 1);
+                    push(code, 0x48); push(code, 0x39); push(code, 0xC8); // cmp rax, rcx
+                    let cc = if op == "lt" { 0x9C } elif op == "le" { 0x9E } elif op == "gt" { 0x9F }
+                             elif op == "ge" { 0x9D } elif op == "eq" { 0x94 } else { 0x95 };
+                    push(code, 0x0F); push(code, cc); push(code, 0xC0);   // setCC al
+                    push(code, 0x0F); push(code, 0xB6); push(code, 0xC0); // movzx eax, al
+                    _x64_store_vreg(code, alloc, inst.dst, 0);
+                } elif op == "land" or op == "lor" {
+                    _x64_load_vreg(code, alloc, inst.a, 0);
+                    _x64_load_vreg(code, alloc, inst.b, 1);
+                    // Normalize both to 0/1 via test+setne
+                    push(code, 0x48); push(code, 0x85); push(code, 0xC0); // test rax, rax
+                    push(code, 0x0F); push(code, 0x95); push(code, 0xC0); // setne al
+                    push(code, 0x0F); push(code, 0xB6); push(code, 0xC0); // movzx eax, al
+                    push(code, 0x48); push(code, 0x85); push(code, 0xC9); // test rcx, rcx
+                    push(code, 0x0F); push(code, 0x95); push(code, 0xC1); // setne cl
+                    push(code, 0x0F); push(code, 0xB6); push(code, 0xC9); // movzx ecx, cl
+                    if op == "land" { push(code, 0x48); push(code, 0x21); push(code, 0xC8); }
+                    else { push(code, 0x48); push(code, 0x09); push(code, 0xC8); }
+                    _x64_store_vreg(code, alloc, inst.dst, 0);
+                } elif op == "print" {
+                    rt_needed["__rt_print_i64"] = true;
+                    _x64_load_vreg(code, alloc, inst.a, 7); // rdi
+                    push(code, 0xE8);
+                    push(call_patches, map{ at: len(code), target: "__rt_print_i64" });
+                    _push_le(code, 0, 4);
+                } elif op == "call" {
+                    let tgt = inst.target;
+                    let real_tgt = tgt;
+                    if tgt == "argv_int" { rt_needed["__rt_argv_int"] = true; real_tgt = "__rt_argv_int"; }
+                    elif tgt == "time_ns" { rt_needed["__rt_time_ns"] = true; real_tgt = "__rt_time_ns"; }
+                    elif tgt == "simd_vec_sum_i64" { rt_needed["__rt_simd_vec_sum_i64"] = true; real_tgt = "__rt_simd_vec_sum_i64"; }
+                    let nargs = len(inst.args);
+                    // Push args on stack first so register copies never clobber source regs
+                    let ai = 0;
+                    while ai < nargs and ai < 6 {
+                        _x64_load_vreg(code, alloc, inst.args[ai], 0);
+                        _x64_push_r(code, 0);
+                        ai = ai + 1;
+                    }
+                    // Pop in reverse into SysV ABI registers
+                    ai = nargs - 1;
+                    while ai >= 0 {
+                        if ai < 6 { _x64_pop_r(code, abi_arg_regs[ai]); }
+                        ai = ai - 1;
+                    }
+                    push(code, 0xE8);
+                    push(call_patches, map{ at: len(code), target: real_tgt });
+                    _push_le(code, 0, 4);
+                    _x64_store_vreg(code, alloc, inst.dst, 0);
+                } elif op == "tail_call" {
+                    // Evaluate all new arg values onto stack, pop into param vregs, jump to tco_entry_off!
+                    let nargs = len(inst.args);
+                    let ai = 0;
+                    while ai < nargs {
+                        _x64_load_vreg(code, alloc, inst.args[ai], 0);
+                        _x64_push_r(code, 0);
+                        ai = ai + 1;
+                    }
+                    ai = nargs - 1;
+                    while ai >= 0 {
+                        _x64_pop_r(code, 0);
+                        if map_has(alloc.loc, str(fn_ir.param_vregs[ai])) {
+                            _x64_store_vreg(code, alloc, fn_ir.param_vregs[ai], 0);
+                        }
+                        ai = ai - 1;
+                    }
+                    push(code, 0xE9);
+                    let rel = tco_entry_off - (len(code) + 4);
+                    _push_le(code, rel, 4);
+                } elif op == "jmp" {
+                    push(code, 0xE9);
+                    push(jmp_patches, map{ at: len(code), blk_id: inst.target });
+                    _push_le(code, 0, 4);
+                } elif op == "br" {
+                    _x64_load_vreg(code, alloc, inst.cond, 0);
+                    push(code, 0x48); push(code, 0x85); push(code, 0xC0); // test rax, rax
+                    push(code, 0x0F); push(code, 0x84);                  // jz f_blk
+                    push(jmp_patches, map{ at: len(code), blk_id: inst.f_blk });
+                    _push_le(code, 0, 4);
+                    push(code, 0xE9);                                    // jmp t_blk
+                    push(jmp_patches, map{ at: len(code), blk_id: inst.t_blk });
+                    _push_le(code, 0, 4);
+                } elif op == "ret" {
+                    _x64_load_vreg(code, alloc, inst.a, 0);
+                    push(code, 0xE9);
+                    push(ret_patches, len(code));
+                    _push_le(code, 0, 4);
+                }
+                ii = ii + 1;
+            }
+            bi = bi + 1;
+        }
+
+        // Function epilogue
+        let epi_off = len(code);
+        ci = len(saved) - 1;
+        while ci >= 0 { _x64_pop_r(code, saved[ci]); ci = ci - 1; }
+        push(code, 0xC9); // leave (mov rsp, rbp; pop rbp)
+        push(code, 0xC3); // ret
+
+        // Patch intra-function jumps & returns
+        let ji = 0;
+        while ji < len(jmp_patches) {
+            let jp = jmp_patches[ji];
+            _patch32(code, jp.at, blk_offsets[jp.blk_id] - (jp.at + 4));
+            ji = ji + 1;
+        }
+        let rpi = 0;
+        while rpi < len(ret_patches) {
+            let rp = ret_patches[rpi];
+            _patch32(code, rp, epi_off - (rp + 4));
+            rpi = rpi + 1;
+        }
+        fi = fi + 1;
+    }
+
+    // Emit only referenced zero-libc runtime helpers!
+    if map_has(rt_needed, "__rt_print_i64") { fn_offsets["__rt_print_i64"] = _emit_x64_rt_print_i64(code); }
+    if map_has(rt_needed, "__rt_argv_int")  { fn_offsets["__rt_argv_int"]  = _emit_x64_rt_argv_int(code, VDATA); }
+    if map_has(rt_needed, "__rt_time_ns")   { fn_offsets["__rt_time_ns"]   = _emit_x64_rt_time_ns(code); }
+    if map_has(rt_needed, "__rt_simd_vec_sum_i64") { fn_offsets["__rt_simd_vec_sum_i64"] = _emit_x64_rt_simd_vec_sum_i64(code); }
+
+    // Patch all inter-function call sites
+    let cpi = 0;
+    while cpi < len(call_patches) {
+        let cp = call_patches[cpi];
+        if not map_has(fn_offsets, cp.target) {
+            throw "stage4_opt x64: call to undefined function '" + cp.target + "'";
+        }
+        _patch32(code, cp.at, fn_offsets[cp.target] - (cp.at + 4));
+        cpi = cpi + 1;
+    }
+
+    let elf = _wrap_wx_elf64(62, code, 0);
+    return map{
+        ok: true,
+        target: "x86_64-linux-zero-libc-wx",
+        elf_bytes: elf,
+        byte_length: len(elf),
+        code_bytes: len(code),
+        opt_stats: opt.stats,
+        alloc_reports: alloc_reports,
+        wx_zero_rwe: true,
+        zero_libc: true
+    };
+}
+
+// ── 6. Real Dynamic ARM64 (AArch64) SSA+LSRA Machine-Code Emitter ─────────────
+// Emits real 32-bit A64 instructions with LSRA over x19..x28 (callee-saved)
+// and direct Linux AArch64 syscalls (SYS_write=64, SYS_exit_group=94 via svc #0).
+
+fn _a64_emit(code, word) {
+    _push_le(code, word, 4);
+}
+
+fn _a64_mov_rr(code, rd, rm) {
+    if rd == rm { return; }
+    // ORR Xd, XZR, Xm -> 0xAA0003E0 | (rm << 16) | rd
+    _a64_emit(code, 0xAA0003E0 + rm * 65536 + rd);
+}
+
+fn _a64_mov_imm(code, rd, imm) {
+    let v = num_floor(imm);
+    if v >= 0 and v < 65536 {
+        // MOVZ Xd, #imm16 -> 0xD2800000 | (imm16 << 5) | rd
+        _a64_emit(code, 0xD2800000 + v * 32 + rd);
+        return;
+    }
+    if v < 0 and v >= -65536 {
+        // MOVN Xd, #(~v) -> 0x92800000 | (((-v)-1) << 5) | rd
+        let inv = (0 - v) - 1;
+        _a64_emit(code, 0x92800000 + inv * 32 + rd);
+        return;
+    }
+    let lo = v % 65536;
+    let hi = num_floor(v / 65536) % 65536;
+    // MOVZ Xd, #lo, LSL #0
+    _a64_emit(code, 0xD2800000 + lo * 32 + rd);
+    // MOVK Xd, #hi, LSL #16 -> 0xF2A00000 | (hi << 5) | rd
+    _a64_emit(code, 0xF2A00000 + hi * 32 + rd);
+}
+
+fn _a64_add_rr(code, rd, rn, rm) { _a64_emit(code, 0x8B000000 + rm * 65536 + rn * 32 + rd); } // ADD Xd, Xn, Xm
+fn _a64_sub_rr(code, rd, rn, rm) { _a64_emit(code, 0xCB000000 + rm * 65536 + rn * 32 + rd); } // SUB Xd, Xn, Xm
+fn _a64_mul_rr(code, rd, rn, rm) { _a64_emit(code, 0x9B007C00 + rm * 65536 + rn * 32 + rd); } // MUL Xd, Xn, Xm (MADD XZR)
+fn _a64_and_rr(code, rd, rn, rm) { _a64_emit(code, 0x8A000000 + rm * 65536 + rn * 32 + rd); } // AND Xd, Xn, Xm
+fn _a64_orr_rr(code, rd, rn, rm) { _a64_emit(code, 0xAA000000 + rm * 65536 + rn * 32 + rd); } // ORR Xd, Xn, Xm
+fn _a64_eor_rr(code, rd, rn, rm) { _a64_emit(code, 0xCA000000 + rm * 65536 + rn * 32 + rd); } // EOR Xd, Xn, Xm
+fn _a64_sdiv_rr(code, rd, rn, rm) { _a64_emit(code, 0x9AC00C00 + rm * 65536 + rn * 32 + rd); } // SDIV Xd, Xn, Xm
+fn _a64_lslv_rr(code, rd, rn, rm) { _a64_emit(code, 0x9AC02000 + rm * 65536 + rn * 32 + rd); } // LSLV Xd, Xn, Xm
+fn _a64_lsrv_rr(code, rd, rn, rm) { _a64_emit(code, 0x9AC02400 + rm * 65536 + rn * 32 + rd); } // LSRV Xd, Xn, Xm
+
+fn _a64_cmp_rr(code, rn, rm) { _a64_emit(code, 0xEB00001F + rm * 65536 + rn * 32); } // SUBS XZR, Xn, Xm
+fn _a64_cset(code, rd, cond_inv) {
+    // CSINC Xd, XZR, XZR, invert(cond) -> 0x9A9F07E0 | (cond_inv << 12) | rd
+    _a64_emit(code, 0x9A9F07E0 + cond_inv * 4096 + rd);
+}
+
+fn _a64_load_vreg(code, alloc, vr, phys_dst) {
+    let l = alloc.loc[str(vr)];
+    if l.kind == "reg" { _a64_mov_rr(code, phys_dst, l.reg); }
+    else {
+        // LDUR Xd, [X29, #-slot*8] -> 0xF84003A0 | ((imm9 & 511) << 12) | rd
+        let imm9 = (512 - (l.slot * 8)) % 512;
+        _a64_emit(code, 0xF84003A0 + imm9 * 4096 + phys_dst);
+    }
+}
+
+fn _a64_store_vreg(code, alloc, vr, phys_src) {
+    let l = alloc.loc[str(vr)];
+    if l.kind == "reg" { _a64_mov_rr(code, l.reg, phys_src); }
+    else {
+        // STUR Xs, [X29, #-slot*8] -> 0xF80003A0 | ((imm9 & 511) << 12) | rs
+        let imm9 = (512 - (l.slot * 8)) % 512;
+        _a64_emit(code, 0xF80003A0 + imm9 * 4096 + phys_src);
+    }
+}
+
+fn _a64_b_word(is_bl, delta_bytes) {
+    let imm26 = num_floor(delta_bytes / 4);
+    if imm26 < 0 { imm26 = 67108864 + imm26; }
+    let base = if is_bl { 0x94000000 } else { 0x14000000 };
+    return base + (imm26 % 67108864);
+}
+
+fn _a64_cbz_word(rt, delta_bytes) {
+    let imm19 = num_floor(delta_bytes / 4);
+    if imm19 < 0 { imm19 = 524288 + imm19; }
+    // CBZ Xt, imm19 -> 0xB4000000 | (imm19 << 5) | rt
+    return 0xB4000000 + (imm19 % 524288) * 32 + rt;
+}
+
+fn compile_arm64_elf(src) {
+    let raw_mod = build_ssa_module(src);
+    let opt = optimize_ssa_module(raw_mod);
+    let ir_mod = opt.ir;
+
+    let code = [];
+    let fn_offsets = map{};
+    let call_patches = [];
+    let alloc_reports = [];
+
+    // _start: BL main ; MOVZ X8, #93 (SYS_exit) ; SVC #0
+    push(call_patches, map{ at: len(code), target: "main" });
+    _a64_emit(code, 0); // patched with BL main
+    _a64_emit(code, 3531603968 + 93 * 32 + 8); // MOVZ X8, #93
+    _a64_emit(code, 3556769793);               // SVC #0 (0xD4000001)
+
+    let pool = [19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
+
+    let fi = 0;
+    while fi < len(ir_mod.fns) {
+        let fn_ir = ir_mod.fns[fi];
+        let alloc = linear_scan_allocate(fn_ir, pool);
+        push(alloc_reports, map{ fn_name: fn_ir.name, vregs: alloc.vreg_count, spills: alloc.spill_count, has_tco: fn_ir.has_tco });
+        fn_offsets[fn_ir.name] = len(code);
+
+        // Prologue: STP X29, X30, [SP, #-16]! ; MOV X29, SP ; SUB SP, SP, #frame
+        _a64_emit(code, 0xA9BF7BFD); // STP X29, X30, [SP, #-16]!
+        _a64_emit(code, 0x910003FD); // ADD X29, SP, #0
+        let frame = ((alloc.spill_count * 8 + 96 + 15) - ((alloc.spill_count * 8 + 96 + 15) % 16));
+        _a64_emit(code, 0xD10003FF + frame * 1024); // SUB SP, SP, #frame
+
+        // Save used x19..x28 on stack at [SP + idx*8]
+        let saved = [];
+        let pi = 0;
+        while pi < len(pool) {
+            let r = pool[pi];
+            if map_has(alloc.used_regs, str(r)) {
+                let off8 = len(saved);
+                // STR Xr, [SP, #off8*8] -> 0xF90003E0 | (off8 << 10) | r
+                _a64_emit(code, 4177527776 + off8 * 1024 + r);
+                push(saved, r);
+            }
+            pi = pi + 1;
+        }
+
+        // Load incoming args x0..x7 into allocated parameter vregs
+        pi = 0;
+        while pi < len(fn_ir.param_vregs) and pi < 8 {
+            if map_has(alloc.loc, str(fn_ir.param_vregs[pi])) {
+                _a64_store_vreg(code, alloc, fn_ir.param_vregs[pi], pi);
+            }
+            pi = pi + 1;
+        }
+
+        let tco_entry_off = len(code);
+        let blk_offsets = [];
+        let jmp_patches = []; // { at, blk_id, is_cbz, rt }
+        let ret_patches = [];
+
+        let bi = 0;
+        while bi < len(fn_ir.blocks) {
+            push(blk_offsets, len(code));
+            let ins = fn_ir.blocks[bi].insts;
+            let ii = 0;
+            while ii < len(ins) {
+                let inst = ins[ii];
+                let op = inst.op;
+                if op == "const" {
+                    let dl = alloc.loc[str(inst.dst)];
+                    if dl.kind == "reg" { _a64_mov_imm(code, dl.reg, inst.val); }
+                    else { _a64_mov_imm(code, 9, inst.val); _a64_store_vreg(code, alloc, inst.dst, 9); }
+                } elif op == "copy" {
+                    _a64_load_vreg(code, alloc, inst.a, 9);
+                    _a64_store_vreg(code, alloc, inst.dst, 9);
+                } elif op == "add" or op == "sub" or op == "mul" or op == "div" or op == "mod"
+                       or op == "and" or op == "or" or op == "xor" or op == "shl" or op == "shr" {
+                    _a64_load_vreg(code, alloc, inst.a, 9);
+                    _a64_load_vreg(code, alloc, inst.b, 10);
+                    if op == "add" { _a64_add_rr(code, 11, 9, 10); }
+                    elif op == "sub" { _a64_sub_rr(code, 11, 9, 10); }
+                    elif op == "mul" { _a64_mul_rr(code, 11, 9, 10); }
+                    elif op == "div" { _a64_sdiv_rr(code, 11, 9, 10); }
+                    elif op == "mod" {
+                        _a64_sdiv_rr(code, 12, 9, 10);
+                        _a64_mul_rr(code, 12, 12, 10);
+                        _a64_sub_rr(code, 11, 9, 12);
+                    }
+                    elif op == "and" { _a64_and_rr(code, 11, 9, 10); }
+                    elif op == "or"  { _a64_orr_rr(code, 11, 9, 10); }
+                    elif op == "xor" { _a64_eor_rr(code, 11, 9, 10); }
+                    elif op == "shl" { _a64_lslv_rr(code, 11, 9, 10); }
+                    else { _a64_lsrv_rr(code, 11, 9, 10); }
+                    _a64_store_vreg(code, alloc, inst.dst, 11);
+                } elif op == "lt" or op == "le" or op == "gt" or op == "ge" or op == "eq" or op == "ne" {
+                    _a64_load_vreg(code, alloc, inst.a, 9);
+                    _a64_load_vreg(code, alloc, inst.b, 10);
+                    _a64_cmp_rr(code, 9, 10);
+                    // invert cond for CSINC Xd, XZR, XZR, inv:
+                    // EQ(0)->NE(1), NE(1)->EQ(0), GE(10)->LT(11), LT(11)->GE(10), GT(12)->LE(13), LE(13)->GT(12)
+                    let inv = if op == "eq" { 1 } elif op == "ne" { 0 } elif op == "lt" { 10 }
+                              elif op == "ge" { 11 } elif op == "le" { 12 } else { 13 };
+                    _a64_cset(code, 11, inv);
+                    _a64_store_vreg(code, alloc, inst.dst, 11);
+                } elif op == "call" {
+                    let ai = 0;
+                    while ai < len(inst.args) and ai < 8 {
+                        _a64_load_vreg(code, alloc, inst.args[ai], ai);
+                        ai = ai + 1;
+                    }
+                    push(call_patches, map{ at: len(code), target: inst.target });
+                    _a64_emit(code, 0);
+                    _a64_store_vreg(code, alloc, inst.dst, 0);
+                } elif op == "tail_call" {
+                    // Snapshot args into x0..x7 then store into param vregs, branch to tco_entry_off
+                    let ai = 0;
+                    while ai < len(inst.args) and ai < 8 {
+                        _a64_load_vreg(code, alloc, inst.args[ai], ai);
+                        ai = ai + 1;
+                    }
+                    ai = 0;
+                    while ai < len(inst.args) and ai < 8 {
+                        if map_has(alloc.loc, str(fn_ir.param_vregs[ai])) {
+                            _a64_store_vreg(code, alloc, fn_ir.param_vregs[ai], ai);
+                        }
+                        ai = ai + 1;
+                    }
+                    _a64_emit(code, _a64_b_word(false, tco_entry_off - len(code)));
+                } elif op == "jmp" {
+                    push(jmp_patches, map{ at: len(code), blk_id: inst.target, is_cbz: false, rt: 0 });
+                    _a64_emit(code, 0);
+                } elif op == "br" {
+                    _a64_load_vreg(code, alloc, inst.cond, 9);
+                    push(jmp_patches, map{ at: len(code), blk_id: inst.f_blk, is_cbz: true, rt: 9 });
+                    _a64_emit(code, 0);
+                    push(jmp_patches, map{ at: len(code), blk_id: inst.t_blk, is_cbz: false, rt: 0 });
+                    _a64_emit(code, 0);
+                } elif op == "ret" {
+                    _a64_load_vreg(code, alloc, inst.a, 0);
+                    push(ret_patches, len(code));
+                    _a64_emit(code, 0);
+                }
+                ii = ii + 1;
+            }
+            bi = bi + 1;
+        }
+
+        // Epilogue
+        let epi_off = len(code);
+        let si = 0;
+        while si < len(saved) {
+            // LDR Xr, [SP, #si*8] -> 0xF94003E0 | (si << 10) | r
+            _a64_emit(code, 4181722080 + si * 1024 + saved[si]);
+            si = si + 1;
+        }
+        _a64_emit(code, 0x910003BF); // ADD SP, X29, #0
+        _a64_emit(code, 0xA8C17BFD); // LDP X29, X30, [SP], #16
+        _a64_emit(code, 0xD65F03C0); // RET
+
+        let ji = 0;
+        while ji < len(jmp_patches) {
+            let jp = jmp_patches[ji];
+            let delta = blk_offsets[jp.blk_id] - jp.at;
+            let w = if jp.is_cbz { _a64_cbz_word(jp.rt, delta) } else { _a64_b_word(false, delta) };
+            _patch32(code, jp.at, w);
+            ji = ji + 1;
+        }
+        let rpi = 0;
+        while rpi < len(ret_patches) {
+            let rp = ret_patches[rpi];
+            _patch32(code, rp, _a64_b_word(false, epi_off - rp));
+            rpi = rpi + 1;
+        }
+        fi = fi + 1;
+    }
+
+    let cpi = 0;
+    while cpi < len(call_patches) {
+        let cp = call_patches[cpi];
+        if not map_has(fn_offsets, cp.target) {
+            throw "stage4_opt arm64: undefined fn '" + cp.target + "'";
+        }
+        _patch32(code, cp.at, _a64_b_word(true, fn_offsets[cp.target] - cp.at));
+        cpi = cpi + 1;
+    }
+
+    let elf = _wrap_wx_elf64(183, code, 0);
+    return map{
+        ok: true,
+        target: "aarch64-linux-zero-libc-wx",
+        elf_bytes: elf,
+        byte_length: len(elf),
+        code_bytes: len(code),
+        opt_stats: opt.stats,
+        alloc_reports: alloc_reports,
+        wx_zero_rwe: true,
+        zero_libc: true
+    };
+}
+
+// Verify ELF64 container W^X invariant (0 RWE PT_LOAD segments)
+fn verify_elf64_wx(elf) {
+    if len(elf) < 64 { return map{ ok: false, reason: "too_short" }; }
+    if elf[0] != 127 or elf[1] != 69 or elf[2] != 76 or elf[3] != 70 {
+        return map{ ok: false, reason: "bad_magic" };
+    }
+    let phoff = elf[32] + elf[33] * 256 + elf[34] * 65536 + elf[35] * 16777216;
+    let phentsize = elf[54] + elf[55] * 256;
+    let phnum = elf[56] + elf[57] * 256;
+    let rwe_count = 0;
+    let rx_count = 0;
+    let rw_count = 0;
+    let i = 0;
+    while i < phnum {
+        let off = phoff + i * phentsize;
+        let p_type = elf[off] + elf[off + 1] * 256;
+        let p_flags = elf[off + 4];
+        if p_type == 1 {
+            if bit_and(p_flags, 3) == 3 { rwe_count = rwe_count + 1; }
+            elif p_flags == 5 { rx_count = rx_count + 1; }
+            elif p_flags == 6 { rw_count = rw_count + 1; }
+        }
+        i = i + 1;
+    }
+    return map{ ok: rwe_count == 0 and rx_count >= 1, rwe_count: rwe_count, rx_count: rx_count, rw_count: rw_count };
+}
+
+export STAGE4_OPT_VERSION,
+       tokenize,
+       parse_program,
+       build_ssa_module,
+       optimize_ssa_module,
+       linear_scan_allocate,
+       compile_x64_elf,
+       compile_arm64_elf,
+       verify_elf64_wx;

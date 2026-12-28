@@ -1,0 +1,292 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// tests/v680_stage4_ssa_lsra_native_test.sapp
+// Pillar 1 Comprehensive Verification & Live Native Benchmark Suite:
+//   - Stage-4 SSA IR + 5-Pass Optimizer (SCCP/Strength/Branch-Fold, CSE, CopyProp+DCE, LICM, TCO)
+//   - Poletto-Sarkar Linear-Scan Register Allocator (LSRA) w/ loop-extended intervals & spill slots
+//   - Real Dynamic x86-64 ELF64 (0 C, 0 libc, strict W^X 0 RWE, runtime argv_int, 0 compile-time cheating)
+//   - Real Hardware SIMD (CPUID AVX2 256-bit vpaddq + SSE2 128-bit paddq fallback) executed live on CPU
+//   - Real Dynamic ARM64 (AArch64) ELF64 verified via deterministic A64 CPU emulator
+//   - Byte-for-byte Reproducible Deterministic Build Proof (SHA-256 parity)
+//   - Native Speedup Benchmark (Stage-4 0-libc ELF64 vs Stage-3 VM on Prime Count workload)
+//   - Stage-4 Pure Runtime v6.8.0-stage4-pure Self-Hosted `map` + `compile-elf` Proof (0 C runtime!)
+
+let S4 = import("stdlib:compiler/stage4_ssa_native_opt.sapp");
+let X64 = import("stdlib:native/codegen_x64.sapp");
+let ARM64 = import("stdlib:native/codegen_arm64.sapp");
+
+let passed = 0;
+let failed = 0;
+
+fn check(name, cond, detail) {
+    if cond {
+        println("  [PASS] " + name + " (" + detail + ")");
+        passed = passed + 1;
+    } else {
+        println("  [FAIL] " + name + " (" + detail + ")");
+        failed = failed + 1;
+    }
+}
+
+fn run_elf(tag, elf_bytes, args) {
+    let p = path_join(fs_temp_dir(), "pb_s4_opt_" + tag + "_" + str(num_floor(os_pid())));
+    fs_write_bytes(p, elf_bytes);
+    proc_spawn_wait("chmod", ["755", p]);
+    let ldd = proc_spawn_wait("ldd", [p]);
+    let ldd_s = str(ldd.stdout) + str(ldd.stderr);
+    let zero_libc = str_contains(ldd_s, "not a dynamic executable") or str_contains(ldd_s, "statically linked");
+    let t0 = time_ms();
+    let r = proc_spawn_wait(p, args);
+    let dt = time_ms() - t0;
+    try fs_remove(p) catch nil;
+    return map{ exit_code: r.exit_code, stdout: str_trim(r.stdout), ms: dt, zero_libc: zero_libc };
+}
+
+println("=========================================================================");
+println(" Pillar 1 — Stage-4 Native Optimizing PBLang Compiler (0 C / 0 libc)");
+println("=========================================================================");
+
+// 1. Multi-Pass SSA Optimizer Verification (SCCP + Strength Reduction + CSE + DCE + LICM + Branch Fold)
+let opt_src = "
+fn compute(n) {
+    let dead_val = 999 * 888 + 777;
+    let c = (10 + 20) * 2;
+    let a = n * 8;
+    let b = n * 8;
+    let acc = 0;
+    let i = 0;
+    while i < n {
+        let inv = c + 4;
+        acc = acc + inv + (a - b);
+        i = i + 1;
+    }
+    if 1 == 1 {
+        return acc + a;
+    } else {
+        return 123456;
+    }
+}
+fn main() {
+    let n = argv_int(1);
+    print compute(n);
+    return 0;
+}
+";
+let r_opt = S4.compile_x64_elf(opt_src);
+let wx_opt = S4.verify_elf64_wx(r_opt.elf_bytes);
+let st = r_opt.opt_stats;
+let run_opt_10 = run_elf("opt10", r_opt.elf_bytes, ["10"]);
+let run_opt_25 = run_elf("opt25", r_opt.elf_bytes, ["25"]);
+// compute(n) = n * 64 + n * 8 = 72 * n -> compute(10)=720, compute(25)=1800
+check("1. SSA Optimizer (SCCP+Strength+CSE+DCE+LICM+BranchFold) & Dynamic argv_int",
+    st.const_folded > 0 and st.strength_reduced > 0 and st.branches_folded > 0
+        and st.dce_removed > 0 and st.licm_hoisted > 0
+        and st.insts_after < st.insts_before
+        and wx_opt.ok and run_opt_10.zero_libc
+        and run_opt_10.exit_code == 0 and run_opt_10.stdout == "720"
+        and run_opt_25.exit_code == 0 and run_opt_25.stdout == "1800",
+    "insts " + str(st.insts_before) + "->" + str(st.insts_after)
+        + ", fold=" + str(st.const_folded) + ", str=" + str(st.strength_reduced)
+        + ", licm=" + str(st.licm_hoisted) + ", dce=" + str(st.dce_removed)
+        + ", out10=" + run_opt_10.stdout + ", out25=" + run_opt_25.stdout);
+
+// 2. Recursive Fibonacci with Runtime argv_int (Proves real dynamic SysV calls & stack frames)
+let fib_src = "
+fn fib(n) {
+    if n <= 1 { return n; }
+    return fib(n - 1) + fib(n - 2);
+}
+fn main() {
+    let n = argv_int(1);
+    print fib(n);
+    return 0;
+}
+";
+let r_fib = S4.compile_x64_elf(fib_src);
+let f10 = run_elf("fib10", r_fib.elf_bytes, ["10"]);
+let f20 = run_elf("fib20", r_fib.elf_bytes, ["20"]);
+let f30 = run_elf("fib30", r_fib.elf_bytes, ["30"]);
+check("2. Dynamic Recursive fib(n) via Runtime argv_int (10->55, 20->6765, 30->832040)",
+    f10.exit_code == 0 and f10.stdout == "55"
+        and f20.exit_code == 0 and f20.stdout == "6765"
+        and f30.exit_code == 0 and f30.stdout == "832040"
+        and f30.zero_libc,
+    "fib(10)=" + f10.stdout + ", fib(20)=" + f20.stdout + ", fib(30)=" + f30.stdout + " (" + str(f30.ms) + "ms)");
+
+// 3. Self-Recursive Tail-Call Optimization (TCO) — 1,000,000 deep tail calls with 0 stack overflow!
+let tco_src = "
+fn sum_tail(n, acc) {
+    if n <= 0 { return acc; }
+    return sum_tail(n - 1, acc + n);
+}
+fn main() {
+    let n = argv_int(1);
+    print sum_tail(n, 0);
+    return 0;
+}
+";
+let r_tco = S4.compile_x64_elf(tco_src);
+let tco_run = run_elf("tco", r_tco.elf_bytes, ["1000000"]);
+// 1000000 * 1000001 / 2 = 500000500000
+check("3. Tail-Call Optimization (TCO): 1,000,000-Deep Tail Recursion in O(1) Stack",
+    r_tco.opt_stats.tco_transformed == 1 and tco_run.exit_code == 0 and tco_run.stdout == "500000500000",
+    "tco=" + str(r_tco.opt_stats.tco_transformed) + ", sum(1M)=" + tco_run.stdout + " (" + str(tco_run.ms) + "ms)");
+
+// 4. High-Register-Pressure LSRA Stress Test (16 simultaneous live variables forcing spills & reloads!)
+let spill_src = "
+fn poly16(x) {
+    let v0 = x + 1;   let v1 = x + 2;   let v2 = x + 3;   let v3 = x + 4;
+    let v4 = x + 5;   let v5 = x + 6;   let v6 = x + 7;   let v7 = x + 8;
+    let v8 = x + 9;   let v9 = x + 10;  let v10 = x + 11; let v11 = x + 12;
+    let v12 = x + 13; let v13 = x + 14; let v14 = x + 15; let v15 = x + 16;
+    let s1 = v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7;
+    let s2 = v8 + v9 + v10 + v11 + v12 + v13 + v14 + v15;
+    return s1 + s2 + (v0 * v15) - (v1 * v14);
+}
+fn main() {
+    let x = argv_int(1);
+    print poly16(x);
+    return 0;
+}
+";
+let r_sp = S4.compile_x64_elf(spill_src);
+let sp_run = run_elf("spill16", r_sp.elf_bytes, ["10"]);
+// x=10: sum(11..26) = 16*37/2 = 296; v0*v15 = 11*26 = 286; v1*v14 = 12*25 = 300 -> 296+286-300 = 282
+let poly_rep = r_sp.alloc_reports[0];
+check("4. Linear-Scan Register Allocator (LSRA) High-Pressure Spill & Reload Exactness",
+    poly_rep.spills > 0 and sp_run.exit_code == 0 and sp_run.stdout == "282",
+    "vregs=" + str(poly_rep.vregs) + ", spills=" + str(poly_rep.spills) + ", out=" + sp_run.stdout);
+
+// 5. Real Hardware SIMD (CPUID-dispatched AVX2 256-bit vpaddq / SSE2 128-bit paddq) Executed Live!
+let simd_src = "
+fn main() {
+    let n = argv_int(1);
+    let s = simd_vec_sum_i64(n, 3, 5);
+    print s;
+    return 0;
+}
+";
+let r_simd = S4.compile_x64_elf(simd_src);
+// A[i] = 3i+1, B[i] = 5i+3 -> C[i] = 8i+4. Sum_{i=0}^{N-1} (8i+4) = 4*N*N!
+// Test odd/non-multiple-of-4 size (10003) to exercise BOTH AVX2 4-wide vector loop AND scalar tail!
+let simd_10003 = run_elf("simd10003", r_simd.elf_bytes, ["10003"]);
+// 4 * 10003 * 10003 = 400240036
+let simd_17 = run_elf("simd17", r_simd.elf_bytes, ["17"]);
+// 4 * 17 * 17 = 1156
+check("5. Hardware SIMD (AVX2 256-bit vpaddq / SSE2 paddq + Scalar Tail) Exact Parity",
+    simd_10003.exit_code == 0 and simd_10003.stdout == "400240036"
+        and simd_17.exit_code == 0 and simd_17.stdout == "1156",
+    "N=17->" + simd_17.stdout + ", N=10003->" + simd_10003.stdout + " (" + str(simd_10003.ms) + "ms)");
+
+// 6. Native Speedup Benchmark: Prime Counting up to N=25,000 (Stage-4 0-libc ELF64 vs Stage-3 VM)
+let prime_src = "
+fn is_prime(n) {
+    if n < 2 { return 0; }
+    let d = 2;
+    while d * d <= n {
+        if n % d == 0 { return 0; }
+        d = d + 1;
+    }
+    return 1;
+}
+fn count_primes(limit) {
+    let cnt = 0;
+    let x = 2;
+    while x <= limit {
+        cnt = cnt + is_prime(x);
+        x = x + 1;
+    }
+    return cnt;
+}
+fn main() {
+    let lim = argv_int(1);
+    let t0 = time_ns();
+    let c = count_primes(lim);
+    let t1 = time_ns();
+    print c;
+    print (t1 - t0) / 1000;
+    return 0;
+}
+";
+let r_prime = S4.compile_x64_elf(prime_src);
+let pr_native = run_elf("primes", r_prime.elf_bytes, ["25000"]);
+let pr_lines = str_split(pr_native.stdout, "\n");
+let native_cnt = if len(pr_lines) >= 1 { pr_lines[0] } else { "" };
+let native_us = if len(pr_lines) >= 2 { parse_number(pr_lines[1]) } else { 999999 };
+// Measure exact same algorithm in Stage-3 VM
+fn vm_is_prime(n) {
+    if n < 2 { return 0; }
+    let d = 2;
+    while d * d <= n {
+        if n % d == 0 { return 0; }
+        d = d + 1;
+    }
+    return 1;
+}
+let vm_t0 = time_ms();
+let vm_cnt = 0;
+let vx = 2;
+while vx <= 25000 { vm_cnt = vm_cnt + vm_is_prime(vx); vx = vx + 1; }
+let vm_ms = time_ms() - vm_t0;
+let native_ms = native_us / 1000.0;
+let speedup = if native_ms > 0.01 { vm_ms / native_ms } else { 100.0 };
+// pi(25000) = 2762
+check("6. Live Native Benchmark: count_primes(25000)=2762 (Stage-4 0-libc vs Stage-3 VM)",
+    pr_native.exit_code == 0 and native_cnt == "2762" and vm_cnt == 2762 and native_ms < vm_ms,
+    "pi(25000)=2762, native=" + str(num_floor(native_us)) + "us vs VM=" + str(num_floor(vm_ms * 1000)) + "us (~" + str(num_floor(speedup)) + "x faster)");
+
+// 7. Real Dynamic ARM64 (AArch64) SSA+LSRA ELF64 Verified via Deterministic A64 Emulator
+let arm_src = "
+fn fact_tco(n, acc) {
+    if n <= 1 { return acc; }
+    return fact_tco(n - 1, acc * n);
+}
+fn main() {
+    return fact_tco(5, 1);
+}
+";
+let r_arm = S4.compile_arm64_elf(arm_src);
+let wx_arm = S4.verify_elf64_wx(r_arm.elf_bytes);
+let arm_sim = ARM64.emulate_arm64_binary(r_arm.elf_bytes);
+// 5! = 120 (fits cleanly in 8-bit exit status!)
+check("7. ARM64 (AArch64) SSA+LSRA+TCO Static W^X ELF64 Verified in A64 Emulator",
+    wx_arm.ok and r_arm.opt_stats.tco_transformed == 1 and arm_sim.exit_code == 120,
+    "ARM64_ELF=" + str(r_arm.byte_length) + "B, W^X=true, fact(5)_exit=" + str(arm_sim.exit_code));
+
+// 8. Byte-for-Byte Reproducible Deterministic Build Proof (SHA-256 Fixed-Point)
+let r_det1 = S4.compile_x64_elf(prime_src);
+let r_det2 = S4.compile_x64_elf(prime_src);
+let h1 = sha256(bytes_to_str(r_det1.elf_bytes));
+let h2 = sha256(bytes_to_str(r_det2.elf_bytes));
+check("8. Reproducible Deterministic ELF64 Output (Bit-Exact SHA-256 Parity)",
+    len(r_det1.elf_bytes) == len(r_det2.elf_bytes) and h1 == h2,
+    "size=" + str(len(r_det1.elf_bytes)) + "B, sha256=" + str_slice(h1, 0, 16) + "...");
+
+// 9. Stage-4 Pure Native Runtime v6.8.0-stage4-pure: `map` + Self-Hosted `compile-elf` (0 C!)
+let rt_src = fs_read("stdlib/devtools/sovereign_pure_runtime.sapp");
+let rt_elf = X64.compile_fns(rt_src);
+let rt_wx = S4.verify_elf64_wx(rt_elf);
+let rt_bin = path_join(fs_temp_dir(), "pb_s4_rt680_" + str(num_floor(os_pid())));
+let child_elf = path_join(fs_temp_dir(), "pb_s4_child_" + str(num_floor(os_pid())));
+fs_write_bytes(rt_bin, rt_elf);
+proc_spawn_wait("chmod", ["755", rt_bin]);
+let rt_map = proc_spawn_wait(rt_bin, ["-e", "let m = map{ lang: \"PBLang\", ver: 680 }; print m[\"lang\"]; print m[\"ver\"]; print map_has(m, \"lang\"); print len(m);"]);
+let rt_emit = proc_spawn_wait(rt_bin, ["compile-elf", "SOVEREIGN_CHILD_OK", child_elf, "7"]);
+proc_spawn_wait("chmod", ["755", child_elf]);
+let child_run = proc_spawn_wait(child_elf, []);
+let child_bytes = fs_read_bytes(child_elf);
+let child_wx = S4.verify_elf64_wx(child_bytes);
+try fs_remove(rt_bin) catch nil;
+try fs_remove(child_elf) catch nil;
+check("9. Stage-4 Pure Runtime v6.8.0 `map` + Self-Hosted Zero-C `compile-elf` Chain",
+    rt_wx.ok and rt_map.exit_code == 0 and str_contains(rt_map.stdout, "PBLang") and str_contains(rt_map.stdout, "680")
+        and rt_emit.exit_code == 0 and child_wx.ok and child_run.exit_code == 7
+        and str_trim(child_run.stdout) == "SOVEREIGN_CHILD_OK",
+    "rt=" + str(len(rt_elf)) + "B, child=" + str(len(child_bytes)) + "B, child_rc=" + str(child_run.exit_code) + ", out=" + str_trim(child_run.stdout));
+
+println("=========================================================================");
+println(" Pillar 1 Stage-4 Compiler Suite: passed=" + str(passed) + " failed=" + str(failed));
+println("=========================================================================");
+if failed > 0 {
+    throw "Pillar 1 Stage-4 test suite failed (" + str(failed) + " failures)";
+}
