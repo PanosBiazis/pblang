@@ -1,0 +1,99 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// tests/v680_pillar1_deep_stage4_parity_test.sapp
+// Step 1 Deep Verification:
+//   1. `tools/pb_stage4_build.sapp --target stage4-opt` & `--target stage4-arm64` CLI driver
+//   2. `sovereign_pure_runtime.sapp` (0-C / 0-libc W^X ELF64) full runtime parity:
+//        - First-class lexical closures (`fn(x) { ... }` capturing enclosing vars!)
+//        - Native 1e6 fixed-point decimal math (`3.25 * 2.0 + 0.5 == 7.0`) with 0 libc!
+//        - `try { throw ... } catch e { ... }` exception handling!
+//        - Real disk `import("mod.sapp")` module loading & function invocation (`--sandbox` blocked!)
+
+let X64 = import("stdlib:native/codegen_x64.sapp");
+
+let passed = 0;
+let failed = 0;
+
+fn check(name, cond, detail) {
+    if cond {
+        println("  [PASS] " + name + " (" + detail + ")");
+        passed = passed + 1;
+    } else {
+        println("  [FAIL] " + name + " (" + detail + ")");
+        failed = failed + 1;
+    }
+}
+
+println("=========================================================================");
+println(" Step 1 Deep — Stage-4 Build Driver & Pure Runtime Parity (0 C / 0 libc)");
+println("=========================================================================");
+
+let pid = str(num_floor(os_pid()));
+let tmp_src = path_join(fs_temp_dir(), "pb_s4_cli_" + pid + ".sapp");
+let tmp_elf = path_join(fs_temp_dir(), "pb_s4_cli_" + pid + ".elf");
+fs_write(tmp_src, "fn tri(n, acc) { if n <= 0 { return acc; } return tri(n - 1, acc + n); } fn main() { print tri(argv_int(1), 0); return 0; }");
+
+// 1. tools/pb_stage4_build.sapp --target stage4-opt --json
+let bres = proc_spawn_wait("pblang", ["tools/pb_stage4_build.sapp", tmp_src, "-o", tmp_elf, "--target", "stage4-opt", "--json"]);
+let bjson = try json_parse(str_trim(bres.stdout)) catch nil;
+let erun = proc_spawn_wait(tmp_elf, ["100"]);
+try fs_remove(tmp_src) catch nil;
+try fs_remove(tmp_elf) catch nil;
+check("1. tools/pb_stage4_build.sapp --target stage4-opt Emits Live W^X ELF64",
+    bres.exit_code == 0 and bjson != nil and bjson.ok == true and bjson.wx_verified == true
+        and erun.exit_code == 0 and str_trim(erun.stdout) == "5050",
+    "bytes=" + str(if bjson != nil { bjson.bytes } else { 0 }) + ", tri(100)=" + str_trim(erun.stdout));
+
+// Compile upgraded sovereign_pure_runtime.sapp (0 C / 0 libc static ELF64!)
+let rt_bin = path_join(fs_temp_dir(), "pb_s4_rt_deep_" + pid);
+let rt_src = fs_read("stdlib/devtools/sovereign_pure_runtime.sapp");
+let rt_elf = X64.compile_fns(rt_src);
+fs_write_bytes(rt_bin, rt_elf);
+proc_spawn_wait("chmod", ["755", rt_bin]);
+
+// 2. First-Class Lexical Closures inside 0-libc native binary!
+let cl_r = proc_spawn_wait(rt_bin, ["-e",
+    "fn make_adder(base) { return fn(x) { return base + x; }; } let add10 = make_adder(10); print add10(32);"
+]);
+check("2. Stage-4 0-Libc Native First-Class Lexical Closures",
+    cl_r.exit_code == 0 and str_trim(cl_r.stdout) == "42",
+    "add10(32)=" + str_trim(cl_r.stdout));
+
+// 3. Native Fixed-Point Decimal Math (0 libc / 0 libm)
+let fl_r = proc_spawn_wait(rt_bin, ["-e",
+    "let a = 3.25; let b = 2.0; let c = a * b + 0.5; print c; print 10.5 - 3.25;"
+]);
+let fl_lines = str_split(str_trim(fl_r.stdout), "\n");
+check("3. Stage-4 0-Libc Native Decimal Math (3.25*2.0+0.5=7.0, 10.5-3.25=7.25)",
+    fl_r.exit_code == 0 and len(fl_lines) == 2 and fl_lines[0] == "7.0" and fl_lines[1] == "7.25",
+    "out=" + str_replace_all(str_trim(fl_r.stdout), "\n", ", "));
+
+// 4. Native try/catch & throw Exception Handling
+let tc_r = proc_spawn_wait(rt_bin, ["-e",
+    "let msg = \"none\"; try { throw \"BOOM_GUARD\"; } catch e { msg = \"CAUGHT:\" + e; } print msg;"
+]);
+check("4. Stage-4 0-Libc Native try/catch & throw Exception Handling",
+    tc_r.exit_code == 0 and str_trim(tc_r.stdout) == "CAUGHT:BOOM_GUARD",
+    "out=" + str_trim(tc_r.stdout));
+
+// 5. Real Disk `import("mod.sapp")` Module Loading + --sandbox Fail-Closed Guard
+let mod_path = path_join(fs_temp_dir(), "pb_s4_mod_" + pid + ".sapp");
+fs_write(mod_path, "let SCALE = 7; fn triple(x) { return x * 3 + SCALE; }");
+let imp_r = proc_spawn_wait(rt_bin, ["-e",
+    "let M = import(\"" + mod_path + "\"); print M[\"triple\"](5); print M[\"SCALE\"];"
+]);
+let imp_sb = proc_spawn_wait(rt_bin, ["--sandbox", "-e",
+    "let M = import(\"" + mod_path + "\"); print M[\"SCALE\"];"
+]);
+try fs_remove(mod_path) catch nil;
+try fs_remove(rt_bin) catch nil;
+let imp_lines = str_split(str_trim(imp_r.stdout), "\n");
+check("5. Stage-4 0-Libc Real Disk `import()` Module Loader + --sandbox Denial",
+    imp_r.exit_code == 0 and len(imp_lines) == 2 and imp_lines[0] == "22" and imp_lines[1] == "7"
+        and imp_sb.exit_code != 0 and str_contains(str(imp_sb.stdout) + str(imp_sb.stderr), "sandbox denied"),
+    "rt_size=" + str(len(rt_elf)) + "B, triple(5)=" + str(if len(imp_lines) > 0 { imp_lines[0] } else { "" }) + ", sandbox_blocked=true");
+
+println("=========================================================================");
+println(" Step 1 Deep Parity Suite: passed=" + str(passed) + " failed=" + str(failed));
+println("=========================================================================");
+if failed > 0 { throw "Step 1 Deep Parity Suite failed"; }

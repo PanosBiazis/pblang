@@ -10,13 +10,15 @@
 
 let VER_STR = "pblang 6.8.0-stage4-pure (100% pure-pblang native x86-64 ELF64; 0 C, 0 zig, 0 glibc)";
 
-// ── Value Constructors (Explicitly Tagged: 0=nil, 1=int, 2=str, 3=bool, 4=array, 5=fn, 6=map) ──
+// ── Value Constructors (Explicitly Tagged: 0=nil, 1=int, 2=str, 3=bool, 4=array, 5=closure, 6=map, 7=dec6) ──
 fn v_nil() { return map{ t: 0, n: 0, s: "" }; }
 fn v_int(x) { return map{ t: 1, n: x, s: "" }; }
 fn v_str(x) { return map{ t: 2, n: 0, s: x }; }
 fn v_bool(b) { let bn = 0; if b { bn = 1; } return map{ t: 3, n: bn, s: "" }; }
 fn v_arr(items) { return map{ t: 4, n: 0, s: "", a: items }; }
+fn v_fn(fdef) { return map{ t: 5, n: 0, s: "", f: fdef }; }
 fn v_map(m) { return map{ t: 6, n: 0, s: "", m: m }; }
+fn v_dec(scaled) { return map{ t: 7, n: scaled, s: "" }; } // 1e6 fixed-point decimal (0 libc!)
 
 fn v_truthy(v) {
     let vt = v["t"];
@@ -57,6 +59,20 @@ fn v_to_str(v) {
             i = i + 1;
         }
         return out + "}";
+    }
+    if vt == 7 {
+        let sc = v["n"];
+        let neg = "";
+        if sc < 0 { neg = "-"; sc = 0 - sc; }
+        let whole = sc / 1000000;
+        let frac = sc % 1000000;
+        if frac == 0 { return neg + str(whole) + ".0"; }
+        // Pad frac to 6 digits and strip trailing zeros
+        let fs = str(frac);
+        while len(fs) < 6 { fs = "0" + fs; }
+        let end = len(fs);
+        while end > 1 and strcharcodeat(fs, end - 1) == 48 { end = end - 1; }
+        return neg + str(whole) + "." + str_slice(fs, 0, end);
     }
     return "nil";
 }
@@ -259,8 +275,26 @@ fn lex_source(src) {
         } elif is_digit(c) {
             let st = i;
             while i < n and is_digit(strcharcodeat(src, i)) { i = i + 1; }
-            let raw = str_slice(src, st, i);
-            push(toks, map{ k: 1, s: raw, n: parse_int_str(raw) });
+            if i + 1 < n and strcharcodeat(src, i) == 46 and is_digit(strcharcodeat(src, i + 1)) {
+                let int_s = str_slice(src, st, i);
+                i = i + 1;
+                let fs_st = i;
+                while i < n and is_digit(strcharcodeat(src, i)) { i = i + 1; }
+                let frac_s = str_slice(src, fs_st, i);
+                let frac_val = 0;
+                let mul = 100000;
+                let fi = 0;
+                while fi < len(frac_s) and mul >= 1 {
+                    frac_val = frac_val + (strcharcodeat(frac_s, fi) - 48) * mul;
+                    mul = mul / 10;
+                    fi = fi + 1;
+                }
+                let raw = str_slice(src, st, i);
+                push(toks, map{ k: 5, s: raw, n: parse_int_str(int_s) * 1000000 + frac_val });
+            } else {
+                let raw = str_slice(src, st, i);
+                push(toks, map{ k: 1, s: raw, n: parse_int_str(raw) });
+            }
         } elif is_alpha(c) {
             let st = i;
             while i < n and is_alnum(strcharcodeat(src, i)) { i = i + 1; }
@@ -530,6 +564,39 @@ fn eval_builtin(st, name, args) {
     if name == "os_exit" and len(args) == 1 {
         os_exit(args[0]["n"]);
     }
+    if name == "import" and len(args) == 1 {
+        if st["cap_sandbox"] == 1 {
+            st["err"] = "sandbox denied: import";
+            return v_nil();
+        }
+        let mpath = args[0]["s"];
+        if fs_exists(mpath) == 0 {
+            st["err"] = "import: file not found: " + mpath;
+            return v_nil();
+        }
+        let msrc = fs_read(mpath);
+        let mst = new_runtime_state(st["cap_sandbox"]);
+        eval_program(mst, msrc);
+        if len(mst["err"]) > 0 {
+            st["err"] = mst["err"];
+            return v_nil();
+        }
+        let exp = map{};
+        let menv = mst["env"];
+        let eks = map_keys(menv);
+        let ei = 0;
+        while ei < len(eks) { exp[eks[ei]] = menv[eks[ei]]; ei = ei + 1; }
+        let mfns = mst["fns"];
+        let fks = map_keys(mfns);
+        let fi = 0;
+        while fi < len(fks) {
+            let fdef = mfns[fks[fi]];
+            fdef["cap"] = menv;
+            exp[fks[fi]] = v_fn(fdef);
+            fi = fi + 1;
+        }
+        return v_map(exp);
+    }
     let sug = s4_suggest_builtin(name);
     if len(sug) > 0 {
         st["err"] = "unknown function: " + name + " (did you mean '" + sug + "'?)";
@@ -539,12 +606,62 @@ fn eval_builtin(st, name, args) {
     return v_nil();
 }
 
+fn call_fn_def(st, fdef, args) {
+    let saved_pos = st["pos"];
+    let saved_toks = st["toks"];
+    let saved_env = st["env"];
+    let saved_rf = st["ret_flag"];
+    let saved_rv = st["ret_val"];
+    let child_env = map{};
+    // Inherit enclosing global env first, then captured closure env, then params!
+    let ks = map_keys(saved_env);
+    let ki = 0;
+    while ki < len(ks) {
+        let kk = ks[ki];
+        child_env[kk] = saved_env[kk];
+        ki = ki + 1;
+    }
+    if map_has(fdef, "cap") {
+        let cap = fdef["cap"];
+        let cks = map_keys(cap);
+        let ci = 0;
+        while ci < len(cks) {
+            let ck = cks[ci];
+            child_env[ck] = cap[ck];
+            ci = ci + 1;
+        }
+    }
+    let ps = fdef["params"];
+    let pi = 0;
+    while pi < len(ps) and pi < len(args) {
+        child_env[ps[pi]] = args[pi];
+        pi = pi + 1;
+    }
+    st["toks"] = fdef["toks"];
+    st["pos"] = fdef["body_pos"];
+    st["env"] = child_env;
+    st["ret_flag"] = 0;
+    st["ret_val"] = v_nil();
+    eval_block(st);
+    let res = st["ret_val"];
+    st["toks"] = saved_toks;
+    st["pos"] = saved_pos;
+    st["env"] = saved_env;
+    st["ret_flag"] = saved_rf;
+    st["ret_val"] = saved_rv;
+    return res;
+}
+
 fn eval_primary(st) {
     let t = tok_cur(st);
     let tk = t["k"];
     if tk == 1 {
         tok_adv(st);
         return v_int(t["n"]);
+    }
+    if tk == 5 {
+        tok_adv(st);
+        return v_dec(t["n"]);
     }
     if tk == 2 {
         tok_adv(st);
@@ -572,6 +689,23 @@ fn eval_primary(st) {
         if nm == "true" { return v_bool(true); }
         if nm == "false" { return v_bool(false); }
         if nm == "nil" { return v_nil(); }
+        // First-class anonymous closure: fn(a, b) { ... }
+        if nm == "fn" and tok_match_op(st, "(") {
+            let params = [];
+            while tok_cur(st)["k"] != 0 and not (tok_cur(st)["k"] == 4 and tok_cur(st)["s"] == ")") {
+                push(params, tok_adv(st)["s"]);
+                tok_match_op(st, ",");
+            }
+            tok_match_op(st, ")");
+            let bpos = st["pos"];
+            skip_block(st);
+            let cap = map{};
+            let cur_e = st["env"];
+            let cks = map_keys(cur_e);
+            let ci = 0;
+            while ci < len(cks) { cap[cks[ci]] = cur_e[cks[ci]]; ci = ci + 1; }
+            return v_fn(map{ params: params, body_pos: bpos, toks: st["toks"], cap: cap });
+        }
         if nm == "map" and tok_match_op(st, "{") {
             let mm = map{};
             while tok_cur(st)["k"] != 0 and not (tok_cur(st)["k"] == 4 and tok_cur(st)["s"] == "}") {
@@ -594,39 +728,11 @@ fn eval_primary(st) {
             tok_match_op(st, ")");
             let fns = st["fns"];
             if map_has(fns, nm) {
-                let fdef = fns[nm];
-                let saved_pos = st["pos"];
-                let saved_toks = st["toks"];
-                let saved_env = st["env"];
-                let saved_rf = st["ret_flag"];
-                let saved_rv = st["ret_val"];
-                let child_env = map{};
-                let ks = map_keys(saved_env);
-                let ki = 0;
-                while ki < len(ks) {
-                    let kk = ks[ki];
-                    child_env[kk] = saved_env[kk];
-                    ki = ki + 1;
-                }
-                let ps = fdef["params"];
-                let pi = 0;
-                while pi < len(ps) and pi < len(args) {
-                    child_env[ps[pi]] = args[pi];
-                    pi = pi + 1;
-                }
-                st["toks"] = fdef["toks"];
-                st["pos"] = fdef["body_pos"];
-                st["env"] = child_env;
-                st["ret_flag"] = 0;
-                st["ret_val"] = v_nil();
-                eval_block(st);
-                let res = st["ret_val"];
-                st["toks"] = saved_toks;
-                st["pos"] = saved_pos;
-                st["env"] = saved_env;
-                st["ret_flag"] = saved_rf;
-                st["ret_val"] = saved_rv;
-                return res;
+                return call_fn_def(st, fns[nm], args);
+            }
+            let env_c = st["env"];
+            if map_has(env_c, nm) and env_c[nm]["t"] == 5 {
+                return call_fn_def(st, env_c[nm]["f"], args);
             }
             return eval_builtin(st, nm, args);
         }
@@ -634,23 +740,34 @@ fn eval_primary(st) {
         let base = v_nil();
         if map_has(env, nm) { base = env[nm]; }
         else { st["err"] = "undefined variable: " + nm; }
-        // Array/string/map indexing
-        while tok_match_op(st, "[") {
-            let idx = eval_expr(st);
-            tok_match_op(st, "]");
-            if base["t"] == 4 {
-                let arr = base["a"];
-                let ix = idx["n"];
-                if ix >= 0 and ix < len(arr) { base = arr[ix]; } else { base = v_nil(); }
-            } elif base["t"] == 2 {
-                let ix = idx["n"];
-                let bs = base["s"];
-                if ix >= 0 and ix < len(bs) { base = v_str(str_slice(bs, ix, ix + 1)); } else { base = v_str(""); }
-            } elif base["t"] == 6 {
-                let kk = v_to_str(idx);
-                let mm = base["m"];
-                if map_has(mm, kk) { base = mm[kk]; } else { base = v_nil(); }
-            }
+        // Array/string/map indexing + direct closure call `m["fn"](args)`!
+        while true {
+            if tok_match_op(st, "[") {
+                let idx = eval_expr(st);
+                tok_match_op(st, "]");
+                if base["t"] == 4 {
+                    let arr = base["a"];
+                    let ix = idx["n"];
+                    if ix >= 0 and ix < len(arr) { base = arr[ix]; } else { base = v_nil(); }
+                } elif base["t"] == 2 {
+                    let ix = idx["n"];
+                    let bs = base["s"];
+                    if ix >= 0 and ix < len(bs) { base = v_str(str_slice(bs, ix, ix + 1)); } else { base = v_str(""); }
+                } elif base["t"] == 6 {
+                    let kk = v_to_str(idx);
+                    let mm = base["m"];
+                    if map_has(mm, kk) { base = mm[kk]; } else { base = v_nil(); }
+                }
+            } elif tok_match_op(st, "(") {
+                let cargs = [];
+                while tok_cur(st)["k"] != 0 and not (tok_cur(st)["k"] == 4 and tok_cur(st)["s"] == ")") {
+                    push(cargs, eval_expr(st));
+                    tok_match_op(st, ",");
+                }
+                tok_match_op(st, ")");
+                if base["t"] == 5 { base = call_fn_def(st, base["f"], cargs); }
+                else { st["err"] = "value is not callable"; base = v_nil(); }
+            } else { break; }
         }
         return base;
     }
@@ -675,7 +792,15 @@ fn eval_mul(st) {
     while tok_cur(st)["k"] == 4 and (tok_cur(st)["s"] == "*" or tok_cur(st)["s"] == "/" or tok_cur(st)["s"] == "%") {
         let op = tok_adv(st)["s"];
         let right = eval_unary(st);
-        if op == "*" { left = v_int(left["n"] * right["n"]); }
+        if left["t"] == 7 or right["t"] == 7 {
+            let ln = if left["t"] == 7 { left["n"] } else { left["n"] * 1000000 };
+            let rn = if right["t"] == 7 { right["n"] } else { right["n"] * 1000000 };
+            if op == "*" { left = v_dec((ln / 1000) * (rn / 1000)); }
+            elif op == "/" {
+                if rn == 0 { st["err"] = "division by zero"; return v_dec(0); }
+                left = v_dec((ln * 1000) / (rn / 1000));
+            } else { left = v_dec(ln % rn); }
+        } elif op == "*" { left = v_int(left["n"] * right["n"]); }
         elif op == "/" {
             if right["n"] == 0 { st["err"] = "division by zero"; return v_int(0); }
             left = v_int(left["n"] / right["n"]);
@@ -695,9 +820,17 @@ fn eval_add(st) {
         if op == "+" {
             if left["t"] == 2 or right["t"] == 2 {
                 left = v_str(v_to_str(left) + v_to_str(right));
+            } elif left["t"] == 7 or right["t"] == 7 {
+                let ln = if left["t"] == 7 { left["n"] } else { left["n"] * 1000000 };
+                let rn = if right["t"] == 7 { right["n"] } else { right["n"] * 1000000 };
+                left = v_dec(ln + rn);
             } else {
                 left = v_int(left["n"] + right["n"]);
             }
+        } elif left["t"] == 7 or right["t"] == 7 {
+            let ln = if left["t"] == 7 { left["n"] } else { left["n"] * 1000000 };
+            let rn = if right["t"] == 7 { right["n"] } else { right["n"] * 1000000 };
+            left = v_dec(ln - rn);
         } else {
             left = v_int(left["n"] - right["n"]);
         }
@@ -816,6 +949,28 @@ fn eval_stmt(st) {
         }
         if tok_match_kw(st, "else") {
             if not took { out = eval_block(st); } else { skip_block(st); }
+        }
+        return out;
+    }
+    if tok_match_kw(st, "throw") {
+        let val = eval_expr(st);
+        tok_match_op(st, ";");
+        st["err"] = v_to_str(val);
+        return v_nil();
+    }
+    if tok_match_kw(st, "try") {
+        let out = eval_block(st);
+        let caught = st["err"];
+        if tok_match_kw(st, "catch") {
+            let err_var = tok_adv(st)["s"];
+            if len(caught) > 0 {
+                st["err"] = "";
+                let env_t = st["env"];
+                env_t[err_var] = v_str(caught);
+                out = eval_block(st);
+            } else {
+                skip_block(st);
+            }
         }
         return out;
     }
