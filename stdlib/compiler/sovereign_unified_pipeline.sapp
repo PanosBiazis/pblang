@@ -1,0 +1,582 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/compiler/sovereign_unified_pipeline.sapp — PBLang v6.9.1
+// Unified Smart Compiler, Verification, Optimization & Deduplication Pipeline.
+//
+// Consolidates PBLang's verification & native build passes behind ONE zero-duplication,
+// auto-detecting, cache-aware orchestrator with 5 ergonomic profiles:
+//   - fast       : auto-detect pragmas only (zero redundant work)
+//   - standard   : auto-detect + memory-mode call-graph + dedup & complexity hints
+//   - strict     : ownership + strict-int + mem-modes + formal contracts
+//   - safety-max : all static verifiers + optional checked 3-ISA asm + strict-W^X link/ISA verify
+//   - baremetal  : freestanding Ring-0 profile (@nogc enforcement + strict-int + ownership + W^X)
+//
+// 100% Pure PBLang (.sapp). Zero external dependencies. Sandbox-safe (no FS/Net I/O).
+
+let SHA = import("stdlib:sha256_pb.sapp");
+let TXT = import("stdlib:core/text_primitives.sapp");
+let OWN = import("stdlib:compiler/sovereign_ownership_defer_verifier.sapp");
+let SIM = import("stdlib:compiler/sovereign_strict_int_mem_asm.sapp");
+let CON = import("stdlib:compiler/sovereign_contracts_bce.sapp");
+let LNK = import("stdlib:native/sovereign_unified_native_linker.sapp");
+
+let UNIFIED_PIPELINE_VERSION = "1.0.0";
+
+fn _core_canonical_map() {
+    return map{
+        "_opt": "stdlib:core/text_primitives.sapp -> opt_get",
+        "_clamp": "stdlib:core/text_primitives.sapp -> clamp_int",
+        "_is_ident_start": "stdlib:core/text_primitives.sapp -> is_ident_start",
+        "_is_ident_ch": "stdlib:core/text_primitives.sapp -> is_ident_char",
+        "_is_ident_char": "stdlib:core/text_primitives.sapp -> is_ident_char",
+        "_is_int_lit": "stdlib:core/text_primitives.sapp -> is_int_literal",
+        "_split_words": "stdlib:core/text_primitives.sapp -> split_code_words",
+        "_strip_comment_keep_pragma": "stdlib:core/text_primitives.sapp -> strip_line_comment",
+        "_push_le": "stdlib:core/binary_codec.sapp -> put_le",
+        "_le_push": "stdlib:core/binary_codec.sapp -> put_le",
+        "_be_push": "stdlib:core/binary_codec.sapp -> put_be",
+        "_u32_le": "stdlib:core/binary_codec.sapp -> put_u32_le",
+        "_read_u32_le": "stdlib:core/binary_codec.sapp -> read_u32_le",
+        "_read_u16_le": "stdlib:core/binary_codec.sapp -> read_u16_le",
+        "_push_ascii": "stdlib:core/binary_codec.sapp -> push_ascii",
+        "_pad_to": "stdlib:core/binary_codec.sapp -> pad_to",
+        "_align_up": "stdlib:core/binary_codec.sapp -> align_up",
+        "_patch32": "stdlib:core/binary_codec.sapp -> patch_u32_le",
+        "_push_zeros": "stdlib:core/binary_codec.sapp -> push_zeros"
+    };
+}
+
+// Single-pass O(N) source scanner: detects pragmas, imports, functions, complexity,
+// and local helper duplication opportunities against stdlib/core/*.
+fn scan_source_profile(source) {
+    let src = str(source);
+    let lines = str_split(src, "\n");
+    let canonical = _core_canonical_map();
+
+    let has_ownership = false;
+    let has_strict_int = false;
+    let has_contracts = false;
+    let has_nogc = false;
+    let has_arena = false;
+    let has_defer = false;
+    let has_asm = false;
+    let has_simd = false;
+
+    let imports = [];
+    let seen_imports = map{};
+    let functions = [];
+    let dedup_hints = [];
+    let code_lines = 0;
+    let branch_points = 0;
+    let cur_fn_idx = -1;
+    let depth = 0;
+
+    let li = 0;
+    let n_lines = len(lines);
+    while li < n_lines {
+        let lno = li + 1;
+        let raw = str_trim(lines[li]);
+        if len(raw) == 0 { li = li + 1; continue; }
+
+        if str_starts_with(raw, "//@ownership") { has_ownership = true; }
+        elif str_starts_with(raw, "//@strict_int") { has_strict_int = true; }
+        elif str_starts_with(raw, "//@requires") or str_starts_with(raw, "//@ensures") or str_starts_with(raw, "//@bounds") or str_starts_with(raw, "//@invariant") or str_starts_with(raw, "//@assert") {
+            has_contracts = true;
+        }
+        elif str_starts_with(raw, "//@nogc") or raw == "@nogc" or str_starts_with(raw, "@nogc ") { has_nogc = true; }
+        elif str_starts_with(raw, "//@arena") or raw == "@arena" or str_starts_with(raw, "@arena ") { has_arena = true; }
+
+        if str_starts_with(raw, "//") { li = li + 1; continue; }
+        code_lines = code_lines + 1;
+
+        let clean = TXT.strip_line_comment(raw, false);
+        if str_contains(clean, "import(") {
+            let p1 = str_index_of(clean, "import(\"");
+            if p1 >= 0 {
+                let tail = str_slice(clean, p1 + 8, len(clean));
+                let p2 = str_index_of(tail, "\"");
+                if p2 > 0 {
+                    let mod_path = str_slice(tail, 0, p2);
+                    if not map_has(seen_imports, mod_path) {
+                        seen_imports[mod_path] = true;
+                        push(imports, mod_path);
+                    }
+                }
+            }
+        }
+
+        if str_starts_with(clean, "defer ") or str_starts_with(clean, "defer{") { has_defer = true; }
+        if str_contains(clean, "asm_verify_and_encode(") or str_contains(clean, "@asm") { has_asm = true; }
+        if str_contains(clean, "vec_add_i64") or str_contains(clean, "vec_dot_i64") or str_contains(clean, "@simd") { has_simd = true; }
+
+        // Strip leading inline attributes (@nogc / @arena / @gc / @inline) before checking fn header
+        let hdr = clean;
+        if str_starts_with(hdr, "@nogc ") { hdr = str_trim(str_slice(hdr, 6, len(hdr))); }
+        elif str_starts_with(hdr, "@arena ") { hdr = str_trim(str_slice(hdr, 7, len(hdr))); }
+        elif str_starts_with(hdr, "@gc ") { hdr = str_trim(str_slice(hdr, 4, len(hdr))); }
+        elif str_starts_with(hdr, "@inline ") { hdr = str_trim(str_slice(hdr, 8, len(hdr))); }
+
+        let ws = TXT.split_code_words(hdr);
+        if len(ws) >= 2 and (ws[0] == "fn" or (len(ws) >= 3 and ws[0] == "pub" and ws[1] == "fn")) {
+            let fname = if ws[0] == "pub" { ws[2] } else { ws[1] };
+            let is_pub = ws[0] == "pub";
+            push(functions, map{ name: fname, line: lno, is_pub: is_pub, lines: 1 });
+            cur_fn_idx = len(functions) - 1;
+            if map_has(canonical, fname) {
+                // Only flag as duplication if it is not a tiny 1-line delegate wrapper
+                if not str_contains(clean, "TXT.") and not str_contains(clean, "BIN.") {
+                    push(dedup_hints, map{
+                        fn_name: fname,
+                        line: lno,
+                        canonical_replacement: canonical[fname]
+                    });
+                }
+            }
+        } elif cur_fn_idx >= 0 and depth > 0 {
+            functions[cur_fn_idx].lines = functions[cur_fn_idx].lines + 1;
+        }
+
+        if len(ws) > 0 {
+            let w0 = ws[0];
+            if w0 == "if" or w0 == "elif" or w0 == "while" or w0 == "for" or w0 == "match" or w0 == "catch" {
+                branch_points = branch_points + 1;
+            }
+        }
+
+        // Track brace depth conservatively
+        let ci = 0;
+        let in_s = false;
+        let clen = len(clean);
+        while ci < clen {
+            let ch = str_slice(clean, ci, ci + 1);
+            if ch == "\"" and (ci == 0 or str_slice(clean, ci - 1, ci) != "\\") {
+                in_s = not in_s;
+            } elif not in_s {
+                if ch == "{" { depth = depth + 1; }
+                elif ch == "}" {
+                    depth = depth - 1;
+                    if depth <= 0 { depth = 0; cur_fn_idx = -1; }
+                }
+            }
+            ci = ci + 1;
+        }
+
+        li = li + 1;
+    }
+
+    let max_fn_lines = 0;
+    let oversized_fns = [];
+    let fi = 0;
+    while fi < len(functions) {
+        let fl = functions[fi].lines;
+        if fl > max_fn_lines { max_fn_lines = fl; }
+        if fl > 180 {
+            push(oversized_fns, map{ name: functions[fi].name, line: functions[fi].line, lines: fl });
+        }
+        fi = fi + 1;
+    }
+
+    return map{
+        source_sha256: SHA.sha256_hex(src),
+        line_count: n_lines,
+        code_lines: code_lines,
+        functions_count: len(functions),
+        functions: functions,
+        imports_count: len(imports),
+        imports: imports,
+        branch_points: branch_points,
+        max_fn_lines: max_fn_lines,
+        oversized_fns: oversized_fns,
+        dedup_hints: dedup_hints,
+        features: map{
+            ownership: has_ownership,
+            strict_int: has_strict_int,
+            contracts: has_contracts,
+            nogc: has_nogc,
+            arena: has_arena,
+            defer_used: has_defer,
+            inline_asm: has_asm,
+            simd: has_simd
+        }
+    };
+}
+
+fn profile_policy(profile_name) {
+    let p = str_lower(str_trim(str(profile_name)));
+    if p == "fast" {
+        return map{
+            name: "fast",
+            auto_detect: true,
+            force_ownership: false,
+            force_strict_int: false,
+            run_mem_modes: false,
+            run_contracts: false,
+            forbid_gc_functions: false
+        };
+    }
+    if p == "strict" {
+        return map{
+            name: "strict",
+            auto_detect: true,
+            force_ownership: true,
+            force_strict_int: true,
+            run_mem_modes: true,
+            run_contracts: true,
+            forbid_gc_functions: false
+        };
+    }
+    if p == "safety-max" or p == "safety_max" {
+        return map{
+            name: "safety-max",
+            auto_detect: true,
+            force_ownership: true,
+            force_strict_int: true,
+            run_mem_modes: true,
+            run_contracts: true,
+            forbid_gc_functions: false
+        };
+    }
+    if p == "baremetal" or p == "ring0" {
+        return map{
+            name: "baremetal",
+            auto_detect: true,
+            force_ownership: true,
+            force_strict_int: true,
+            run_mem_modes: true,
+            run_contracts: true,
+            forbid_gc_functions: true
+        };
+    }
+    return map{
+        name: "standard",
+        auto_detect: true,
+        force_ownership: false,
+        force_strict_int: false,
+        run_mem_modes: true,
+        run_contracts: false,
+        forbid_gc_functions: false
+    };
+}
+
+fn _grade_from_score(score, has_errors) {
+    if has_errors {
+        if score >= 50 { return "D"; }
+        return "F";
+    }
+    if score >= 95 { return "A+"; }
+    if score >= 88 { return "A"; }
+    if score >= 78 { return "B"; }
+    if score >= 65 { return "C"; }
+    return "D";
+}
+
+// Unified single-call compiler/verifier/linker orchestrator with smart cache skip.
+fn run_unified_pipeline(spec) {
+    let source = str(TXT.opt_get(spec, "source", ""));
+    let profile_req = str(TXT.opt_get(spec, "profile", "standard"));
+    let pol = profile_policy(profile_req);
+    let prev_cache = str(TXT.opt_get(spec, "prev_cache_key", ""));
+
+    let scan = scan_source_profile(source);
+    let cache_key = SHA.sha256_hex(scan.source_sha256 + "|" + pol.name + "|" + str(TXT.opt_get(spec, "link_target", "")));
+    if len(prev_cache) > 0 and prev_cache == cache_key {
+        return map{
+            ok: true,
+            version: UNIFIED_PIPELINE_VERSION,
+            profile: pol.name,
+            cache_hit: true,
+            cache_key: cache_key,
+            passes_executed: [],
+            passes_skipped_due_to_cache: true,
+            sovereign_grade: "A+",
+            score_0_100: 100,
+            summary_en: "Cache hit: source and profile unchanged (0 redundant passes executed).",
+            summary_el: "Cache hit: ο κώδικας και το προφίλ είναι αμετάβλητα (0 περιττά περάσματα)."
+        };
+    }
+
+    let do_own = pol.force_ownership or scan.features.ownership or scan.features.defer_used or (TXT.opt_get(spec, "verify_ownership", false) == true);
+    let do_int = pol.force_strict_int or scan.features.strict_int or (TXT.opt_get(spec, "verify_strict_int", false) == true);
+    let do_mem = pol.run_mem_modes or scan.features.nogc or scan.features.arena or (TXT.opt_get(spec, "verify_mem_modes", false) == true);
+    let do_con = pol.run_contracts or scan.features.contracts or (TXT.opt_get(spec, "verify_contracts", false) == true);
+    let asm_insns = TXT.opt_get(spec, "asm_instructions", []);
+    let do_asm = len(asm_insns) > 0;
+    let link_target = str_lower(str_trim(str(TXT.opt_get(spec, "link_target", ""))));
+    let do_link = len(link_target) > 0;
+
+    let passes_executed = [];
+    let diagnostics = [];
+    let warnings = [];
+    let results = map{};
+    let all_ok = true;
+
+    if do_own {
+        push(passes_executed, "ownership_defer");
+        let r_own = OWN.verify_ownership_and_defer(map{ source: source, force_strict: pol.force_ownership or (TXT.opt_get(spec, "verify_ownership", false) == true) });
+        results.ownership = r_own;
+        if not r_own.ok {
+            all_ok = false;
+            let oi = 0;
+            while oi < len(r_own.errors) {
+                let e = r_own.errors[oi];
+                push(diagnostics, map{ pass: "ownership_defer", severity: "error", code: e.code, line: TXT.opt_get(e, "line", 0), detail: TXT.opt_get(e, "help", str(e.code)) });
+                oi = oi + 1;
+            }
+        }
+    }
+
+    if do_int {
+        push(passes_executed, "strict_int");
+        let r_int = SIM.verify_strict_integers(map{ source: source, force_strict: pol.force_strict_int or (TXT.opt_get(spec, "verify_strict_int", false) == true) });
+        results.strict_int = r_int;
+        if not r_int.ok {
+            all_ok = false;
+            let ii = 0;
+            while ii < len(r_int.errors) {
+                let e = r_int.errors[ii];
+                push(diagnostics, map{ pass: "strict_int", severity: "error", code: e.code, line: TXT.opt_get(e, "line", 0), detail: TXT.opt_get(e, "help", str(e.code)) });
+                ii = ii + 1;
+            }
+        }
+    }
+
+    if do_mem {
+        push(passes_executed, "memory_modes");
+        let r_mem = SIM.verify_function_memory_modes(map{ source: source });
+        results.memory_modes = r_mem;
+        if not r_mem.ok {
+            all_ok = false;
+            let mi = 0;
+            while mi < len(r_mem.errors) {
+                let e = r_mem.errors[mi];
+                push(diagnostics, map{ pass: "memory_modes", severity: "error", code: e.code, line: TXT.opt_get(e, "line", 0), detail: TXT.opt_get(e, "help", str(e.code)) });
+                mi = mi + 1;
+            }
+        }
+        if pol.forbid_gc_functions and map_has(r_mem, "function_modes") {
+            let fkeys = map_keys(r_mem.function_modes);
+            let fk = 0;
+            while fk < len(fkeys) {
+                let fnm = fkeys[fk];
+                let md = r_mem.function_modes[fnm];
+                if md == "gc" {
+                    all_ok = false;
+                    push(diagnostics, map{
+                        pass: "baremetal_nogc_gate",
+                        severity: "error",
+                        code: "BAREMETAL_FORBIDS_GC_FN",
+                        line: 0,
+                        detail: "Function '" + fnm + "' defaults to @gc; annotate @nogc or @arena for baremetal profile."
+                    });
+                }
+                fk = fk + 1;
+            }
+        }
+    }
+
+    if do_con {
+        push(passes_executed, "formal_contracts_bce");
+        let r_con = CON.verify_source_contracts(source, map{});
+        results.contracts_bce = map{
+            ok: r_con.ok,
+            opted_in: TXT.opt_get(r_con, "opted_in", false),
+            obligations_proved: TXT.opt_get(r_con, "obligations_proved", 0),
+            obligations_total: TXT.opt_get(r_con, "obligations_total", 0),
+            obligations_failed: TXT.opt_get(r_con, "obligations_failed", 0),
+            bce_elided_count: TXT.opt_get(r_con, "bce_elided_count", 0),
+            bce_sites_total: TXT.opt_get(r_con, "bce_sites_total", 0),
+            certificate_sha256: TXT.opt_get(r_con, "certificate_sha256", "")
+        };
+        if not r_con.ok {
+            all_ok = false;
+            push(diagnostics, map{
+                pass: "formal_contracts_bce",
+                severity: "error",
+                code: "CONTRACT_OBLIGATION_FAILED",
+                line: 0,
+                detail: "One or more formal contract/bounds obligations failed verification."
+            });
+        }
+    }
+
+    if do_asm {
+        push(passes_executed, "checked_inline_asm");
+        let r_asm = SIM.asm_verify_and_encode(map{
+            arch: str(TXT.opt_get(spec, "asm_arch", "x86_64")),
+            allow_ring0: TXT.opt_get(spec, "allow_ring0", pol.name == "baremetal"),
+            clobbers: TXT.opt_get(spec, "asm_clobbers", []),
+            instructions: asm_insns
+        });
+        results.checked_asm = r_asm;
+        if not r_asm.ok {
+            all_ok = false;
+            let ai = 0;
+            while ai < len(r_asm.errors) {
+                let e = r_asm.errors[ai];
+                push(diagnostics, map{ pass: "checked_inline_asm", severity: "error", code: e.code, line: 0, detail: TXT.opt_get(e, "help", str(e.code)) });
+                ai = ai + 1;
+            }
+        }
+    }
+
+    if do_link {
+        push(passes_executed, "unified_native_linker");
+        let ec = to_int(TXT.opt_get(spec, "exit_code", 42));
+        if link_target == "all_8_targets" or link_target == "all-8" {
+            let r_mat = LNK.link_build_all_8_targets(ec);
+            results.linker = r_mat;
+            if not r_mat.ok {
+                all_ok = false;
+                push(diagnostics, map{ pass: "unified_native_linker", severity: "error", code: "LINK_MATRIX_FAIL", line: 0, detail: "One or more targets in 8-target strict-W^X matrix failed." });
+            }
+        } else {
+            let parts = str_split(link_target, "-");
+            let t_os = if len(parts) >= 1 { parts[0] } else { "linux" };
+            let t_arch = if len(parts) >= 2 { parts[1] } else { "x86_64" };
+            if t_arch == "x64" { t_arch = "x86_64"; }
+            if t_arch == "arm64" { t_arch = "aarch64"; }
+            let r_lnk = LNK.link_emit_executable(map{ os: t_os, arch: t_arch, exit_code: ec });
+            results.linker = map{
+                ok: r_lnk.ok,
+                target: TXT.opt_get(r_lnk, "target", link_target),
+                format: TXT.opt_get(r_lnk, "format", "UNKNOWN"),
+                binary_bytes_len: TXT.opt_get(r_lnk, "binary_bytes_len", 0),
+                strict_wx_zero_rwx: TXT.opt_get(r_lnk, "strict_wx_zero_rwx", false),
+                isa_verified: TXT.opt_get(r_lnk, "isa_verified", false),
+                audit_receipt_sha256: TXT.opt_get(r_lnk, "audit_receipt_sha256", "")
+            };
+            if not r_lnk.ok {
+                all_ok = false;
+                push(diagnostics, map{ pass: "unified_native_linker", severity: "error", code: "LINK_TARGET_FAIL", line: 0, detail: "Native strict-W^X linking failed for " + link_target });
+            }
+        }
+    }
+
+    // Hygiene & deduplication warnings (non-blocking)
+    let di = 0;
+    while di < len(scan.dedup_hints) {
+        let dh = scan.dedup_hints[di];
+        push(warnings, map{
+            code: "DEDUP_USE_CORE_CANONICAL",
+            line: dh.line,
+            detail: "Local helper '" + dh.fn_name + "' duplicates canonical " + dh.canonical_replacement
+        });
+        di = di + 1;
+    }
+    let oi2 = 0;
+    while oi2 < len(scan.oversized_fns) {
+        let ov = scan.oversized_fns[oi2];
+        push(warnings, map{
+            code: "FUNCTION_OVERSIZED",
+            line: ov.line,
+            detail: "Function '" + ov.name + "' spans " + str(ov.lines) + " lines (>180); consider decomposing."
+        });
+        oi2 = oi2 + 1;
+    }
+
+    let score = 100 - (len(diagnostics) * 20) - (len(warnings) * 3);
+    score = TXT.clamp_int(score, 0, 100);
+    let grade = _grade_from_score(score, len(diagnostics) > 0);
+    let receipt = SHA.sha256_hex(cache_key + "|" + str(all_ok) + "|" + str(score) + "|" + str(len(diagnostics)));
+
+    let sum_en = "Profile '" + pol.name + "': " + str(len(passes_executed)) + " pass(es), " + str(len(diagnostics)) + " error(s), " + str(len(warnings)) + " hygiene hint(s) -> Grade " + grade + " (" + str(score) + "/100).";
+    let sum_el = "Προφίλ '" + pol.name + "': " + str(len(passes_executed)) + " περάσματα, " + str(len(diagnostics)) + " σφάλματα, " + str(len(warnings)) + " προτάσεις καθαρισμού -> Βαθμός " + grade + " (" + str(score) + "/100).";
+
+    return map{
+        ok: all_ok,
+        version: UNIFIED_PIPELINE_VERSION,
+        profile: pol.name,
+        cache_hit: false,
+        cache_key: cache_key,
+        passes_executed: passes_executed,
+        scan: scan,
+        results: results,
+        errors_count: len(diagnostics),
+        diagnostics: diagnostics,
+        warnings_count: len(warnings),
+        warnings: warnings,
+        score_0_100: score,
+        sovereign_grade: grade,
+        summary_en: sum_en,
+        summary_el: sum_el,
+        audit_receipt_sha256: receipt
+    };
+}
+
+// Multi-file codebase deduplication & architecture hygiene auditor (sandbox-safe).
+fn audit_codebase_duplication(files_map) {
+    let paths = map_keys(files_map);
+    let fn_locations = map{};
+    let core_dedup = [];
+    let oversized_all = [];
+    let total_lines = 0;
+    let total_fns = 0;
+
+    let pi = 0;
+    while pi < len(paths) {
+        let p = paths[pi];
+        let sc = scan_source_profile(files_map[p]);
+        total_lines = total_lines + sc.line_count;
+        total_fns = total_fns + sc.functions_count;
+
+        let fi = 0;
+        while fi < len(sc.functions) {
+            let fnm = sc.functions[fi].name;
+            if not map_has(fn_locations, fnm) { fn_locations[fnm] = []; }
+            push(fn_locations[fnm], map{ file: p, line: sc.functions[fi].line });
+            fi = fi + 1;
+        }
+        let di = 0;
+        while di < len(sc.dedup_hints) {
+            let dh = sc.dedup_hints[di];
+            push(core_dedup, map{ file: p, line: dh.line, fn_name: dh.fn_name, canonical_replacement: dh.canonical_replacement });
+            di = di + 1;
+        }
+        let oi = 0;
+        while oi < len(sc.oversized_fns) {
+            let ov = sc.oversized_fns[oi];
+            push(oversized_all, map{ file: p, line: ov.line, name: ov.name, lines: ov.lines });
+            oi = oi + 1;
+        }
+        pi = pi + 1;
+    }
+
+    let duplicate_fns = [];
+    let fnames = map_keys(fn_locations);
+    let ni = 0;
+    while ni < len(fnames) {
+        let fnm = fnames[ni];
+        let locs = fn_locations[fnm];
+        if len(locs) >= 2 and fnm != "main" {
+            push(duplicate_fns, map{ fn_name: fnm, occurrences: len(locs), locations: locs });
+        }
+        ni = ni + 1;
+    }
+
+    let penalty = (len(core_dedup) * 4) + (len(duplicate_fns) * 3) + (len(oversized_all) * 2);
+    let score = TXT.clamp_int(100 - penalty, 0, 100);
+    let grade = _grade_from_score(score, false);
+
+    return map{
+        ok: true,
+        version: UNIFIED_PIPELINE_VERSION,
+        files_audited: len(paths),
+        total_lines: total_lines,
+        total_functions: total_fns,
+        core_dedup_opportunities_count: len(core_dedup),
+        core_dedup_opportunities: core_dedup,
+        duplicate_function_names_count: len(duplicate_fns),
+        duplicate_function_names: duplicate_fns,
+        oversized_functions_count: len(oversized_all),
+        oversized_functions: oversized_all,
+        hygiene_score_0_100: score,
+        hygiene_grade: grade,
+        audit_receipt_sha256: SHA.sha256_hex(str(len(paths)) + "|" + str(total_fns) + "|" + str(len(core_dedup)) + "|" + str(len(duplicate_fns)))
+    };
+}
+
+export UNIFIED_PIPELINE_VERSION;
+export scan_source_profile;
+export profile_policy;
+export run_unified_pipeline;
+export audit_codebase_duplication;
