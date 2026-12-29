@@ -1,0 +1,1299 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/emulator_x64_arm64_multios.sapp — PBLang v6.9.2 Zero-Import Multi-OS Native CPU Emulator
+//
+// 100% Pure PBLang (.sapp), 0-import standalone leaf, ZERO external tools/emulators/C/QEMU!
+// Loads, enforces strict W^X, and executes real machine instructions from native binaries across
+// all 8 OS x ISA targets:
+//   - Linux ELF64   (x86_64 & AArch64) — SYS_write (1/64), SYS_exit (60,231 / 93,94)
+//   - FreeBSD ELF64 (x86_64 & AArch64, EI_OSABI=9) — SYS_write (4), SYS_exit (1)
+//   - Windows PE32+ (x86_64=0x8664 & ARM64=0xAA64) — strict W^X sections + sentinel RET
+//   - macOS Mach-O  (x86_64 & ARM64, 0xFEEDFACF) — LC_SEGMENT_64 W^X + LC_MAIN + BSD syscalls
+//
+// Honest Verification Boundary:
+//   Every execution result explicitly sets `emulated: true, physical_host: false` so host-only
+//   compliance gates (such as physical OS filesystem checks) are never spoofed or bypassed.
+
+let MULTIOS_EMU_VERSION = "1.0.0";
+let MULTIOS_EMU_FORMAT = "pblang.emulator.multios_x64_arm64.v1";
+let DEFAULT_BUDGET = 100000;
+let STACK_TOP_VA = 0x7FFF0000;
+let SENTINEL_RET_VA = 0xDEAD0000;
+
+// ── 1. Pure Bitwise / Integer Helpers (0 imports, f64-safe integer arithmetic) ─
+
+fn _to_byte_array(raw) {
+    if raw == nil { return []; }
+    if is_array(raw) { return raw; }
+    if type(raw) == "bytes" { return bytes_to_array(raw); }
+    return [];
+}
+
+fn _u8(b, off) {
+    if off < 0 or off >= len(b) { return 0; }
+    return to_int(b[off]) & 255;
+}
+
+fn _u16(b, off) {
+    return _u8(b, off) + (_u8(b, off + 1) * 256);
+}
+
+fn _u32(b, off) {
+    return _u8(b, off)
+        + (_u8(b, off + 1) * 256)
+        + (_u8(b, off + 2) * 65536)
+        + (_u8(b, off + 3) * 16777216);
+}
+
+fn _u64_lo48(b, off) {
+    return _u32(b, off) + (_u16(b, off + 4) * 4294967296);
+}
+
+fn _i8(v) {
+    let x = v & 255;
+    if x >= 128 { return x - 256; }
+    return x;
+}
+
+fn _i32(v) {
+    let u = v % 4294967296;
+    if u < 0 { u = u + 4294967296; }
+    if u >= 2147483648 { return u - 4294967296; }
+    return u;
+}
+
+fn _u32_norm(v) {
+    let u = v % 4294967296;
+    if u < 0 { u = u + 4294967296; }
+    return u;
+}
+
+fn _shr(v, n) {
+    let x = v;
+    if x < 0 { x = x + 4294967296; }
+    let i = 0;
+    while i < n {
+        x = to_int(x / 2);
+        i = i + 1;
+    }
+    return x;
+}
+
+fn _sign_ext(val, bits) {
+    let p = 1;
+    let i = 0;
+    while i < bits { p = p * 2; i = i + 1; }
+    let half = to_int(p / 2);
+    let m = val % p;
+    if m < 0 { m = m + p; }
+    if m >= half { return m - p; }
+    return m;
+}
+
+fn _opt(opts, key, fallback) {
+    if is_map(opts) and map_has(opts, key) { return opts[key]; }
+    return fallback;
+}
+
+// ── 2. Virtual Memory Model (Read-Only Image Segments + Writable Sparse Stack/RAM) ──
+
+fn _mem_new(segments) {
+    return map{ segments: segments, ram: map{} };
+}
+
+fn _mem_read_u8(mem, va) {
+    let key = str(va);
+    if map_has(mem["ram"], key) { return mem["ram"][key] & 255; }
+    let segs = mem["segments"];
+    let i = 0;
+    while i < len(segs) {
+        let s = segs[i];
+        let v0 = s["vaddr"];
+        let v1 = v0 + s["memsz"];
+        if va >= v0 and va < v1 {
+            let rel = va - v0;
+            if rel < len(s["data"]) { return s["data"][rel] & 255; }
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn _mem_write_u8(mem, va, val) {
+    mem["ram"][str(va)] = val & 255;
+}
+
+fn _mem_read_u32(mem, va) {
+    return _mem_read_u8(mem, va)
+        + (_mem_read_u8(mem, va + 1) * 256)
+        + (_mem_read_u8(mem, va + 2) * 65536)
+        + (_mem_read_u8(mem, va + 3) * 16777216);
+}
+
+fn _mem_read_i64(mem, va) {
+    let lo = _mem_read_u32(mem, va);
+    let hi = _mem_read_u32(mem, va + 4);
+    if hi >= 2147483648 {
+        // Negative 64-bit two's complement (safe for signed ints within 48-bit range)
+        return -(((4294967295 - hi) * 4294967296) + (4294967296 - lo));
+    }
+    return lo + (hi * 4294967296);
+}
+
+fn _mem_write_i64(mem, va, val) {
+    let v = val;
+    let neg = v < 0;
+    let mag = if neg { -v } else { v };
+    let lo = mag % 4294967296;
+    let hi = to_int((mag - lo) / 4294967296) % 4294967296;
+    if neg {
+        if lo == 0 {
+            hi = (4294967296 - hi) % 4294967296;
+        } else {
+            lo = 4294967296 - lo;
+            hi = 4294967295 - hi;
+        }
+    }
+    _mem_write_u8(mem, va, lo & 255);
+    _mem_write_u8(mem, va + 1, _shr(lo, 8) & 255);
+    _mem_write_u8(mem, va + 2, _shr(lo, 16) & 255);
+    _mem_write_u8(mem, va + 3, _shr(lo, 24) & 255);
+    _mem_write_u8(mem, va + 4, hi & 255);
+    _mem_write_u8(mem, va + 5, _shr(hi, 8) & 255);
+    _mem_write_u8(mem, va + 6, _shr(hi, 16) & 255);
+    _mem_write_u8(mem, va + 7, _shr(hi, 24) & 255);
+}
+
+fn _mem_read_ascii(mem, va, count) {
+    let n = count;
+    if n < 0 { n = 0; }
+    if n > 8192 { n = 8192; }
+    let out = "";
+    let i = 0;
+    while i < n {
+        out = out + chr(_mem_read_u8(mem, va + i));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn _slice_bytes(b, off, count) {
+    let out = [];
+    let n = len(b);
+    let i = 0;
+    while i < count and (off + i) < n {
+        push(out, _u8(b, off + i));
+        i = i + 1;
+    }
+    return out;
+}
+
+// ── 3. Multi-OS Container Loader + Strict W^X Validator (ELF64 / PE32+ / Mach-O 64) ──
+
+fn inspect_and_load_binary(raw_bytes, opts = nil) {
+    let b = _to_byte_array(raw_bytes);
+    let n = len(b);
+    let allow_rwx = _opt(opts, "allow_rwx", false) == true;
+    if n < 32 {
+        return map{ ok: false, error: "binary_too_small", bytes_len: n };
+    }
+
+    // Format A: ELF64 (\x7FELF)
+    if _u8(b, 0) == 127 and _u8(b, 1) == 69 and _u8(b, 2) == 76 and _u8(b, 3) == 70 {
+        if n < 64 or _u8(b, 4) != 2 or _u8(b, 5) != 1 {
+            return map{ ok: false, error: "elf_not_64bit_le", format: "ELF" };
+        }
+        let osabi = _u8(b, 7);
+        let os_name = if osabi == 9 { "freebsd" } else { "linux" };
+        let emach = _u16(b, 18);
+        let arch = if emach == 62 { "x86_64" } elif emach == 183 { "aarch64" } else { "unsupported_" + str(emach) };
+        if arch != "x86_64" and arch != "aarch64" {
+            return map{ ok: false, error: "unsupported_elf_arch", arch: arch };
+        }
+        let e_entry = _u64_lo48(b, 24);
+        let e_phoff = _u64_lo48(b, 32);
+        let e_phentsize = _u16(b, 54);
+        let e_phnum = _u16(b, 56);
+        let segs = [];
+        let rwx_count = 0;
+        let pi = 0;
+        while pi < e_phnum {
+            let ph = e_phoff + (pi * e_phentsize);
+            if ph + 56 > n { break; }
+            let p_type = _u32(b, ph);
+            let p_flags = _u32(b, ph + 4);
+            let p_off = _u64_lo48(b, ph + 8);
+            let p_va = _u64_lo48(b, ph + 16);
+            let p_fsz = _u64_lo48(b, ph + 32);
+            let p_msz = _u64_lo48(b, ph + 40);
+            if p_type == 1 {
+                let is_w = (p_flags & 2) != 0;
+                let is_x = (p_flags & 1) != 0;
+                if is_w and is_x { rwx_count = rwx_count + 1; }
+                push(segs, map{
+                    name: "PT_LOAD_" + str(pi),
+                    vaddr: p_va,
+                    filesz: p_fsz,
+                    memsz: if p_msz > p_fsz { p_msz } else { p_fsz },
+                    flags: p_flags,
+                    is_exec: is_x,
+                    is_write: is_w,
+                    data: _slice_bytes(b, p_off, p_fsz)
+                });
+            }
+            pi = pi + 1;
+        }
+        if rwx_count > 0 and (not allow_rwx) {
+            return map{ ok: false, error: "wx_violation", format: "ELF64_" + str_upper(os_name), os: os_name, arch: arch, wx_strict: false, rwx_segments: rwx_count };
+        }
+        return map{
+            ok: true,
+            format: "ELF64_" + str_upper(os_name),
+            os: os_name,
+            arch: arch,
+            entry_va: e_entry,
+            wx_strict: rwx_count == 0,
+            rwx_segments: rwx_count,
+            segments: segs,
+            bytes_len: n
+        };
+    }
+
+    // Format B: Windows PE32+ (MZ + PE\0\0)
+    if _u8(b, 0) == 77 and _u8(b, 1) == 90 and n >= 0x100 {
+        let pe_off = _u32(b, 60);
+        if pe_off + 24 > n or _u8(b, pe_off) != 80 or _u8(b, pe_off + 1) != 69 or _u8(b, pe_off + 2) != 0 or _u8(b, pe_off + 3) != 0 {
+            return map{ ok: false, error: "invalid_pe_signature", format: "PE" };
+        }
+        let mach = _u16(b, pe_off + 4);
+        let nsec = _u16(b, pe_off + 6);
+        let opt_sz = _u16(b, pe_off + 20);
+        let arch = if mach == 0x8664 { "x86_64" } elif mach == 0xAA64 { "aarch64" } else { "unsupported_" + str(mach) };
+        if arch != "x86_64" and arch != "aarch64" {
+            return map{ ok: false, error: "unsupported_pe_arch", arch: arch };
+        }
+        let opt_off = pe_off + 24;
+        let opt_magic = _u16(b, opt_off);
+        if opt_magic != 0x020B {
+            return map{ ok: false, error: "pe_not_pe32plus", opt_magic: opt_magic };
+        }
+        let entry_rva = _u32(b, opt_off + 16);
+        let image_base = _u64_lo48(b, opt_off + 24);
+        let sec_off = opt_off + opt_sz;
+        let segs = [];
+        let rwx_count = 0;
+        let si = 0;
+        while si < nsec {
+            let sh = sec_off + (si * 40);
+            if sh + 40 > n { break; }
+            let vsize = _u32(b, sh + 8);
+            let rva = _u32(b, sh + 12);
+            let raw_sz = _u32(b, sh + 16);
+            let raw_ptr = _u32(b, sh + 20);
+            let chars = _u32(b, sh + 36);
+            // IMAGE_SCN_MEM_EXECUTE = 0x20000000, IMAGE_SCN_MEM_WRITE = 0x80000000
+            let is_x = _shr(chars, 29) & 1;
+            let is_w = _shr(chars, 31) & 1;
+            if is_x == 1 and is_w == 1 { rwx_count = rwx_count + 1; }
+            let msz = if vsize > raw_sz { vsize } else { raw_sz };
+            push(segs, map{
+                name: "PE_SEC_" + str(si),
+                vaddr: image_base + rva,
+                filesz: raw_sz,
+                memsz: msz,
+                flags: chars,
+                is_exec: is_x == 1,
+                is_write: is_w == 1,
+                data: _slice_bytes(b, raw_ptr, raw_sz)
+            });
+            si = si + 1;
+        }
+        if rwx_count > 0 and (not allow_rwx) {
+            return map{ ok: false, error: "wx_violation", format: "PE32_PLUS_WINDOWS", os: "windows", arch: arch, wx_strict: false, rwx_segments: rwx_count };
+        }
+        return map{
+            ok: true,
+            format: "PE32_PLUS_WINDOWS",
+            os: "windows",
+            arch: arch,
+            entry_va: image_base + entry_rva,
+            wx_strict: rwx_count == 0,
+            rwx_segments: rwx_count,
+            segments: segs,
+            bytes_len: n
+        };
+    }
+
+    // Format C: macOS Mach-O 64 (0xFEEDFACF LE -> bytes CF FA ED FE)
+    if _u8(b, 0) == 0xCF and _u8(b, 1) == 0xFA and _u8(b, 2) == 0xED and _u8(b, 3) == 0xFE {
+        let cputype = _u32(b, 4);
+        let arch = if cputype == 0x01000007 { "x86_64" } elif cputype == 0x0100000C { "aarch64" } else { "unsupported_" + str(cputype) };
+        if arch != "x86_64" and arch != "aarch64" {
+            return map{ ok: false, error: "unsupported_macho_arch", arch: arch };
+        }
+        let ncmds = _u32(b, 16);
+        let off = 32;
+        let segs = [];
+        let rwx_count = 0;
+        let text_va = 0x100000000;
+        let entry_off = 0x400;
+        let ci = 0;
+        while ci < ncmds and off + 8 <= n {
+            let cmd = _u32(b, off);
+            let cmdsz = _u32(b, off + 4);
+            if cmdsz < 8 { break; }
+            if cmd == 0x19 and off + 72 <= n { // LC_SEGMENT_64
+                let vmaddr = _u64_lo48(b, off + 24);
+                let vmsize = _u64_lo48(b, off + 32);
+                let fileoff = _u64_lo48(b, off + 40);
+                let filesize = _u64_lo48(b, off + 48);
+                let initprot = _u32(b, off + 60);
+                let is_w = (initprot & 2) != 0;
+                let is_x = (initprot & 4) != 0;
+                if is_w and is_x { rwx_count = rwx_count + 1; }
+                if filesize > 0 {
+                    if is_x and text_va == 0x100000000 { text_va = vmaddr; }
+                    push(segs, map{
+                        name: "MACHO_SEG_" + str(ci),
+                        vaddr: vmaddr,
+                        filesz: filesize,
+                        memsz: if vmsize > filesize { vmsize } else { filesize },
+                        flags: initprot,
+                        is_exec: is_x,
+                        is_write: is_w,
+                        data: _slice_bytes(b, fileoff, filesize)
+                    });
+                }
+            } elif cmd == 0x80000028 and off + 24 <= n { // LC_MAIN
+                entry_off = _u64_lo48(b, off + 8);
+            }
+            off = off + cmdsz;
+            ci = ci + 1;
+        }
+        if rwx_count > 0 and (not allow_rwx) {
+            return map{ ok: false, error: "wx_violation", format: "MACHO64_MACOS", os: "macos", arch: arch, wx_strict: false, rwx_segments: rwx_count };
+        }
+        return map{
+            ok: true,
+            format: "MACHO64_MACOS",
+            os: "macos",
+            arch: arch,
+            entry_va: text_va + entry_off,
+            wx_strict: rwx_count == 0,
+            rwx_segments: rwx_count,
+            segments: segs,
+            bytes_len: n
+        };
+    }
+
+    return map{ ok: false, error: "unrecognized_binary_magic", bytes_len: n };
+}
+
+// ── 4. Real x86_64 CPU Execution Engine ─────────────────────────────────────
+
+fn _x64_decode_modrm_ea(mem, regs, rip, rex_b, rex_x) {
+    let modrm = _mem_read_u8(mem, rip);
+    let modv = _shr(modrm, 6) & 3;
+    let reg = _shr(modrm, 3) & 7;
+    let rm = (modrm & 7) + (if rex_b { 8 } else { 0 });
+    let next_rip = rip + 1;
+
+    if modv == 3 {
+        return map{ is_reg: true, reg: reg, rm: rm, ea: 0, next_rip: next_rip };
+    }
+    let ea = 0;
+    let low_rm = modrm & 7;
+    if low_rm == 4 {
+        // SIB byte
+        let sib = _mem_read_u8(mem, next_rip);
+        next_rip = next_rip + 1;
+        let scale = 1;
+        let sc = _shr(sib, 6) & 3;
+        if sc == 1 { scale = 2; } elif sc == 2 { scale = 4; } elif sc == 3 { scale = 8; }
+        let idx = (_shr(sib, 3) & 7) + (if rex_x { 8 } else { 0 });
+        let base_lo = sib & 7;
+        let base = base_lo + (if rex_b { 8 } else { 0 });
+        let base_val = if modv == 0 and base_lo == 5 {
+            let d32 = _i32(_mem_read_u32(mem, next_rip));
+            next_rip = next_rip + 4;
+            d32
+        } else {
+            regs[base]
+        };
+        let idx_val = if idx == 4 { 0 } else { regs[idx] * scale };
+        ea = base_val + idx_val;
+    } elif modv == 0 and low_rm == 5 {
+        // RIP-relative disp32
+        let d32 = _i32(_mem_read_u32(mem, next_rip));
+        next_rip = next_rip + 4;
+        ea = next_rip + d32;
+        return map{ is_reg: false, reg: reg, rm: rm, ea: ea, next_rip: next_rip };
+    } else {
+        ea = regs[rm];
+    }
+
+    if modv == 1 {
+        let d8 = _i8(_mem_read_u8(mem, next_rip));
+        next_rip = next_rip + 1;
+        ea = ea + d8;
+    } elif modv == 2 {
+        let d32 = _i32(_mem_read_u32(mem, next_rip));
+        next_rip = next_rip + 4;
+        ea = ea + d32;
+    }
+    return map{ is_reg: false, reg: reg, rm: rm, ea: ea, next_rip: next_rip };
+}
+
+fn _x64_cond(cc, zf, sf, cf, of) {
+    if cc == 0 { return of; }                       // JO
+    if cc == 1 { return not of; }                   // JNO
+    if cc == 2 { return cf; }                       // JB/JC
+    if cc == 3 { return not cf; }                   // JAE/JNC
+    if cc == 4 { return zf; }                       // JE/JZ
+    if cc == 5 { return not zf; }                   // JNE/JNZ
+    if cc == 6 { return cf or zf; }                 // JBE
+    if cc == 7 { return (not cf) and (not zf); }    // JA
+    if cc == 8 { return sf; }                       // JS
+    if cc == 9 { return not sf; }                   // JNS
+    if cc == 12 { return sf != of; }                // JL
+    if cc == 13 { return sf == of; }                // JGE
+    if cc == 14 { return zf or (sf != of); }        // JLE
+    if cc == 15 { return (not zf) and (sf == of); } // JG
+    return false;
+}
+
+fn exec_x64(image, opts = nil) {
+    let budget = _opt(opts, "budget", DEFAULT_BUDGET);
+    let want_trace = _opt(opts, "trace", false) == true;
+    let mem = _mem_new(image["segments"]);
+    let os_name = image["os"];
+
+    // 16 x 64-bit GPRs: 0=rax, 1=rcx, 2=rdx, 3=rbx, 4=rsp, 5=rbp, 6=rsi, 7=rdi, 8..15=r8..r15
+    let regs = [0, 0, 0, 0, STACK_TOP_VA - 8, STACK_TOP_VA, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    // Push synthetic return sentinel on stack so Windows/ABI `ret` terminates cleanly!
+    _mem_write_i64(mem, STACK_TOP_VA - 8, SENTINEL_RET_VA);
+
+    let rip = image["entry_va"];
+    let zf = false;
+    let sf = false;
+    let cf = false;
+    let of = false;
+    let halted = false;
+    let exit_code = 0;
+    let trap = "";
+    let stdout_buf = "";
+    let stderr_buf = "";
+    let insns = 0;
+    let trace = [];
+
+    while (not halted) and insns < budget {
+        if rip == SENTINEL_RET_VA {
+            halted = true;
+            exit_code = regs[0] & 255;
+            break;
+        }
+        let pc0 = rip;
+        let p66 = false;
+        let rex = false;
+        let rex_w = false;
+        let rex_r = false;
+        let rex_x = false;
+        let rex_b = false;
+
+        // Decode prefixes (0x66, 0xF2, 0xF3, REX 0x40..0x4F)
+        let pf_guard = 0;
+        while pf_guard < 8 {
+            let pb = _mem_read_u8(mem, rip);
+            if pb == 0x66 { p66 = true; rip = rip + 1; pf_guard = pf_guard + 1; }
+            elif pb == 0xF2 or pb == 0xF3 { rip = rip + 1; pf_guard = pf_guard + 1; }
+            elif pb >= 0x40 and pb <= 0x4F {
+                rex = true;
+                rex_w = (pb & 8) != 0;
+                rex_r = (pb & 4) != 0;
+                rex_x = (pb & 2) != 0;
+                rex_b = (pb & 1) != 0;
+                rip = rip + 1;
+                pf_guard = pf_guard + 1;
+            } else { break; }
+        }
+
+        let op = _mem_read_u8(mem, rip);
+        rip = rip + 1;
+        insns = insns + 1;
+
+        if want_trace and len(trace) < 64 {
+            push(trace, map{ pc: pc0, op: op, rax: regs[0], rdi: regs[7], rsp: regs[4] });
+        }
+
+        if op == 0x90 {
+            // NOP
+        } elif op == 0x99 {
+            // CQO / CDQ: sign-extend RAX into RDX
+            regs[2] = if regs[0] < 0 { -1 } else { 0 };
+        } elif op >= 0x50 and op <= 0x57 {
+            // PUSH r64
+            let r = (op - 0x50) + (if rex_b { 8 } else { 0 });
+            regs[4] = regs[4] - 8;
+            _mem_write_i64(mem, regs[4], regs[r]);
+        } elif op >= 0x58 and op <= 0x5F {
+            // POP r64
+            let r = (op - 0x58) + (if rex_b { 8 } else { 0 });
+            regs[r] = _mem_read_i64(mem, regs[4]);
+            regs[4] = regs[4] + 8;
+        } elif op == 0x6A {
+            // PUSH imm8
+            let imm = _i8(_mem_read_u8(mem, rip));
+            rip = rip + 1;
+            regs[4] = regs[4] - 8;
+            _mem_write_i64(mem, regs[4], imm);
+        } elif op == 0x68 {
+            // PUSH imm32
+            let imm = _i32(_mem_read_u32(mem, rip));
+            rip = rip + 4;
+            regs[4] = regs[4] - 8;
+            _mem_write_i64(mem, regs[4], imm);
+        } elif op >= 0xB0 and op <= 0xB7 {
+            // MOV r8, imm8
+            let r = (op - 0xB0) + (if rex_b { 8 } else { 0 });
+            let imm = _mem_read_u8(mem, rip);
+            rip = rip + 1;
+            if (not rex) and r >= 4 and r <= 7 {
+                let rr = r - 4;
+                regs[rr] = (regs[rr] - ((_shr(regs[rr], 8) & 255) * 256)) + (imm * 256);
+            } else {
+                regs[r] = (regs[r] - (regs[r] & 255)) + imm;
+            }
+        } elif op >= 0xB8 and op <= 0xBF {
+            // MOV r32/r64, imm32/imm64
+            let r = (op - 0xB8) + (if rex_b { 8 } else { 0 });
+            if rex_w {
+                regs[r] = _mem_read_i64(mem, rip);
+                rip = rip + 8;
+            } else {
+                regs[r] = _mem_read_u32(mem, rip);
+                rip = rip + 4;
+            }
+        } elif op == 0xC3 {
+            // RET
+            let ret_va = _mem_read_i64(mem, regs[4]);
+            regs[4] = regs[4] + 8;
+            if ret_va == SENTINEL_RET_VA or ret_va == 0 {
+                halted = true;
+                exit_code = regs[0] & 255;
+            } else {
+                rip = ret_va;
+            }
+        } elif op == 0xC9 {
+            // LEAVE
+            regs[4] = regs[5];
+            regs[5] = _mem_read_i64(mem, regs[4]);
+            regs[4] = regs[4] + 8;
+        } elif op == 0xE8 {
+            // CALL rel32
+            let rel = _i32(_mem_read_u32(mem, rip));
+            rip = rip + 4;
+            regs[4] = regs[4] - 8;
+            _mem_write_i64(mem, regs[4], rip);
+            rip = rip + rel;
+        } elif op == 0xEB {
+            // JMP rel8
+            let rel = _i8(_mem_read_u8(mem, rip));
+            rip = rip + 1 + rel;
+        } elif op == 0xE9 {
+            // JMP rel32
+            let rel = _i32(_mem_read_u32(mem, rip));
+            rip = rip + 4 + rel;
+        } elif op >= 0x70 and op <= 0x7F {
+            // Jcc rel8
+            let rel = _i8(_mem_read_u8(mem, rip));
+            rip = rip + 1;
+            if _x64_cond(op - 0x70, zf, sf, cf, of) { rip = rip + rel; }
+        } elif op == 0x88 or op == 0x8A {
+            // MOV r/m8, r8 (0x88) | MOV r8, r/m8 (0x8A)
+            let d = _x64_decode_modrm_ea(mem, regs, rip, rex_b, rex_x);
+            rip = d["next_rip"];
+            let reg_id = d["reg"] + (if rex_r { 8 } else { 0 });
+            if op == 0x88 {
+                let v = if (not rex) and reg_id >= 4 and reg_id <= 7 { _shr(regs[reg_id - 4], 8) & 255 } else { regs[reg_id] & 255 };
+                if d["is_reg"] {
+                    let rm_id = d["rm"];
+                    regs[rm_id] = (regs[rm_id] - (regs[rm_id] & 255)) + v;
+                } else {
+                    _mem_write_u8(mem, d["ea"], v);
+                }
+            } else {
+                let v = if d["is_reg"] { regs[d["rm"]] & 255 } else { _mem_read_u8(mem, d["ea"]) };
+                if (not rex) and reg_id >= 4 and reg_id <= 7 {
+                    let rr = reg_id - 4;
+                    regs[rr] = (regs[rr] - ((_shr(regs[rr], 8) & 255) * 256)) + (v * 256);
+                } else {
+                    regs[reg_id] = (regs[reg_id] - (regs[reg_id] & 255)) + v;
+                }
+            }
+        } elif op == 0xC6 {
+            // MOV r/m8, imm8
+            let d = _x64_decode_modrm_ea(mem, regs, rip, rex_b, rex_x);
+            rip = d["next_rip"];
+            let imm = _mem_read_u8(mem, rip);
+            rip = rip + 1;
+            if d["is_reg"] {
+                let rm_id = d["rm"];
+                regs[rm_id] = (regs[rm_id] - (regs[rm_id] & 255)) + imm;
+            } else {
+                _mem_write_u8(mem, d["ea"], imm);
+            }
+        } elif op == 0x04 or op == 0x2C or op == 0x3C {
+            // ADD/SUB/CMP AL, imm8
+            let imm = _mem_read_u8(mem, rip);
+            rip = rip + 1;
+            let al = regs[0] & 255;
+            let res = if op == 0x04 { (al + imm) & 255 } else { (al - imm) & 255 };
+            zf = res == 0;
+            sf = res >= 128;
+            cf = if op == 0x04 { (al + imm) >= 256 } else { al < imm };
+            of = false;
+            if op != 0x3C { regs[0] = (regs[0] - al) + res; }
+        } elif op == 0x80 {
+            // ALU r/m8, imm8
+            let d = _x64_decode_modrm_ea(mem, regs, rip, rex_b, rex_x);
+            rip = d["next_rip"];
+            let imm = _mem_read_u8(mem, rip);
+            rip = rip + 1;
+            let lhs = if d["is_reg"] { regs[d["rm"]] & 255 } else { _mem_read_u8(mem, d["ea"]) };
+            let sub = d["reg"];
+            let res = lhs;
+            let wb = true;
+            if sub == 0 { res = (lhs + imm) & 255; }
+            elif sub == 1 { res = bit_or(lhs, imm) & 255; }
+            elif sub == 4 { res = bit_and(lhs, imm) & 255; }
+            elif sub == 5 { res = (lhs - imm) & 255; cf = lhs < imm; }
+            elif sub == 6 { res = bit_xor(lhs, imm) & 255; }
+            elif sub == 7 { res = (lhs - imm) & 255; cf = lhs < imm; wb = false; }
+            zf = res == 0; sf = res >= 128; of = false;
+            if wb {
+                if d["is_reg"] { let rm_id = d["rm"]; regs[rm_id] = (regs[rm_id] - (regs[rm_id] & 255)) + res; }
+                else { _mem_write_u8(mem, d["ea"], res); }
+            }
+        } elif op == 0xC1 {
+            // SHL/SHR/SAR r/m, imm8
+            let d = _x64_decode_modrm_ea(mem, regs, rip, rex_b, rex_x);
+            rip = d["next_rip"];
+            let cnt = _mem_read_u8(mem, rip) & 63;
+            rip = rip + 1;
+            let lhs = if d["is_reg"] { regs[d["rm"]] } else { _mem_read_i64(mem, d["ea"]) };
+            let sub = d["reg"];
+            let res = lhs;
+            let si = 0;
+            if sub == 4 {
+                while si < cnt { res = res * 2; si = si + 1; }
+            } elif sub == 5 or sub == 7 {
+                while si < cnt {
+                    res = if res < 0 and sub == 7 { to_int((res - 1) / 2) } else { to_int(res / 2) };
+                    si = si + 1;
+                }
+            }
+            zf = res == 0; sf = res < 0; of = false;
+            if d["is_reg"] { regs[d["rm"]] = res; } else { _mem_write_i64(mem, d["ea"], res); }
+        } elif op == 0xFF {
+            // INC /0, DEC /1, CALL /2, JMP /4, PUSH /6
+            let d = _x64_decode_modrm_ea(mem, regs, rip, rex_b, rex_x);
+            rip = d["next_rip"];
+            let sub = d["reg"];
+            let v = if d["is_reg"] { regs[d["rm"]] } else { _mem_read_i64(mem, d["ea"]) };
+            if sub == 0 {
+                let r = v + 1; zf = r == 0; sf = r < 0;
+                if d["is_reg"] { regs[d["rm"]] = r; } else { _mem_write_i64(mem, d["ea"], r); }
+            } elif sub == 1 {
+                let r = v - 1; zf = r == 0; sf = r < 0;
+                if d["is_reg"] { regs[d["rm"]] = r; } else { _mem_write_i64(mem, d["ea"], r); }
+            } elif sub == 2 {
+                regs[4] = regs[4] - 8;
+                _mem_write_i64(mem, regs[4], rip);
+                rip = v;
+            } elif sub == 4 {
+                rip = v;
+            } elif sub == 6 {
+                regs[4] = regs[4] - 8;
+                _mem_write_i64(mem, regs[4], v);
+            }
+        } elif op == 0x89 or op == 0x8B or op == 0x8D or op == 0x63 {
+            // MOV r/m, r (0x89) | MOV r, r/m (0x8B) | LEA r, m (0x8D) | MOVSXD r, r/m (0x63)
+            let d = _x64_decode_modrm_ea(mem, regs, rip, rex_b, rex_x);
+            rip = d["next_rip"];
+            let reg_id = d["reg"] + (if rex_r { 8 } else { 0 });
+            if op == 0x8D {
+                regs[reg_id] = d["ea"];
+            } elif op == 0x89 {
+                let v = if rex_w { regs[reg_id] } else { _u32_norm(regs[reg_id]) };
+                if d["is_reg"] { regs[d["rm"]] = v; } else { _mem_write_i64(mem, d["ea"], v); }
+            } else {
+                let v = if d["is_reg"] { regs[d["rm"]] } else { _mem_read_i64(mem, d["ea"]) };
+                regs[reg_id] = if rex_w or op == 0x63 { v } else { _u32_norm(v) };
+            }
+        } elif op == 0xC7 {
+            // MOV r/m, imm32
+            let d = _x64_decode_modrm_ea(mem, regs, rip, rex_b, rex_x);
+            rip = d["next_rip"];
+            let imm = _i32(_mem_read_u32(mem, rip));
+            rip = rip + 4;
+            if d["is_reg"] { regs[d["rm"]] = if rex_w { imm } else { _u32_norm(imm) }; }
+            else { _mem_write_i64(mem, d["ea"], imm); }
+        } elif op == 0x01 or op == 0x03 or op == 0x29 or op == 0x2B or op == 0x31 or op == 0x33 or op == 0x39 or op == 0x3B or op == 0x85 or op == 0x21 or op == 0x23 or op == 0x09 or op == 0x0B {
+            // Core ALU r/m, r and r, r/m
+            let d = _x64_decode_modrm_ea(mem, regs, rip, rex_b, rex_x);
+            rip = d["next_rip"];
+            let reg_id = d["reg"] + (if rex_r { 8 } else { 0 });
+            let rm_val = if d["is_reg"] { regs[d["rm"]] } else { _mem_read_i64(mem, d["ea"]) };
+            let r_val = regs[reg_id];
+            let to_reg = (op & 2) != 0;
+            let lhs = if to_reg { r_val } else { rm_val };
+            let rhs = if to_reg { rm_val } else { r_val };
+            let res = lhs;
+            let write_back = true;
+            if op == 0x01 or op == 0x03 { res = lhs + rhs; }
+            elif op == 0x29 or op == 0x2B { res = lhs - rhs; cf = lhs < rhs; }
+            elif op == 0x31 or op == 0x33 { res = bit_xor(to_int(lhs), to_int(rhs)); cf = false; }
+            elif op == 0x21 or op == 0x23 { res = bit_and(to_int(lhs), to_int(rhs)); cf = false; }
+            elif op == 0x09 or op == 0x0B { res = bit_or(to_int(lhs), to_int(rhs)); cf = false; }
+            elif op == 0x39 or op == 0x3B { res = lhs - rhs; cf = lhs < rhs; write_back = false; }
+            elif op == 0x85 { res = bit_and(to_int(lhs), to_int(rhs)); cf = false; write_back = false; }
+            zf = res == 0;
+            sf = res < 0;
+            of = false;
+            if write_back {
+                if to_reg { regs[reg_id] = res; }
+                elif d["is_reg"] { regs[d["rm"]] = res; }
+                else { _mem_write_i64(mem, d["ea"], res); }
+            }
+        } elif op == 0x81 or op == 0x83 {
+            // ALU r/m, imm32 / imm8
+            let d = _x64_decode_modrm_ea(mem, regs, rip, rex_b, rex_x);
+            rip = d["next_rip"];
+            let imm = if op == 0x83 {
+                let v = _i8(_mem_read_u8(mem, rip));
+                rip = rip + 1;
+                v
+            } else {
+                let v = _i32(_mem_read_u32(mem, rip));
+                rip = rip + 4;
+                v
+            };
+            let lhs = if d["is_reg"] { regs[d["rm"]] } else { _mem_read_i64(mem, d["ea"]) };
+            let sub = d["reg"];
+            let res = lhs;
+            let write_back = true;
+            if sub == 0 { res = lhs + imm; }
+            elif sub == 1 { res = bit_or(to_int(lhs), to_int(imm)); }
+            elif sub == 4 { res = bit_and(to_int(lhs), to_int(imm)); }
+            elif sub == 5 { res = lhs - imm; cf = lhs < imm; }
+            elif sub == 6 { res = bit_xor(to_int(lhs), to_int(imm)); }
+            elif sub == 7 { res = lhs - imm; cf = lhs < imm; write_back = false; }
+            zf = res == 0;
+            sf = res < 0;
+            of = false;
+            if write_back {
+                if d["is_reg"] { regs[d["rm"]] = res; } else { _mem_write_i64(mem, d["ea"], res); }
+            }
+        } elif op == 0x69 or op == 0x6B {
+            // IMUL r, r/m, imm32 / imm8
+            let d = _x64_decode_modrm_ea(mem, regs, rip, rex_b, rex_x);
+            rip = d["next_rip"];
+            let imm = if op == 0x6B { let v = _i8(_mem_read_u8(mem, rip)); rip = rip + 1; v }
+                      else { let v = _i32(_mem_read_u32(mem, rip)); rip = rip + 4; v };
+            let reg_id = d["reg"] + (if rex_r { 8 } else { 0 });
+            let src = if d["is_reg"] { regs[d["rm"]] } else { _mem_read_i64(mem, d["ea"]) };
+            regs[reg_id] = src * imm;
+        } elif op == 0xF7 {
+            // Unary / Mul / Div group
+            let d = _x64_decode_modrm_ea(mem, regs, rip, rex_b, rex_x);
+            rip = d["next_rip"];
+            let src = if d["is_reg"] { regs[d["rm"]] } else { _mem_read_i64(mem, d["ea"]) };
+            let sub = d["reg"];
+            if sub == 3 {
+                let r = -src;
+                zf = r == 0; sf = r < 0;
+                if d["is_reg"] { regs[d["rm"]] = r; } else { _mem_write_i64(mem, d["ea"], r); }
+            } elif sub == 4 or sub == 5 {
+                regs[0] = regs[0] * src;
+                regs[2] = 0;
+            } elif sub == 6 or sub == 7 {
+                if src == 0 { halted = true; trap = "divide_by_zero"; break; }
+                let q = to_int(regs[0] / src);
+                let rem = regs[0] - (q * src);
+                regs[0] = q;
+                regs[2] = rem;
+            }
+        } elif op == 0x0F {
+            let op2 = _mem_read_u8(mem, rip);
+            rip = rip + 1;
+            if op2 == 0x05 {
+                // SYSCALL — ABI-aware across Linux, FreeBSD, macOS!
+                let sc = regs[0];
+                if os_name == "linux" {
+                    if sc == 1 {
+                        let s = _mem_read_ascii(mem, regs[6], regs[2]);
+                        if regs[7] == 2 { stderr_buf = stderr_buf + s; } else { stdout_buf = stdout_buf + s; }
+                        regs[0] = regs[2];
+                    } elif sc == 60 or sc == 231 {
+                        halted = true;
+                        exit_code = regs[7] & 255;
+                    } else {
+                        regs[0] = 0;
+                    }
+                } elif os_name == "freebsd" {
+                    if sc == 4 {
+                        let s = _mem_read_ascii(mem, regs[6], regs[2]);
+                        if regs[7] == 2 { stderr_buf = stderr_buf + s; } else { stdout_buf = stdout_buf + s; }
+                        regs[0] = regs[2];
+                    } elif sc == 1 {
+                        halted = true;
+                        exit_code = regs[7] & 255;
+                    } else {
+                        regs[0] = 0;
+                    }
+                } elif os_name == "macos" {
+                    if sc == 0x02000004 {
+                        let s = _mem_read_ascii(mem, regs[6], regs[2]);
+                        if regs[7] == 2 { stderr_buf = stderr_buf + s; } else { stdout_buf = stdout_buf + s; }
+                        regs[0] = regs[2];
+                    } elif sc == 0x02000001 {
+                        halted = true;
+                        exit_code = regs[7] & 255;
+                    } else {
+                        regs[0] = 0;
+                    }
+                } else {
+                    halted = true;
+                    exit_code = regs[7] & 255;
+                }
+            } elif op2 == 0x0B {
+                halted = true;
+                trap = "ud2";
+            } elif op2 >= 0x80 and op2 <= 0x8F {
+                let rel = _i32(_mem_read_u32(mem, rip));
+                rip = rip + 4;
+                if _x64_cond(op2 - 0x80, zf, sf, cf, of) { rip = rip + rel; }
+            } elif op2 == 0xAF {
+                let d = _x64_decode_modrm_ea(mem, regs, rip, rex_b, rex_x);
+                rip = d["next_rip"];
+                let reg_id = d["reg"] + (if rex_r { 8 } else { 0 });
+                let src = if d["is_reg"] { regs[d["rm"]] } else { _mem_read_i64(mem, d["ea"]) };
+                regs[reg_id] = regs[reg_id] * src;
+            } elif op2 >= 0x90 and op2 <= 0x9F {
+                let d = _x64_decode_modrm_ea(mem, regs, rip, rex_b, rex_x);
+                rip = d["next_rip"];
+                let cv = if _x64_cond(op2 - 0x90, zf, sf, cf, of) { 1 } else { 0 };
+                if d["is_reg"] { regs[d["rm"]] = cv; } else { _mem_write_u8(mem, d["ea"], cv); }
+            } elif op2 == 0xB6 {
+                let d = _x64_decode_modrm_ea(mem, regs, rip, rex_b, rex_x);
+                rip = d["next_rip"];
+                let reg_id = d["reg"] + (if rex_r { 8 } else { 0 });
+                let v = if d["is_reg"] { regs[d["rm"]] & 255 } else { _mem_read_u8(mem, d["ea"]) };
+                regs[reg_id] = v;
+            } else {
+                halted = true;
+                trap = "unimplemented_0f_opcode_" + str(op2);
+            }
+        } else {
+            halted = true;
+            trap = "unimplemented_x64_opcode_" + str(op);
+        }
+    }
+
+    if (not halted) and insns >= budget {
+        trap = "budget_exhausted";
+    }
+
+    return map{
+        ok: halted and trap == "",
+        halted: halted,
+        trap: trap,
+        exit_code: exit_code,
+        stdout: stdout_buf,
+        stderr: stderr_buf,
+        instructions: insns,
+        cycles: insns,
+        registers: map{
+            rax: regs[0], rcx: regs[1], rdx: regs[2], rbx: regs[3],
+            rsp: regs[4], rbp: regs[5], rsi: regs[6], rdi: regs[7],
+            r8: regs[8], r9: regs[9], rip: rip
+        },
+        trace: trace
+    };
+}
+
+// ── 5. Real AArch64 (ARM64) CPU Execution Engine ────────────────────────────
+
+fn _arm64_cond(cc, n, z, c, v) {
+    if cc == 0 { return z; }                    // EQ
+    if cc == 1 { return not z; }                // NE
+    if cc == 2 { return c; }                    // CS/HS
+    if cc == 3 { return not c; }                // CC/LO
+    if cc == 4 { return n; }                    // MI
+    if cc == 5 { return not n; }                // PL
+    if cc == 8 { return c and (not z); }        // HI
+    if cc == 9 { return (not c) or z; }         // LS
+    if cc == 10 { return n == v; }              // GE
+    if cc == 11 { return n != v; }              // LT
+    if cc == 12 { return (not z) and (n == v); }// GT
+    if cc == 13 { return z or (n != v); }       // LE
+    return true;                                // AL
+}
+
+fn exec_arm64(image, opts = nil) {
+    let budget = _opt(opts, "budget", DEFAULT_BUDGET);
+    let want_trace = _opt(opts, "trace", false) == true;
+    let mem = _mem_new(image["segments"]);
+    let os_name = image["os"];
+
+    // 32 slots: x0..x30 + sp (index 31 used for SP when addressed as base, XZR reads 0)
+    let x = [];
+    let ri = 0;
+    while ri < 32 { push(x, 0); ri = ri + 1; }
+    x[30] = SENTINEL_RET_VA; // LR sentinel so Windows ARM64 / library RET halts cleanly
+    x[31] = STACK_TOP_VA;    // SP
+
+    let pc = image["entry_va"];
+    let f_n = false;
+    let f_z = false;
+    let f_c = false;
+    let f_v = false;
+    let halted = false;
+    let exit_code = 0;
+    let trap = "";
+    let stdout_buf = "";
+    let stderr_buf = "";
+    let insns = 0;
+    let trace = [];
+
+    while (not halted) and insns < budget {
+        if pc == SENTINEL_RET_VA {
+            halted = true;
+            exit_code = x[0] & 255;
+            break;
+        }
+        let w = _mem_read_u32(mem, pc);
+        let pc0 = pc;
+        pc = pc + 4;
+        insns = insns + 1;
+
+        if want_trace and len(trace) < 64 {
+            push(trace, map{ pc: pc0, word: w, x0: x[0], x8: x[8], x16: x[16], sp: x[31] });
+        }
+
+        // NOP (0xD503201F)
+        if w == 0xD503201F {
+            // nop
+        } elif w == 0xD65F03C0 {
+            // RET (branch to x30)
+            if x[30] == SENTINEL_RET_VA or x[30] == 0 {
+                halted = true;
+                exit_code = x[0] & 255;
+            } else {
+                pc = x[30];
+            }
+        } elif (_shr(w, 21) & 0x7FF) == 0x6A0 and (w & 0x1F) == 1 {
+            // SVC #imm16 (0xD4000001 Linux/FreeBSD, 0xD4001001 macOS svc #0x80)
+            if os_name == "linux" {
+                let sc = x[8];
+                if sc == 64 {
+                    let s = _mem_read_ascii(mem, x[1], x[2]);
+                    if x[0] == 2 { stderr_buf = stderr_buf + s; } else { stdout_buf = stdout_buf + s; }
+                    x[0] = x[2];
+                } elif sc == 93 or sc == 94 {
+                    halted = true;
+                    exit_code = x[0] & 255;
+                } else { x[0] = 0; }
+            } elif os_name == "freebsd" {
+                let sc = x[8];
+                if sc == 4 {
+                    let s = _mem_read_ascii(mem, x[1], x[2]);
+                    if x[0] == 2 { stderr_buf = stderr_buf + s; } else { stdout_buf = stdout_buf + s; }
+                    x[0] = x[2];
+                } elif sc == 1 {
+                    halted = true;
+                    exit_code = x[0] & 255;
+                } else { x[0] = 0; }
+            } elif os_name == "macos" {
+                let sc = x[16];
+                if sc == 4 {
+                    let s = _mem_read_ascii(mem, x[1], x[2]);
+                    if x[0] == 2 { stderr_buf = stderr_buf + s; } else { stdout_buf = stdout_buf + s; }
+                    x[0] = x[2];
+                } elif sc == 1 {
+                    halted = true;
+                    exit_code = x[0] & 255;
+                } else { x[0] = 0; }
+            } else {
+                halted = true;
+                exit_code = x[0] & 255;
+            }
+        } elif (_shr(w, 23) & 0xFF) == 0xA5 or (_shr(w, 23) & 0xFF) == 0xE5 or (_shr(w, 23) & 0xFF) == 0x25 {
+            // MOVZ (0xD28=0x1A5 / 0x528=0xA5), MOVK (0xF28=0x1E5), MOVN (0x928=0x125)
+            let opc = _shr(w, 29) & 3;
+            let hw = _shr(w, 21) & 3;
+            let imm16 = _shr(w, 5) & 0xFFFF;
+            let rd = w & 0x1F;
+            let shift_mul = 1;
+            if hw == 1 { shift_mul = 65536; } elif hw == 2 { shift_mul = 4294967296; }
+            if rd < 31 {
+                if opc == 2 { x[rd] = imm16 * shift_mul; }          // MOVZ
+                elif opc == 3 { x[rd] = x[rd] + (imm16 * shift_mul); } // MOVK
+                elif opc == 0 { x[rd] = -(imm16 * shift_mul) - 1; } // MOVN
+            }
+        } elif (_shr(w, 24) & 0x7F) == 0x11 or (_shr(w, 24) & 0x7F) == 0x31 or (_shr(w, 24) & 0x7F) == 0x51 or (_shr(w, 24) & 0x7F) == 0x71 {
+            // ADD/ADDS/SUB/SUBS immediate
+            let is_sub = (_shr(w, 30) & 1) == 1;
+            let set_flags = (_shr(w, 29) & 1) == 1;
+            let sh = (_shr(w, 22) & 1) == 1;
+            let imm12 = _shr(w, 10) & 0xFFF;
+            if sh { imm12 = imm12 * 4096; }
+            let rn = _shr(w, 5) & 0x1F;
+            let rd = w & 0x1F;
+            let lhs = x[rn];
+            let res = if is_sub { lhs - imm12 } else { lhs + imm12 };
+            if set_flags {
+                f_z = res == 0; f_n = res < 0; f_c = lhs >= imm12; f_v = false;
+                if rd < 31 { x[rd] = res; }
+            } else {
+                x[rd] = res;
+            }
+        } elif (_shr(w, 24) & 0x7F) == 0x0B or (_shr(w, 24) & 0x7F) == 0x2B or (_shr(w, 24) & 0x7F) == 0x4B or (_shr(w, 24) & 0x7F) == 0x6B {
+            // ADD/ADDS/SUB/SUBS shifted register
+            let is_sub = (_shr(w, 30) & 1) == 1;
+            let set_flags = (_shr(w, 29) & 1) == 1;
+            let rm = _shr(w, 16) & 0x1F;
+            let rn = _shr(w, 5) & 0x1F;
+            let rd = w & 0x1F;
+            let lhs = if rn == 31 { 0 } else { x[rn] };
+            let rhs = if rm == 31 { 0 } else { x[rm] };
+            let res = if is_sub { lhs - rhs } else { lhs + rhs };
+            if set_flags { f_z = res == 0; f_n = res < 0; f_c = lhs >= rhs; f_v = false; }
+            if rd < 31 { x[rd] = res; }
+        } elif (_shr(w, 24) & 0x7F) == 0x2A or (_shr(w, 24) & 0x7F) == 0x0A or (_shr(w, 24) & 0x7F) == 0x4A {
+            // ORR (0xAA/0x2A), AND (0x8A/0x0A), EOR (0xCA/0x4A) shifted register
+            let opc = _shr(w, 29) & 3;
+            let rm = _shr(w, 16) & 0x1F;
+            let rn = _shr(w, 5) & 0x1F;
+            let rd = w & 0x1F;
+            let lhs = if rn == 31 { 0 } else { x[rn] };
+            let rhs = if rm == 31 { 0 } else { x[rm] };
+            if rd < 31 {
+                if opc == 0 { x[rd] = bit_and(to_int(lhs), to_int(rhs)); }
+                elif opc == 1 { x[rd] = bit_or(to_int(lhs), to_int(rhs)); }
+                elif opc == 2 { x[rd] = bit_xor(to_int(lhs), to_int(rhs)); }
+            }
+        } elif (_shr(w, 21) & 0x7FF) == 0x4D6 {
+            // Data-processing 2-source: UDIV (op2=2), SDIV (op2=3), LSLV (op2=8), LSRV (op2=9), ASRV (op2=10)
+            let op2 = _shr(w, 10) & 0x3F;
+            let rm = _shr(w, 16) & 0x1F;
+            let rn = _shr(w, 5) & 0x1F;
+            let rd = w & 0x1F;
+            let lhs = if rn == 31 { 0 } else { x[rn] };
+            let rhs = if rm == 31 { 0 } else { x[rm] };
+            if rd < 31 {
+                if op2 == 2 or op2 == 3 {
+                    x[rd] = if rhs == 0 { 0 } else { to_int(lhs / rhs) };
+                } elif op2 == 8 {
+                    let s = rhs & 63; let v = lhs; let si = 0;
+                    while si < s { v = v * 2; si = si + 1; }
+                    x[rd] = v;
+                } elif op2 == 9 or op2 == 10 {
+                    let s = rhs & 63; let v = lhs; let si = 0;
+                    while si < s { v = to_int(v / 2); si = si + 1; }
+                    x[rd] = v;
+                }
+            }
+        } elif (_shr(w, 21) & 0x7FF) == 0x4D4 {
+            // Conditional select: CSEL (o2=0), CSINC/CSET (o2=1), CSINV, CSNEG
+            let o2 = _shr(w, 10) & 3;
+            let cc = _shr(w, 12) & 0x0F;
+            let rm = _shr(w, 16) & 0x1F;
+            let rn = _shr(w, 5) & 0x1F;
+            let rd = w & 0x1F;
+            let lhs = if rn == 31 { 0 } else { x[rn] };
+            let rhs = if rm == 31 { 0 } else { x[rm] };
+            if rd < 31 {
+                if _arm64_cond(cc, f_n, f_z, f_c, f_v) {
+                    x[rd] = lhs;
+                } else {
+                    if o2 == 1 { x[rd] = rhs + 1; }
+                    else { x[rd] = rhs; }
+                }
+            }
+        } elif (_shr(w, 21) & 0x7FF) == 0x7C0 or (_shr(w, 21) & 0x7FF) == 0x7C2 {
+            // STUR (0xF8000000) / LDUR (0xF8400000) 64-bit signed imm9
+            let is_load = (_shr(w, 22) & 1) == 1;
+            let imm9 = _sign_ext(_shr(w, 12) & 0x1FF, 9);
+            let rn = _shr(w, 5) & 0x1F;
+            let rt = w & 0x1F;
+            let addr = x[rn] + imm9;
+            if is_load {
+                if rt < 31 { x[rt] = _mem_read_i64(mem, addr); }
+            } else {
+                _mem_write_i64(mem, addr, if rt == 31 { 0 } else { x[rt] });
+            }
+        } elif (_shr(w, 22) & 0x3FF) == 0x0E4 or (_shr(w, 22) & 0x3FF) == 0x0E5 {
+            // STRB (0x39000000) / LDRB (0x39400000) unsigned offset
+            let is_load = (_shr(w, 22) & 1) == 1;
+            let imm12 = _shr(w, 10) & 0xFFF;
+            let rn = _shr(w, 5) & 0x1F;
+            let rt = w & 0x1F;
+            let addr = x[rn] + imm12;
+            if is_load {
+                if rt < 31 { x[rt] = _mem_read_u8(mem, addr); }
+            } else {
+                _mem_write_u8(mem, addr, if rt == 31 { 0 } else { x[rt] & 255 });
+            }
+        } elif (_shr(w, 21) & 0x7FF) == 0x4D8 {
+            // MADD / MUL (0x9B000000)
+            let rm = _shr(w, 16) & 0x1F;
+            let ra = _shr(w, 10) & 0x1F;
+            let rn = _shr(w, 5) & 0x1F;
+            let rd = w & 0x1F;
+            let addend = if ra == 31 { 0 } else { x[ra] };
+            if rd < 31 { x[rd] = addend + (x[rn] * x[rm]); }
+        } elif (_shr(w, 26) & 0x3F) == 0x05 or (_shr(w, 26) & 0x3F) == 0x25 {
+            // B (0x14) / BL (0x94)
+            let is_link = (_shr(w, 31) & 1) == 1;
+            let imm26 = _sign_ext(w & 0x03FFFFFF, 26);
+            if is_link { x[30] = pc; }
+            pc = pc0 + (imm26 * 4);
+        } elif (_shr(w, 24) & 0xFF) == 0x54 {
+            // B.cond
+            let imm19 = _sign_ext(_shr(w, 5) & 0x7FFFF, 19);
+            let cc = w & 0x0F;
+            if _arm64_cond(cc, f_n, f_z, f_c, f_v) { pc = pc0 + (imm19 * 4); }
+        } elif (_shr(w, 24) & 0x7E) == 0x34 {
+            // CBZ / CBNZ
+            let is_nz = (_shr(w, 24) & 1) == 1;
+            let imm19 = _sign_ext(_shr(w, 5) & 0x7FFFF, 19);
+            let rt = w & 0x1F;
+            let v = if rt == 31 { 0 } else { x[rt] };
+            if (is_nz and v != 0) or ((not is_nz) and v == 0) { pc = pc0 + (imm19 * 4); }
+        } elif (_shr(w, 22) & 0x3FF) == 0x3E4 or (_shr(w, 22) & 0x3FF) == 0x3E5 {
+            // STR (0xF9000000) / LDR (0xF9400000) 64-bit unsigned offset
+            let is_load = (_shr(w, 22) & 1) == 1;
+            let imm12 = (_shr(w, 10) & 0xFFF) * 8;
+            let rn = _shr(w, 5) & 0x1F;
+            let rt = w & 0x1F;
+            let addr = x[rn] + imm12;
+            if is_load {
+                if rt < 31 { x[rt] = _mem_read_i64(mem, addr); }
+            } else {
+                let v = if rt == 31 { 0 } else { x[rt] };
+                _mem_write_i64(mem, addr, v);
+            }
+        } elif (_shr(w, 24) & 0x7F) == 0x10 {
+            // ADR xd, label
+            let immlo = _shr(w, 29) & 3;
+            let immhi = _shr(w, 5) & 0x7FFFF;
+            let imm21 = _sign_ext((immhi * 4) + immlo, 21);
+            let rd = w & 0x1F;
+            if rd < 31 { x[rd] = pc0 + imm21; }
+        } elif (_shr(w, 22) & 0x3F) == 0x26 or (_shr(w, 22) & 0x3F) == 0x27 or (_shr(w, 22) & 0x3F) == 0x22 or (_shr(w, 22) & 0x3F) == 0x23 {
+            // STP / LDP 64-bit (pre-index / post-index / signed offset)
+            let is_load = (_shr(w, 22) & 1) == 1;
+            let mode = _shr(w, 23) & 3; // 1=post, 2=offset, 3=pre
+            let imm7 = _sign_ext(_shr(w, 15) & 0x7F, 7) * 8;
+            let rt2 = _shr(w, 10) & 0x1F;
+            let rn = _shr(w, 5) & 0x1F;
+            let rt = w & 0x1F;
+            let addr = if mode == 1 { x[rn] } else { x[rn] + imm7 };
+            if is_load {
+                if rt < 31 { x[rt] = _mem_read_i64(mem, addr); }
+                if rt2 < 31 { x[rt2] = _mem_read_i64(mem, addr + 8); }
+            } else {
+                _mem_write_i64(mem, addr, if rt == 31 { 0 } else { x[rt] });
+                _mem_write_i64(mem, addr + 8, if rt2 == 31 { 0 } else { x[rt2] });
+            }
+            if mode == 1 or mode == 3 { x[rn] = x[rn] + imm7; }
+        } else {
+            halted = true;
+            trap = "unimplemented_arm64_word_" + str(w);
+        }
+    }
+
+    if (not halted) and insns >= budget {
+        trap = "budget_exhausted";
+    }
+
+    return map{
+        ok: halted and trap == "",
+        halted: halted,
+        trap: trap,
+        exit_code: exit_code,
+        stdout: stdout_buf,
+        stderr: stderr_buf,
+        instructions: insns,
+        cycles: insns,
+        registers: map{
+            x0: x[0], x1: x[1], x2: x[2], x3: x[3],
+            x8: x[8], x16: x[16], x29: x[29], x30: x[30],
+            sp: x[31], pc: pc
+        },
+        trace: trace
+    };
+}
+
+// ── 6. Unified Multi-OS Native Binary Emulator Entry Point ──────────────────
+
+fn emulate_native_binary(raw_bytes, opts = nil) {
+    let t0 = try time_ms() catch 0;
+    let img = inspect_and_load_binary(raw_bytes, opts);
+    if not img["ok"] {
+        return map{
+            ok: false,
+            version: MULTIOS_EMU_VERSION,
+            format: if map_has(img, "format") { img["format"] } else { "UNKNOWN" },
+            os: if map_has(img, "os") { img["os"] } else { "unknown" },
+            arch: if map_has(img, "arch") { img["arch"] } else { "unknown" },
+            wx_strict: if map_has(img, "wx_strict") { img["wx_strict"] } else { false },
+            emulated: true,
+            physical_host: false,
+            zero_external_tools: true,
+            error: img["error"]
+        };
+    }
+
+    let exec_res = if img["arch"] == "aarch64" {
+        exec_arm64(img, opts)
+    } else {
+        exec_x64(img, opts)
+    };
+    let t1 = try time_ms() catch t0;
+    let dt = if t1 > t0 { t1 - t0 } else { 1 };
+
+    return map{
+        ok: exec_res["ok"],
+        version: MULTIOS_EMU_VERSION,
+        format: img["format"],
+        os: img["os"],
+        arch: img["arch"],
+        entry_va: img["entry_va"],
+        binary_bytes: img["bytes_len"],
+        wx_strict: img["wx_strict"],
+        emulated: true,
+        physical_host: false,
+        zero_external_tools: true,
+        halted: exec_res["halted"],
+        trap: exec_res["trap"],
+        exit_code: exec_res["exit_code"],
+        stdout: exec_res["stdout"],
+        stderr: exec_res["stderr"],
+        instructions: exec_res["instructions"],
+        cycles: exec_res["cycles"],
+        elapsed_ms: dt,
+        registers: exec_res["registers"],
+        trace: exec_res["trace"]
+    };
+}
+
+export
+    MULTIOS_EMU_VERSION,
+    MULTIOS_EMU_FORMAT,
+    inspect_and_load_binary,
+    exec_x64,
+    exec_arm64,
+    emulate_native_binary;
