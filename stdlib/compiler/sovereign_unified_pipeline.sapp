@@ -15,12 +15,15 @@
 
 let SHA = import("stdlib:sha256_pb.sapp");
 let TXT = import("stdlib:core/text_primitives.sapp");
-let OWN = import("stdlib:compiler/sovereign_ownership_defer_verifier.sapp");
-let SIM = import("stdlib:compiler/sovereign_strict_int_mem_asm.sapp");
-let CON = import("stdlib:compiler/sovereign_contracts_bce.sapp");
-let LNK = import("stdlib:native/sovereign_unified_native_linker.sapp");
 
-let UNIFIED_PIPELINE_VERSION = "1.0.0";
+let UNIFIED_PIPELINE_VERSION = "1.1.0";
+
+// Zero-SPOF fault-isolated static lazy loaders (zero dynamic imports; acyclic graph preserved):
+// if any optional compiler/linker pass is unavailable, the rest of the pipeline continues safely.
+fn _lazy_own() { return try import("stdlib:compiler/sovereign_ownership_defer_verifier.sapp") catch nil; }
+fn _lazy_sim() { return try import("stdlib:compiler/sovereign_strict_int_mem_asm.sapp") catch nil; }
+fn _lazy_con() { return try import("stdlib:compiler/sovereign_contracts_bce.sapp") catch nil; }
+fn _lazy_lnk() { return try import("stdlib:native/sovereign_unified_native_linker.sapp") catch nil; }
 
 fn _core_canonical_map() {
     return map{
@@ -63,6 +66,8 @@ fn scan_source_profile(source) {
     let has_simd = false;
 
     let imports = [];
+    let eager_imports = 0;
+    let lazy_imports = 0;
     let seen_imports = map{};
     let functions = [];
     let dedup_hints = [];
@@ -100,6 +105,8 @@ fn scan_source_profile(source) {
                     if not map_has(seen_imports, mod_path) {
                         seen_imports[mod_path] = true;
                         push(imports, mod_path);
+                        if depth > 0 or str_contains(clean, "try ") { lazy_imports = lazy_imports + 1; }
+                        else { eager_imports = eager_imports + 1; }
                     }
                 }
             }
@@ -119,17 +126,18 @@ fn scan_source_profile(source) {
         let ws = TXT.split_code_words(hdr);
         if len(ws) >= 2 and (ws[0] == "fn" or (len(ws) >= 3 and ws[0] == "pub" and ws[1] == "fn")) {
             let fname = if ws[0] == "pub" { ws[2] } else { ws[1] };
-            let is_pub = ws[0] == "pub";
-            push(functions, map{ name: fname, line: lno, is_pub: is_pub, lines: 1 });
-            cur_fn_idx = len(functions) - 1;
-            if map_has(canonical, fname) {
-                // Only flag as duplication if it is not a tiny 1-line delegate wrapper
-                if not str_contains(clean, "TXT.") and not str_contains(clean, "BIN.") {
-                    push(dedup_hints, map{
-                        fn_name: fname,
-                        line: lno,
-                        canonical_replacement: canonical[fname]
-                    });
+            if len(fname) > 0 and TXT.is_ident_start(str_slice(fname, 0, 1)) {
+                let is_pub = ws[0] == "pub";
+                push(functions, map{ name: fname, line: lno, is_pub: is_pub, lines: 1 });
+                cur_fn_idx = len(functions) - 1;
+                if map_has(canonical, fname) {
+                    if not str_contains(clean, "TXT.") and not str_contains(clean, "BIN.") {
+                        push(dedup_hints, map{
+                            fn_name: fname,
+                            line: lno,
+                            canonical_replacement: canonical[fname]
+                        });
+                    }
                 }
             }
         } elif cur_fn_idx >= 0 and depth > 0 {
@@ -176,6 +184,12 @@ fn scan_source_profile(source) {
         fi = fi + 1;
     }
 
+    let is_zero_import_leaf = len(imports) == 0;
+    let spof_overcoupled = eager_imports > 8;
+    // Zero-SPOF Independence Rule: never advise adding new stdlib/core imports to a 0-import
+    // standalone leaf module unless it explicitly repeats >= 3 heavy canonical helpers!
+    let effective_dedup_hints = if is_zero_import_leaf and len(dedup_hints) < 3 { [] } else { dedup_hints };
+
     return map{
         source_sha256: SHA.sha256_hex(src),
         line_count: n_lines,
@@ -183,11 +197,16 @@ fn scan_source_profile(source) {
         functions_count: len(functions),
         functions: functions,
         imports_count: len(imports),
+        eager_imports_count: eager_imports,
+        lazy_imports_count: lazy_imports,
         imports: imports,
+        is_zero_import_leaf: is_zero_import_leaf,
+        spof_overcoupled: spof_overcoupled,
         branch_points: branch_points,
         max_fn_lines: max_fn_lines,
         oversized_fns: oversized_fns,
-        dedup_hints: dedup_hints,
+        dedup_hints: effective_dedup_hints,
+        raw_dedup_hints_count: len(dedup_hints),
         features: map{
             ownership: has_ownership,
             strict_int: has_strict_int,
@@ -270,7 +289,44 @@ fn _grade_from_score(score, has_errors) {
     return "D";
 }
 
-// Unified single-call compiler/verifier/linker orchestrator with smart cache skip.
+fn _run_optional_link_stage(link_target, ec, diagnostics, results) {
+    let lnk = _lazy_lnk();
+    if lnk == nil {
+        push(diagnostics, map{ pass: "unified_native_linker", severity: "error", code: "PASS_UNAVAILABLE", line: 0, detail: "Native linker module unavailable (fault-isolated)." });
+        return false;
+    }
+    if link_target == "all_8_targets" or link_target == "all-8" {
+        let r_mat = lnk.link_build_all_8_targets(ec);
+        results.linker = r_mat;
+        if not r_mat.ok {
+            push(diagnostics, map{ pass: "unified_native_linker", severity: "error", code: "LINK_MATRIX_FAIL", line: 0, detail: "One or more targets in 8-target strict-W^X matrix failed." });
+            return false;
+        }
+        return true;
+    }
+    let parts = str_split(link_target, "-");
+    let t_os = if len(parts) >= 1 { parts[0] } else { "linux" };
+    let t_arch = if len(parts) >= 2 { parts[1] } else { "x86_64" };
+    if t_arch == "x64" { t_arch = "x86_64"; }
+    if t_arch == "arm64" { t_arch = "aarch64"; }
+    let r_lnk = lnk.link_emit_executable(map{ os: t_os, arch: t_arch, exit_code: ec });
+    results.linker = map{
+        ok: r_lnk.ok,
+        target: TXT.opt_get(r_lnk, "target", link_target),
+        format: TXT.opt_get(r_lnk, "format", "UNKNOWN"),
+        binary_bytes_len: TXT.opt_get(r_lnk, "binary_bytes_len", 0),
+        strict_wx_zero_rwx: TXT.opt_get(r_lnk, "strict_wx_zero_rwx", false),
+        isa_verified: TXT.opt_get(r_lnk, "isa_verified", false),
+        audit_receipt_sha256: TXT.opt_get(r_lnk, "audit_receipt_sha256", "")
+    };
+    if not r_lnk.ok {
+        push(diagnostics, map{ pass: "unified_native_linker", severity: "error", code: "LINK_TARGET_FAIL", line: 0, detail: "Native strict-W^X linking failed for " + link_target });
+        return false;
+    }
+    return true;
+}
+
+// Unified single-call compiler/verifier/linker orchestrator with smart cache skip & Zero-SPOF isolation.
 fn run_unified_pipeline(spec) {
     let source = str(TXT.opt_get(spec, "source", ""));
     let profile_req = str(TXT.opt_get(spec, "profile", "standard"));
@@ -302,7 +358,6 @@ fn run_unified_pipeline(spec) {
     let asm_insns = TXT.opt_get(spec, "asm_instructions", []);
     let do_asm = len(asm_insns) > 0;
     let link_target = str_lower(str_trim(str(TXT.opt_get(spec, "link_target", ""))));
-    let do_link = len(link_target) > 0;
 
     let passes_executed = [];
     let diagnostics = [];
@@ -312,22 +367,28 @@ fn run_unified_pipeline(spec) {
 
     if do_own {
         push(passes_executed, "ownership_defer");
-        let r_own = OWN.verify_ownership_and_defer(map{ source: source, force_strict: pol.force_ownership or (TXT.opt_get(spec, "verify_ownership", false) == true) });
-        results.ownership = r_own;
-        if not r_own.ok {
-            all_ok = false;
-            let oi = 0;
-            while oi < len(r_own.errors) {
-                let e = r_own.errors[oi];
-                push(diagnostics, map{ pass: "ownership_defer", severity: "error", code: e.code, line: TXT.opt_get(e, "line", 0), detail: TXT.opt_get(e, "help", str(e.code)) });
-                oi = oi + 1;
+        let own_m = _lazy_own();
+        if own_m != nil {
+            let r_own = own_m.verify_ownership_and_defer(map{ source: source, force_strict: pol.force_ownership or (TXT.opt_get(spec, "verify_ownership", false) == true) });
+            results.ownership = r_own;
+            if not r_own.ok {
+                all_ok = false;
+                let oi = 0;
+                while oi < len(r_own.errors) {
+                    let e = r_own.errors[oi];
+                    push(diagnostics, map{ pass: "ownership_defer", severity: "error", code: e.code, line: TXT.opt_get(e, "line", 0), detail: TXT.opt_get(e, "help", str(e.code)) });
+                    oi = oi + 1;
+                }
             }
         }
     }
 
-    if do_int {
+    let sim_m: any = nil;
+    if do_int or do_mem or do_asm { sim_m = _lazy_sim(); }
+
+    if do_int and sim_m != nil {
         push(passes_executed, "strict_int");
-        let r_int = SIM.verify_strict_integers(map{ source: source, force_strict: pol.force_strict_int or (TXT.opt_get(spec, "verify_strict_int", false) == true) });
+        let r_int = sim_m.verify_strict_integers(map{ source: source, force_strict: pol.force_strict_int or (TXT.opt_get(spec, "verify_strict_int", false) == true) });
         results.strict_int = r_int;
         if not r_int.ok {
             all_ok = false;
@@ -340,9 +401,9 @@ fn run_unified_pipeline(spec) {
         }
     }
 
-    if do_mem {
+    if do_mem and sim_m != nil {
         push(passes_executed, "memory_modes");
-        let r_mem = SIM.verify_function_memory_modes(map{ source: source });
+        let r_mem = sim_m.verify_function_memory_modes(map{ source: source });
         results.memory_modes = r_mem;
         if not r_mem.ok {
             all_ok = false;
@@ -358,16 +419,9 @@ fn run_unified_pipeline(spec) {
             let fk = 0;
             while fk < len(fkeys) {
                 let fnm = fkeys[fk];
-                let md = r_mem.function_modes[fnm];
-                if md == "gc" {
+                if r_mem.function_modes[fnm] == "gc" {
                     all_ok = false;
-                    push(diagnostics, map{
-                        pass: "baremetal_nogc_gate",
-                        severity: "error",
-                        code: "BAREMETAL_FORBIDS_GC_FN",
-                        line: 0,
-                        detail: "Function '" + fnm + "' defaults to @gc; annotate @nogc or @arena for baremetal profile."
-                    });
+                    push(diagnostics, map{ pass: "baremetal_nogc_gate", severity: "error", code: "BAREMETAL_FORBIDS_GC_FN", line: 0, detail: "Function '" + fnm + "' defaults to @gc; annotate @nogc or @arena for baremetal profile." });
                 }
                 fk = fk + 1;
             }
@@ -376,32 +430,28 @@ fn run_unified_pipeline(spec) {
 
     if do_con {
         push(passes_executed, "formal_contracts_bce");
-        let r_con = CON.verify_source_contracts(source, map{});
-        results.contracts_bce = map{
-            ok: r_con.ok,
-            opted_in: TXT.opt_get(r_con, "opted_in", false),
-            obligations_proved: TXT.opt_get(r_con, "obligations_proved", 0),
-            obligations_total: TXT.opt_get(r_con, "obligations_total", 0),
-            obligations_failed: TXT.opt_get(r_con, "obligations_failed", 0),
-            bce_elided_count: TXT.opt_get(r_con, "bce_elided_count", 0),
-            bce_sites_total: TXT.opt_get(r_con, "bce_sites_total", 0),
-            certificate_sha256: TXT.opt_get(r_con, "certificate_sha256", "")
-        };
-        if not r_con.ok {
-            all_ok = false;
-            push(diagnostics, map{
-                pass: "formal_contracts_bce",
-                severity: "error",
-                code: "CONTRACT_OBLIGATION_FAILED",
-                line: 0,
-                detail: "One or more formal contract/bounds obligations failed verification."
-            });
+        let con_m = _lazy_con();
+        if con_m != nil {
+            let r_con = con_m.verify_source_contracts(source, map{});
+            results.contracts_bce = map{
+                ok: r_con.ok, opted_in: TXT.opt_get(r_con, "opted_in", false),
+                obligations_proved: TXT.opt_get(r_con, "obligations_proved", 0),
+                obligations_total: TXT.opt_get(r_con, "obligations_total", 0),
+                obligations_failed: TXT.opt_get(r_con, "obligations_failed", 0),
+                bce_elided_count: TXT.opt_get(r_con, "bce_elided_count", 0),
+                bce_sites_total: TXT.opt_get(r_con, "bce_sites_total", 0),
+                certificate_sha256: TXT.opt_get(r_con, "certificate_sha256", "")
+            };
+            if not r_con.ok {
+                all_ok = false;
+                push(diagnostics, map{ pass: "formal_contracts_bce", severity: "error", code: "CONTRACT_OBLIGATION_FAILED", line: 0, detail: "One or more formal contract/bounds obligations failed verification." });
+            }
         }
     }
 
-    if do_asm {
+    if do_asm and sim_m != nil {
         push(passes_executed, "checked_inline_asm");
-        let r_asm = SIM.asm_verify_and_encode(map{
+        let r_asm = sim_m.asm_verify_and_encode(map{
             arch: str(TXT.opt_get(spec, "asm_arch", "x86_64")),
             allow_ring0: TXT.opt_get(spec, "allow_ring0", pol.name == "baremetal"),
             clobbers: TXT.opt_get(spec, "asm_clobbers", []),
@@ -419,37 +469,15 @@ fn run_unified_pipeline(spec) {
         }
     }
 
-    if do_link {
+    if len(link_target) > 0 {
         push(passes_executed, "unified_native_linker");
-        let ec = to_int(TXT.opt_get(spec, "exit_code", 42));
-        if link_target == "all_8_targets" or link_target == "all-8" {
-            let r_mat = LNK.link_build_all_8_targets(ec);
-            results.linker = r_mat;
-            if not r_mat.ok {
-                all_ok = false;
-                push(diagnostics, map{ pass: "unified_native_linker", severity: "error", code: "LINK_MATRIX_FAIL", line: 0, detail: "One or more targets in 8-target strict-W^X matrix failed." });
-            }
-        } else {
-            let parts = str_split(link_target, "-");
-            let t_os = if len(parts) >= 1 { parts[0] } else { "linux" };
-            let t_arch = if len(parts) >= 2 { parts[1] } else { "x86_64" };
-            if t_arch == "x64" { t_arch = "x86_64"; }
-            if t_arch == "arm64" { t_arch = "aarch64"; }
-            let r_lnk = LNK.link_emit_executable(map{ os: t_os, arch: t_arch, exit_code: ec });
-            results.linker = map{
-                ok: r_lnk.ok,
-                target: TXT.opt_get(r_lnk, "target", link_target),
-                format: TXT.opt_get(r_lnk, "format", "UNKNOWN"),
-                binary_bytes_len: TXT.opt_get(r_lnk, "binary_bytes_len", 0),
-                strict_wx_zero_rwx: TXT.opt_get(r_lnk, "strict_wx_zero_rwx", false),
-                isa_verified: TXT.opt_get(r_lnk, "isa_verified", false),
-                audit_receipt_sha256: TXT.opt_get(r_lnk, "audit_receipt_sha256", "")
-            };
-            if not r_lnk.ok {
-                all_ok = false;
-                push(diagnostics, map{ pass: "unified_native_linker", severity: "error", code: "LINK_TARGET_FAIL", line: 0, detail: "Native strict-W^X linking failed for " + link_target });
-            }
+        if not _run_optional_link_stage(link_target, to_int(TXT.opt_get(spec, "exit_code", 42)), diagnostics, results) {
+            all_ok = false;
         }
+    }
+
+    if scan.spof_overcoupled {
+        push(warnings, map{ code: "SPOF_HIGH_IMPORT_FANOUT", line: 1, detail: "Module imports " + str(scan.imports_count) + " dependencies (>8); consider decoupling into leaf modules." });
     }
 
     // Hygiene & deduplication warnings (non-blocking)
@@ -509,6 +537,8 @@ fn audit_codebase_duplication(files_map) {
     let fn_locations = map{};
     let core_dedup = [];
     let oversized_all = [];
+    let spof_overcoupled_files = [];
+    let zero_import_leaves = 0;
     let total_lines = 0;
     let total_fns = 0;
 
@@ -518,6 +548,8 @@ fn audit_codebase_duplication(files_map) {
         let sc = scan_source_profile(files_map[p]);
         total_lines = total_lines + sc.line_count;
         total_fns = total_fns + sc.functions_count;
+        if sc.is_zero_import_leaf { zero_import_leaves = zero_import_leaves + 1; }
+        if sc.spof_overcoupled { push(spof_overcoupled_files, map{ file: p, imports: sc.imports_count }); }
 
         let fi = 0;
         while fi < len(sc.functions) {
@@ -561,6 +593,9 @@ fn audit_codebase_duplication(files_map) {
         ok: true,
         version: UNIFIED_PIPELINE_VERSION,
         files_audited: len(paths),
+        zero_import_leaves_count: zero_import_leaves,
+        spof_overcoupled_files_count: len(spof_overcoupled_files),
+        spof_overcoupled_files: spof_overcoupled_files,
         total_lines: total_lines,
         total_functions: total_fns,
         core_dedup_opportunities_count: len(core_dedup),
