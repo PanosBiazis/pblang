@@ -2,12 +2,12 @@
 
 <img src="assets/brand/icon.svg" width="96" height="96" alt="PBLang icon" />
 
-# PBLang `6.6.0`
+# PBLang `6.8.0`
 
-**Self-Hosting, Zero-Dependency Universal Programming Language (`.sapp`) — `Proof-Carrying Dual-ISA Apex` Era**  
-*One clean language from `8-bit` MCUs and bare-metal `Ring-0` OS kernels to Desktop, Mobile, Web, AI & Quantum (`Q0 → Q3`) — now with Opt-In Formal Function Contracts (`//@requires`/`//@ensures`/`//@invariant`/`//@bounds`) + Proof-Driven BCE and Dual-ISA (`x86-64` & `ARM64`) ELF64 Binary Verification.*
+**Self-Hosting, Zero-Dependency Universal Programming Language (`.sapp`) — `Sovereign Stage-4 & Zero-SPOF` Era**  
+*One clean language from `8-bit` MCUs and bare-metal `Ring-0` OS kernels to Desktop, Mobile, Web, AI & Quantum (`Q0 → Q3`) — now with Stage-4 SSA+LSRA+AVX2/ARM64 `0`-libc Native Optimizer, Pure-`PBLang` Autograd/Ternary Engine, Universal UI Vision/Temporal/Privacy QA `v3.0`, Zero-SPOF A/B + Golden-LTS Anti-Cascade Resilience, Opt-In Formal Contracts (`//@requires`/`//@ensures`/`//@invariant`/`//@bounds`), and Dual-ISA (`x86-64` & `ARM64`) ELF64 Binary Verification.*
 
-[![Release](https://img.shields.io/badge/release-v6.6.0-0A84FF?style=for-the-badge)](https://github.com/PanosBiazis/pblang/releases/tag/v6.6.0)
+[![Release](https://img.shields.io/badge/release-v6.8.0-0A84FF?style=for-the-badge)](https://github.com/PanosBiazis/pblang/releases/tag/v6.8.0)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0_%2B_NOTICE-2EA043?style=for-the-badge)](LICENSE)
 [![Cheat Sheet](https://img.shields.io/badge/Cheat_Sheet-Humans_%26_LLMs-10B981?style=for-the-badge)](CHEATSHEET.md)
 [![Benchmarks](https://img.shields.io/badge/Benchmarks-All_108_Workloads_%C3%97_17_Languages_(All_Resources)-F59E0B?style=for-the-badge)](docs/BENCHMARKS.md)
@@ -22,7 +22,7 @@
 
 ## Overview
 
-Created and architected by **Panagiotis (Panos) Biazis ([@PanosBiazis](https://github.com/PanosBiazis))**, **PBLang `6.6.0` (`Proof-Carrying Dual-ISA Apex`)** is a sovereign, self-hosting programming language and runtime designed for clarity, compact zero-libc native code generation across **every OS and silicon era**, opt-in compile-time formal contracts (`//@requires`/`//@ensures`/`//@invariant`/`//@assert`/`//@bounds` discharged via `tac_auto_super` with Proof-Driven Bounds-Check Elimination certificates) plus zero-dependency Dual-ISA (`x86-64` & `ARM64`) ELF64 `W^X`/encoding/branch-bounds/privilege verification (`pbc --verify`, `pbprove verify_contracts`, `pbprove verify_isa`), post-LLVM equality-saturation optimization across all 8 silicon eras and all 10 execution backends, cross-OS multi-resource & aggregate total-sweep dominance certification, anti-TOCTOU + 6-class CWE hardening, decoupled reuse, landmark formal mathematical verification (**`PBMathlib 507/507`, `0 sorry`**), visual beauty, hardware-near-peak speed, friendly non-intrusive security & privacy (including scoped, time-bounded, SHA-256 audited overrides for authorized Blue/Red-Team security labs without ambient vulnerabilities), and extreme portability—with **zero Rust, Python, or Node.js runtime prerequisites**.
+Created and architected by **Panagiotis (Panos) Biazis ([@PanosBiazis](https://github.com/PanosBiazis))**, **PBLang `6.8.0` (`Sovereign Stage-4 & Zero-SPOF`)** is a sovereign, self-hosting programming language and runtime designed for clarity, compact zero-libc native code generation across **every OS and silicon era**, opt-in compile-time formal contracts (`//@requires`/`//@ensures`/`//@invariant`/`//@assert`/`//@bounds` discharged via `tac_auto_super` with Proof-Driven Bounds-Check Elimination certificates) plus zero-dependency Dual-ISA (`x86-64` & `ARM64`) ELF64 `W^X`/encoding/branch-bounds/privilege verification (`pbc --verify`, `pbprove verify_contracts`, `pbprove verify_isa`), post-LLVM equality-saturation optimization across all 8 silicon eras and all 10 execution backends, cross-OS multi-resource & aggregate total-sweep dominance certification, anti-TOCTOU + 6-class CWE hardening, decoupled reuse, landmark formal mathematical verification (**`PBMathlib 507/507`, `0 sorry`**), visual beauty, hardware-near-peak speed, friendly non-intrusive security & privacy (including scoped, time-bounded, SHA-256 audited overrides for authorized Blue/Red-Team security labs without ambient vulnerabilities), and extreme portability—with **zero Rust, Python, or Node.js runtime prerequisites**.
 
 > **Full Open Benchmark & All-Resource Telemetry Dossier (All 108 Workloads, Zero Omissions, Zero Cherry-Picking):** Read **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)** for complete same-clock benchmark results across **all 108 workloads (`[1]..[108]`)**, **17 programming languages**, and **all 10 `PBLang` backends** — including full `min/med/avg/max` CPU, Peak RSS, Page Faults (`85×–300×` fewer!), Context Switches, Binary Size, Energy/Thermal, Storage, GPU/TPU, UI/Browser Paint, `PBMathlib 507/507`, **and every workload where competitors are still ahead**.
 
@@ -32,8 +32,9 @@ Write `.sapp` once and emit ultra-compact zero-libc static x86-64 ELF64 executab
 
 ## Current Status & Verified Scope
 
-- **Verified & Live Today (`v6.6.0`)**:
-  - Zero-dependency portable host CLI (`pblang 6.6.0`, Stage-3 C99 zero-Rust bootstrap VM + Stage-4 pure-PBLang self-hosted compiler/runtime emitters).
+- **Verified & Live Today (`v6.8.0`)**:
+  - Zero-dependency portable host CLI (`pblang 6.8.0`, Stage-3 C99 zero-Rust bootstrap VM + Stage-4 pure-PBLang self-hosted compiler/runtime emitters, `sovereign_pure_runtime.sapp` `165 KB` 0-libc static ELF64 with closures/decimals/try-catch/imports).
+  - Zero-SPOF Anti-Cascade Resilience (`stdlib/core/sovereign_zero_spof_resilience.sapp`, `tools/sovereign_zero_spof_manager.sapp`) & Universal UI Vision/Temporal/Privacy QA `v3.0` (`stdlib/ui/sovereign_ui_vision_temporal_qa.sapp`, 0 C / 0 Python / 0 FFmpeg).
   - Pure-PBLang compiler tooling (`tools/pbc.sapp`, `tools/pbnoograph.sapp`, `tools/pbprove.sapp`, `tools/pbtest_isolated.sapp`, `tools/pbreuse_audit.sapp`, `tools/pbdoctor.sapp`), opt-in formal contracts (`//@requires`/`//@ensures`/`//@invariant`/`//@bounds`) with fail-closed BCE, Dual-ISA (`x86-64` & `ARM64`) ELF64 static verification, strict `W^X` (`0` RWX segments), and `PBMathlib 507/507` (`0 sorry`).
   - Native Linux `x86-64` execution and benchmarks (documented transparently in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md), including workloads where other toolchains are still ahead); universal cross-compiled binaries verified via release packaging and emulated verification (`tools/verify_universal_release_emulated.sapp`).
   - Local quantum statevector, Clifford, and QEC simulation plus `OpenQASM 3.0` / `Cirq` / `Qiskit` export bridges.

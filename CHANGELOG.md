@@ -1,3 +1,21 @@
+## [6.8.0] - 2026-12-29
+
+### Added (`Sovereign Stage-4 & Zero-SPOF` — 100% Pure `PBLang` `.sapp`)
+- **Stage-4 Native SSA+LSRA+AVX2/ARM64 Optimizer & `165 KB` 0-Libc Pure Runtime (`stdlib/compiler/stage4_ssa_native_opt.sapp`, `tools/pb_stage4_build.sapp`, `stdlib/devtools/sovereign_pure_runtime.sapp`):**
+  - 5-pass SSA optimizer (SCCP, Strength Reduction, CSE, DCE, LICM/TCO), Poletto-Sarkar LSRA, dynamic `0`-C/`0`-`libc` `W^X` ELF64 emitters (`x86_64` AVX2/SSE2 + `ARM64`), first-class lexical closures, 1e6 fixed-point decimals, `try/catch/throw`, and `--sandbox` fail-closed `import()`.
+- **Sovereign Zero-PyTorch Autograd & `1.58-bit` Ternary Engine (`stdlib/ai/sovereign_autograd_engine.sapp`):**
+  - Reverse-mode autograd (MLP/RMSNorm/SiLU/GELU/CE/Causal Self-Attention), Transformer LM training, `1.58-bit` TWN-ALS QAT, fail-closed `PBW5` `mul=0` kernels, and PTX `sm_120` / SPIR-V 1.6 emitters.
+- **Zero-SPOF Anti-Cascade Resilience Engine (`stdlib/core/sovereign_zero_spof_resilience.sapp`, `tools/sovereign_zero_spof_manager.sapp`):**
+  - Immutable A/B + `golden_lts` runtime slots with `< 10 ms` atomic rollback, per-service blast-radius decoupling, Dual-Engine independent diversity oracle (`Retained VM` + `Golden LTS` + `165 KB` 0-libc seed), per-app circuit breakers, and 4-device fleet readiness audits.
+- **Universal UI Vision, Temporal Motion & Privacy QA Suite `v3.0.0` (`stdlib/ui/sovereign_ui_vision_temporal_qa.sapp`, 0 C / 0 Python / 0 FFmpeg):**
+  - 9 hermetic engines: Privacy Capture Shield (PII/Luhn/token/pixel blackout + CaMeL UI/OCR/BiDi barrier), Temporal 60 FPS/Flicker/Tearing/Jerk/Banding QA + Pure-`PBLang` HUD-labeled Filmstrip PNG encoder, WCAG 2.1 AA/AAA & 3-type CVD layout auditor, E2E Input-to-Photon & Golden-Frame Diff PNG verifier, Aesthetic Simplicity Design Critic + Greek Mojibake guard, Cross-Device Parity Matrix, Resource Ergonomics Eco-Tier Governor, Live HTML/CSS Autonomous Fix-Planner (`A+..F`), and Multi-Architecture Sovereignty SPOF Scanner.
+- **Native `ct_eq`, `PBKDF2-SHA256`, `LUT4 mul=0` & Stratum 39–43 AI Stdlib Closure (`stdlib/ai/noo_*.sapp`).**
+
+## [6.7.0] - 2026-12-24
+
+### Added & Fixed (`Security-Hardened Stratum-11`)
+- Closed `VULN-PB-001/002`, added `--allow-fs-dir` jail, Linguist `.sapp` grammar, Ed25519 `pbpkg` Registry, CaMeL 6-Sink IFC, Titans/MIRAS memory, offline PBW supply-chain pinning, and ESP32 Xtensa LX6 packager.
+
 ## [6.6.0] - 2026-12-20
 
 ### Added (100% Pure `PBLang` `.sapp`: **`Proof-Carrying Dual-ISA Apex`** — Opt-In `requires`/`ensures`/`invariant`/`bounds` Compile Gate + Proof-Driven BCE via `tac_auto_super` & Dual-ISA `x86-64`/`ARM64` ELF64 `W^X`/Encoding/Branch-Bounds Verifier)
