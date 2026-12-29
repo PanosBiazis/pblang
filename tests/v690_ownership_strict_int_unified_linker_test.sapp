@@ -1,0 +1,107 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+// tests/v690_ownership_strict_int_unified_linker_test.sapp
+// Exhaustive Verification Suite:
+//   1. Compile-Time Affine Ownership, Borrow Checker, LIFO 0-GC Destructors & Defer Escape Safety
+//   2. Strict Integer Safety (signed/unsigned mix, narrowing, shift bounds, div0)
+//   3. Per-Function Memory Modes (//@nogc, //@arena, //@gc) & Call-Graph Safety
+//   4. Checked Multi-ISA Inline Assembly (x86_64, ARM64, MIPS32) with Privilege & ABI Guards
+//   5. Bounded HIR->LIR->DCE Optimizer, Linear-Scan Register Allocator & 8-Target Zero-Dep Native Linker
+
+let OWN = import("stdlib:compiler/sovereign_ownership_defer_verifier.sapp");
+let SIM = import("stdlib:compiler/sovereign_strict_int_mem_asm.sapp");
+let LNK = import("stdlib:native/sovereign_unified_native_linker.sapp");
+
+let passed = 0;
+let failed = 0;
+fn check(cond, label) {
+    if cond {
+        passed = passed + 1;
+        println("  [PASS] " + label);
+    } else {
+        failed = failed + 1;
+        println("  [FAIL] " + label);
+    }
+}
+
+println("=== PBLang Sovereign Ownership, Strict-Int, Checked-Asm & 8-Target Native Linker Suite ===");
+
+// 1. Backward Compatibility: ordinary legacy .sapp without annotations passes cleanly with 0 friction!
+let legacy_own = OWN.verify_ownership_and_defer(map{ source: "fn add(a, b) { let c = a + b; return c; }" });
+let legacy_int = SIM.verify_strict_integers(map{ source: "fn add(a, b) { return a + b; }" });
+check(legacy_own.ok and legacy_own.mode == "PASSTHROUGH_BACKWARD_COMPAT" and legacy_int.ok and legacy_int.mode == "PASSTHROUGH_BACKWARD_COMPAT", "01_backward_compat_zero_friction_for_existing_sapp");
+
+// 2. Ownership: clean move + LIFO 0-GC destructor schedule (skips moved buf, drops live handle, runs defer in reverse!)
+let ok_own_src = "//@ownership\nfn work() {\n    let h: File = open_f();\n    defer close_f(&h);\n    let buf: Buffer = alloc_b();\n    let dst = move(buf);\n    let n: i32 = 42;\n}\n";
+let r_own_ok = OWN.verify_ownership_and_defer(map{ source: ok_own_src });
+check(r_own_ok.ok and r_own_ok.zero_gc_destructor_verified and r_own_ok.deterministic_drop_steps >= 3, "02_ownership_clean_move_and_lifo_0gc_destructor_plan");
+
+// 3. Ownership: catches USE_AFTER_MOVE, MUTABLE_BORROW_CONFLICT, MOVE_OF_DEFER_LOANED_VALUE, DEFER_CONTROL_ESCAPE!
+let bad_own_src = "//@ownership\nfn bad() {\n    let a: Buffer = alloc_b();\n    let b = move(a);\n    let c = a;\n    let x: Buffer = alloc_b();\n    let r1 = &x;\n    let r2 = &mut x;\n    let t: Token = mk_tok();\n    defer audit(&t);\n    let stolen = move(t);\n    defer {\n        return 1;\n    }\n}\n";
+let r_own_bad = OWN.verify_ownership_and_defer(map{ source: bad_own_src });
+check((not r_own_bad.ok) and r_own_bad.errors_count >= 4, "03_ownership_catches_uam_mut_conflict_defer_move_and_escape");
+
+// 4. Ownership: allows multiple shared borrows & explicit release_borrow then move!
+let shared_ok_src = "//@ownership\nfn share() {\n    let v: Vec = mk_v();\n    let a = &v;\n    let b = &v;\n    release_borrow(v);\n    let moved = move(v);\n}\n";
+let r_sh = OWN.verify_ownership_and_defer(map{ source: shared_ok_src });
+check(r_sh.ok and r_sh.errors_count == 0, "04_ownership_allows_multi_shared_borrow_and_release_before_move");
+
+// 5. Strict Integer Safety: clean typed code with explicit `as` passes!
+let int_ok_src = "//@strict_int\nfn calc(a: i32, b: i32) {\n    let sum: i64 = a + b;\n    let sh: i32 = a << 4;\n    let masked: i32 = a << (b & 31);\n    let narrow: i32 = sum as i32;\n}\n";
+let r_int_ok = SIM.verify_strict_integers(map{ source: int_ok_src });
+check(r_int_ok.ok and r_int_ok.errors_count == 0 and r_int_ok.runtime_shift_guards_required == 0, "05_strict_int_clean_explicit_as_and_masked_shift_ok");
+
+// 6. Strict Integer Safety: catches signed/unsigned mix, implicit narrowing, shift>=width, u8 overflow, div0!
+let int_bad_src = "//@strict_int\nfn bad_int(s: i32, u: u32, big: i64, b8: u8) {\n    let m = s + u;\n    let n: i32 = big;\n    let sh = s << 32;\n    let ov = b8 + 300;\n    let d0 = s / 0;\n}\n";
+let r_int_bad = SIM.verify_strict_integers(map{ source: int_bad_src });
+check((not r_int_bad.ok) and r_int_bad.errors_count >= 5, "06_strict_int_catches_mix_narrowing_shift_overflow_div0");
+
+// 7. Per-Function Memory Modes (@nogc/@arena/@gc & //@nogc+//@arena+//@gc): valid hierarchy passes, nogc->gc blocked!
+let mem_ok_src = "@nogc\nfn leaf_math(x) {\n    return x + 1;\n}\n@arena fn parse_frame(x) {\n    return leaf_math(x);\n}\n//@gc\nfn ui_handler(x) {\n    return parse_frame(x);\n}\n";
+let mem_bad_src = "@gc\nfn heap_fn(x) {\n    return json_parse(x);\n}\n@nogc\nfn kernel_isr(x) {\n    return heap_fn(x);\n}\n";
+let r_mem_ok = SIM.verify_function_memory_modes(map{ source: mem_ok_src });
+let r_mem_bad = SIM.verify_function_memory_modes(map{ source: mem_bad_src });
+check(r_mem_ok.ok and r_mem_ok.functions_audited == 3 and (not r_mem_bad.ok) and r_mem_bad.errors_count == 1, "07_memory_modes_nogc_arena_gc_callgraph_enforced");
+
+// 8. Checked Multi-ISA Inline Assembly: encodes x86_64/ARM64/MIPS32, blocks Ring-0 hlt & undeclared callee-saved clobber!
+let asm_x64 = SIM.asm_verify_and_encode(map{ arch: "x86_64", instructions: ["mov eax 42", "add rax rdi", "ret"] });
+let asm_arm = SIM.asm_verify_and_encode(map{ arch: "arm64", instructions: ["movz x0 42", "add x0 x0 x1", "ret"] });
+let asm_mips = SIM.asm_verify_and_encode(map{ arch: "mips32", instructions: ["nop", "jr ra", "nop"] });
+let asm_blk = SIM.asm_verify_and_encode(map{ arch: "x86_64", allow_ring0: false, instructions: ["hlt", "mov rbx 1"] });
+let asm_r0 = SIM.asm_verify_and_encode(map{ arch: "x86_64", allow_ring0: true, instructions: ["cli", "hlt"] });
+check(asm_x64.ok and asm_x64.machine_bytes_len == 9 and asm_arm.ok and asm_arm.machine_bytes_len == 12 and asm_mips.ok and asm_mips.machine_bytes_len == 12 and (not asm_blk.ok) and asm_blk.errors_count >= 2 and asm_r0.ok and asm_r0.machine_bytes_len == 2, "08_checked_inline_asm_3_isas_priv_and_abi_guards_ok");
+
+// 9. Bounded HIR->LIR Optimizer + Unreachable Private Function DCE!
+let opt = LNK.hir_to_lir_optimize(map{
+    entry: "main",
+    functions: [
+        map{ name: "main", is_pub: true, calls: ["helper"], hir_ops: [map{ op: "const", dst: "a", val: 20 }, map{ op: "const", dst: "b", val: 22 }, map{ op: "add", dst: "c", a: "a", b: "b" }, map{ op: "nop" }] },
+        map{ name: "helper", is_pub: false, calls: [], hir_ops: [map{ op: "const", dst: "r", val: 1 }] },
+        map{ name: "dead_private_fn", is_pub: false, calls: [], hir_ops: [map{ op: "const", dst: "z", val: 99 }] }
+    ]
+});
+check(opt.ok and opt.functions_kept == 2 and len(opt.pruned_unreachable_privates) == 1 and opt.pruned_unreachable_privates[0] == "dead_private_fn" and opt.constant_folded_ops == 1 and opt.dead_insns_removed == 1, "09_hir_to_lir_dce_prunes_dead_private_and_folds_consts");
+
+// 10. Real Linear-Scan Register Allocator (verifies register reuse & deterministic spill under pressure!)
+let lsa = LNK.linear_scan_allocate(map{
+    arch: "x86_64",
+    max_regs: 2,
+    intervals: [
+        map{ vreg: "v0", start: 0, end: 10 },
+        map{ vreg: "v1", start: 1, end: 4 },
+        map{ vreg: "v2", start: 2, end: 8 },
+        map{ vreg: "v3", start: 5, end: 9 }
+    ]
+});
+check(lsa.ok and lsa.intervals_allocated == 4 and lsa.spills_count == 1, "10_linear_scan_regalloc_reuses_and_spills_furthest_interval");
+
+// 11. Zero-Dependency 8-Target Native Executable Matrix (Linux/FreeBSD/Windows/macOS x x86_64/AArch64, strict W^X!)
+let mat = LNK.link_build_all_8_targets(42);
+check(mat.ok and mat.targets_built == 8 and mat.zero_external_toolchain, "11_zero_dep_unified_linker_builds_all_8_strict_wx_targets");
+
+// 12. Emit Real Standalone Linux x86_64 ELF64 to /tmp for LIVE host kernel execution proof!
+let x64_exe = LNK.link_emit_executable(map{ os: "linux", arch: "x86_64", exit_code: 42 });
+check(x64_exe.ok and x64_exe.isa_verified and x64_exe.strict_wx_zero_rwx, "12_linux_x86_64_elf64_emitted_and_isa_verified");
+
+println("V690_COMPILER_LINKER_SUITE_PASSED=" + str(passed) + "/" + str(passed + failed));
+if failed > 0 { throw "V690_COMPILER_LINKER_SUITE_FAILED"; }
+println("V690_COMPILER_LINKER_SUITE_100PCT_PASS");

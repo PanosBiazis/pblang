@@ -1,0 +1,464 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
+//
+// stdlib/compiler/sovereign_strict_int_mem_asm.sapp — PBLang v6.9.0
+// 1. Strict Integer Safety Verifier (Zero Silent Signed/Unsigned Mix, Zero Implicit Narrowing,
+//    Compile-Time & Runtime Shift-Width Bounds 0..width-1, Division/Modulo-By-Zero Guard)
+// 2. Per-Function Explicit Memory Modes (`//@nogc`, `//@arena`, `//@gc`) with Call-Graph Enforcement
+// 3. Checked Multi-ISA Inline Assembly Verifier & Machine-Code Encoder (`x86_64`, `ARM64`, `MIPS32`)
+//    with Ring-0 Privilege Gate & ABI Callee-Saved Register Guard (Zero External Assembler!)
+//
+// 100% Pure PBLang (.sapp). Sandbox-safe. 100% Backward-Compatible (opt-in via `//@` pragmas).
+
+let SHA = import("stdlib:sha256_pb.sapp");
+
+let STRICT_INT_MEM_ASM_VERSION = "1.0.0";
+
+fn _opt(m, k, fb) {
+    if m == nil or type(m) != "map" { return fb; }
+    if map_has(m, k) and m[k] != nil { return m[k]; }
+    return fb;
+}
+
+fn _int_type_info(tname) {
+    let t = str_lower(str_trim(str(tname)));
+    if t == "i8"  { return map{ known: true, signed: true,  bits: 8  }; }
+    if t == "i16" { return map{ known: true, signed: true,  bits: 16 }; }
+    if t == "i32" { return map{ known: true, signed: true,  bits: 32 }; }
+    if t == "i64" { return map{ known: true, signed: true,  bits: 64 }; }
+    if t == "u8"  { return map{ known: true, signed: false, bits: 8  }; }
+    if t == "u16" { return map{ known: true, signed: false, bits: 16 }; }
+    if t == "u32" { return map{ known: true, signed: false, bits: 32 }; }
+    if t == "u64" { return map{ known: true, signed: false, bits: 64 }; }
+    return map{ known: false, signed: true, bits: 64 };
+}
+
+fn _is_int_lit(tok) {
+    let s = str_trim(str(tok));
+    if len(s) == 0 { return false; }
+    let i = if str_starts_with(s, "-") { 1 } else { 0 };
+    if i >= len(s) { return false; }
+    while i < len(s) {
+        let c = strcharcodeat(str_slice(s, i, i + 1), 0);
+        if c < 48 or c > 57 { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn _split_words(s) {
+    let norm = str_replace(str_replace(str_replace(str_replace(str_replace(str(s), ";", " "), ",", " "), "(", " ( "), ")", " ) "), ":", " : ");
+    let raw = str_split(norm, " ");
+    let out = [];
+    let i = 0;
+    while i < len(raw) {
+        let w = str_trim(raw[i]);
+        if len(w) > 0 { push(out, w); }
+        i = i + 1;
+    }
+    return out;
+}
+
+// ── 1. Strict Integer Safety Verifier ────────────────────────────────────────
+
+fn verify_strict_integers(spec) {
+    let source = str(_opt(spec, "source", ""));
+    let force_strict = _opt(spec, "force_strict", false);
+    let enabled = force_strict or str_contains(source, "//@strict_int");
+    if not enabled {
+        return map{
+            ok: true,
+            version: STRICT_INT_MEM_ASM_VERSION,
+            mode: "PASSTHROUGH_BACKWARD_COMPAT",
+            errors_count: 0,
+            errors: [],
+            runtime_shift_guards_required: 0,
+            mul_ops: 0
+        };
+    }
+
+    let lines = str_split(source, "\n");
+    let var_types = map{};
+    let errors = [];
+    let runtime_shift_guards = 0;
+
+    let li = 0;
+    while li < len(lines) {
+        let lno = li + 1;
+        let ln = str_trim(lines[li]);
+        if len(ln) == 0 or str_starts_with(ln, "//") { li = li + 1; continue; }
+        let ws = _split_words(ln);
+        if len(ws) == 0 { li = li + 1; continue; }
+
+        // Parse typed function parameters: fn name ( a : i32 b : u32 )
+        if ws[0] == "fn" {
+            let pi = 2;
+            while pi + 2 < len(ws) {
+                if ws[pi + 1] == ":" {
+                    let ti = _int_type_info(ws[pi + 2]);
+                    if ti.known { var_types[ws[pi]] = ti; }
+                }
+                pi = pi + 1;
+            }
+        }
+
+        // Parse typed local declaration: let x : i32 = ...
+        let target_var = "";
+        let target_ti = map{ known: false, signed: true, bits: 64 };
+        let rhs_idx = 0;
+        if (ws[0] == "let" or ws[0] == "var" or ws[0] == "const") and len(ws) >= 4 and ws[2] == ":" {
+            target_var = ws[1];
+            target_ti = _int_type_info(ws[3]);
+            if target_ti.known { var_types[target_var] = target_ti; }
+            let eq = 4;
+            while eq < len(ws) and ws[eq] != "=" { eq = eq + 1; }
+            rhs_idx = eq + 1;
+        }
+
+        // Check explicit `as <type>` cast presence on line
+        let has_explicit_as = str_contains(ln, " as ");
+
+        // Check binary integer operators on line
+        let wi = rhs_idx;
+        let expr_bits = 0;
+        let expr_signed = true;
+        let expr_known = false;
+
+        while wi < len(ws) {
+            let op = ws[wi];
+            if (op == "+" or op == "-" or op == "*" or op == "/" or op == "%" or op == "<" or op == ">" or op == "<=" or op == ">=" or op == "==" or op == "!=") and wi > 0 and wi + 1 < len(ws) {
+                let lhs = ws[wi - 1];
+                let rhs = ws[wi + 1];
+                // Constant div/mod by zero check
+                if (op == "/" or op == "%") and _is_int_lit(rhs) and to_int(rhs) == 0 {
+                    push(errors, map{ code: "CONST_DIV_OR_MOD_BY_ZERO", line: lno, op: op, help: "Division or modulo by literal zero is forbidden." });
+                }
+                let l_has = map_has(var_types, lhs);
+                let r_has = map_has(var_types, rhs);
+                if l_has and r_has and (not has_explicit_as) {
+                    let lt = var_types[lhs];
+                    let rt = var_types[rhs];
+                    if lt.signed != rt.signed {
+                        push(errors, map{
+                            code: "SIGNED_UNSIGNED_MIX_FORBIDDEN",
+                            line: lno,
+                            lhs: lhs,
+                            rhs: rhs,
+                            help: "Mixed signed/unsigned operands (" + lhs + " " + op + " " + rhs + ") rejected; convert explicitly with 'as'."
+                        });
+                    } else {
+                        expr_known = true;
+                        expr_signed = lt.signed;
+                        expr_bits = if lt.bits > rt.bits { lt.bits } else { rt.bits };
+                    }
+                } elif l_has and _is_int_lit(rhs) {
+                    let lt = var_types[lhs];
+                    let v = to_int(rhs);
+                    if (not lt.signed) and v < 0 {
+                        push(errors, map{ code: "NEGATIVE_LITERAL_FOR_UNSIGNED", line: lno, symbol: lhs, literal: v, help: "Negative literal cannot be combined with unsigned '" + lhs + "'." });
+                    }
+                    if lt.bits == 8 and (not lt.signed) and v > 255 {
+                        push(errors, map{ code: "LITERAL_OVERFLOWS_TYPE_WIDTH", line: lno, symbol: lhs, literal: v, help: "Literal " + str(v) + " overflows u8 (0..255)." });
+                    }
+                    expr_known = true; expr_signed = lt.signed; expr_bits = lt.bits;
+                }
+            }
+            // Checked shift bounds: `x << k` or `x >> k` must satisfy 0 <= k < bitwidth!
+            if (op == "<<" or op == ">>") and wi > 0 and wi + 1 < len(ws) {
+                let lhs = ws[wi - 1];
+                let rhs = ws[wi + 1];
+                let bits = if map_has(var_types, lhs) { var_types[lhs].bits } else { 64 };
+                if _is_int_lit(rhs) {
+                    let sc = to_int(rhs);
+                    if sc < 0 or sc >= bits {
+                        push(errors, map{
+                            code: "SHIFT_COUNT_OUT_OF_RANGE",
+                            line: lno,
+                            symbol: lhs,
+                            shift: sc,
+                            max_allowed: bits - 1,
+                            help: "Shift count " + str(sc) + " is outside valid range 0.." + str(bits - 1) + " for " + str(bits) + "-bit integer."
+                        });
+                    }
+                } else {
+                    // Non-constant shift requires emitted runtime bounds check unless masked by (bits - 1)
+                    if not str_contains(ln, "& " + str(bits - 1)) {
+                        runtime_shift_guards = runtime_shift_guards + 1;
+                    }
+                }
+            }
+            wi = wi + 1;
+        }
+
+        // Check direct narrowing assignment `let small: i32 = big_i64;` without `as`
+        if target_ti.known and (not has_explicit_as) {
+            if expr_known and expr_bits > target_ti.bits {
+                push(errors, map{
+                    code: "IMPLICIT_NARROWING_FORBIDDEN",
+                    line: lno,
+                    target: target_var,
+                    from_bits: expr_bits,
+                    to_bits: target_ti.bits,
+                    help: "Narrowing from " + str(expr_bits) + "-bit to " + str(target_ti.bits) + "-bit requires explicit 'as'."
+                });
+            } elif rhs_idx < len(ws) and map_has(var_types, ws[rhs_idx]) and (rhs_idx + 1 >= len(ws) or ws[rhs_idx + 1] == ";") {
+                let src_ti = var_types[ws[rhs_idx]];
+                if src_ti.bits > target_ti.bits {
+                    push(errors, map{
+                        code: "IMPLICIT_NARROWING_FORBIDDEN",
+                        line: lno,
+                        target: target_var,
+                        from_bits: src_ti.bits,
+                        to_bits: target_ti.bits,
+                        help: "Narrowing '" + ws[rhs_idx] + "' into '" + target_var + "' requires explicit 'as'."
+                    });
+                } elif src_ti.signed != target_ti.signed {
+                    push(errors, map{
+                        code: "SIGNED_UNSIGNED_MIX_FORBIDDEN",
+                        line: lno,
+                        target: target_var,
+                        source_sym: ws[rhs_idx],
+                        help: "Assigning mismatched signedness into '" + target_var + "' requires explicit 'as'."
+                    });
+                }
+            }
+        }
+        li = li + 1;
+    }
+
+    return map{
+        ok: len(errors) == 0,
+        version: STRICT_INT_MEM_ASM_VERSION,
+        mode: "STRICT_INTEGER_SAFETY",
+        errors_count: len(errors),
+        errors: errors,
+        runtime_shift_guards_required: runtime_shift_guards,
+        audit_receipt_sha256: SHA.sha256_hex("strict_int|" + str(len(errors)) + "|" + str(runtime_shift_guards)),
+        mul_ops: 0
+    };
+}
+
+// ── 2. Per-Function Explicit Memory Modes (`//@nogc`, `//@arena`, `//@gc`) ───
+
+fn verify_function_memory_modes(spec) {
+    let source = str(_opt(spec, "source", ""));
+    let lines = str_split(source, "\n");
+    let fn_modes = map{};
+    let fn_calls = map{};
+    let fn_lines = map{};
+    let pending_mode = "gc"; // default preserves 100% backward compatibility
+    let cur_fn = "";
+    let depth = 0;
+    let gc_only_builtins = ["json_parse", "str_split", "fs_read", "http_get"];
+    let errors = [];
+
+    let li = 0;
+    while li < len(lines) {
+        let lno = li + 1;
+        let ln = str_trim(lines[li]);
+        if str_starts_with(ln, "//@nogc") or ln == "@nogc" { pending_mode = "nogc"; li = li + 1; continue; }
+        if str_starts_with(ln, "//@arena") or ln == "@arena" { pending_mode = "arena"; li = li + 1; continue; }
+        if str_starts_with(ln, "//@gc") or ln == "@gc" { pending_mode = "gc"; li = li + 1; continue; }
+        if str_starts_with(ln, "@nogc ") { pending_mode = "nogc"; ln = str_trim(str_slice(ln, 6, len(ln))); }
+        elif str_starts_with(ln, "@arena ") { pending_mode = "arena"; ln = str_trim(str_slice(ln, 7, len(ln))); }
+        elif str_starts_with(ln, "@gc ") { pending_mode = "gc"; ln = str_trim(str_slice(ln, 4, len(ln))); }
+
+        let ws = _split_words(ln);
+        if len(ws) >= 2 and (ws[0] == "fn" or (len(ws) >= 3 and ws[0] == "pub" and ws[1] == "fn")) {
+            let fname = if ws[0] == "pub" { ws[2] } else { ws[1] };
+            cur_fn = fname;
+            fn_modes[fname] = pending_mode;
+            fn_calls[fname] = [];
+            fn_lines[fname] = lno;
+            pending_mode = "gc";
+        }
+
+        if len(cur_fn) > 0 and not str_starts_with(ln, "//") {
+            let i = 0;
+            while i + 1 < len(ws) {
+                if ws[i + 1] == "(" and ws[i] != cur_fn and ws[i] != "if" and ws[i] != "while" and ws[i] != "fn" and ws[i] != "return" {
+                    push(fn_calls[cur_fn], map{ callee: ws[i], line: lno });
+                }
+                i = i + 1;
+            }
+        }
+        if str_contains(ln, "{") { depth = depth + 1; }
+        if str_contains(ln, "}") {
+            if depth > 0 { depth = depth - 1; }
+            if depth == 0 { cur_fn = ""; }
+        }
+        li = li + 1;
+    }
+
+    // Verify call-graph memory-mode invariants:
+    //   - `nogc` may ONLY call `nogc` (and never GC-allocating builtins)
+    //   - `arena` may call `nogc` or `arena` (never unbounded `gc` heap functions)
+    let fnames = map_keys(fn_modes);
+    let fi = 0;
+    while fi < len(fnames) {
+        let caller = fnames[fi];
+        let cmode = fn_modes[caller];
+        let calls = fn_calls[caller];
+        let ci = 0;
+        while ci < len(calls) {
+            let c = calls[ci];
+            let callee = c.callee;
+            if cmode == "nogc" {
+                let gi = 0;
+                while gi < len(gc_only_builtins) {
+                    if callee == gc_only_builtins[gi] {
+                        push(errors, map{ code: "NOGC_CALLS_GC_BUILTIN", caller: caller, callee: callee, line: c.line, help: "Mark function //@arena or //@gc, or replace '" + callee + "' with zero-alloc primitive." });
+                    }
+                    gi = gi + 1;
+                }
+                if map_has(fn_modes, callee) and fn_modes[callee] != "nogc" {
+                    push(errors, map{ code: "NOGC_CALLS_NON_NOGC_FN", caller: caller, callee: callee, callee_mode: fn_modes[callee], line: c.line, help: "//@nogc function '" + caller + "' cannot call //@" + fn_modes[callee] + " function '" + callee + "'." });
+                }
+            } elif cmode == "arena" {
+                if map_has(fn_modes, callee) and fn_modes[callee] == "gc" {
+                    push(errors, map{ code: "ARENA_CALLS_UNBOUNDED_GC_FN", caller: caller, callee: callee, line: c.line, help: "//@arena function '" + caller + "' cannot call unbounded //@gc function '" + callee + "'." });
+                }
+            }
+            ci = ci + 1;
+        }
+        fi = fi + 1;
+    }
+
+    return map{
+        ok: len(errors) == 0,
+        version: STRICT_INT_MEM_ASM_VERSION,
+        functions_audited: len(fnames),
+        function_modes: fn_modes,
+        errors_count: len(errors),
+        errors: errors,
+        audit_receipt_sha256: SHA.sha256_hex("mem_modes|" + str(len(fnames)) + "|" + str(len(errors))),
+        mul_ops: 0
+    };
+}
+
+// ── 3. Checked Multi-ISA Inline Assembly Verifier & Machine-Code Encoder ─────
+
+fn _le_push(out, val, nbytes) {
+    let v = to_int(val);
+    let i = 0;
+    while i < nbytes {
+        let b = v % 256;
+        if b < 0 { b = b + 256; }
+        push(out, b);
+        v = to_int((v - b) / 256);
+        i = i + 1;
+    }
+}
+
+fn _be_push(out, val, nbytes) {
+    let tmp = [];
+    _le_push(tmp, val, nbytes);
+    let i = nbytes - 1;
+    while i >= 0 { push(out, tmp[i]); i = i - 1; }
+}
+
+fn asm_verify_and_encode(spec) {
+    let arch = str_lower(str(_opt(spec, "arch", "x86_64"))); // x86_64 | arm64 | mips32
+    let allow_ring0 = _opt(spec, "allow_ring0", false);
+    let declared_clobbers = _opt(spec, "clobbers", []);
+    let insns = _opt(spec, "instructions", []);
+
+    let priv_ops = ["hlt", "cli", "sti", "wrmsr", "rdmsr", "lgdt", "lidt", "invlpg", "inb", "outb", "msr", "eret", "smc", "hvc", "mtc0"];
+    let x64_callee_saved = ["rbx", "rbp", "r12", "r13", "r14", "r15"];
+    let arm_callee_saved = ["x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x29", "x30"];
+    let mips_callee_saved = ["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "ra", "sp"];
+
+    let errors = [];
+    let bytes = [];
+    let encoded_count = 0;
+
+    let i = 0;
+    while i < len(insns) {
+        let raw = str_trim(str(insns[i]));
+        let low = str_lower(raw);
+        let parts = _split_words(low);
+        if len(parts) == 0 { i = i + 1; continue; }
+        let mn = parts[0];
+
+        // 1. Privilege gate
+        let is_priv = false;
+        let pi = 0;
+        while pi < len(priv_ops) { if mn == priv_ops[pi] { is_priv = true; } pi = pi + 1; }
+        if is_priv and (not allow_ring0) {
+            push(errors, map{ code: "PRIVILEGED_OPCODE_BLOCKED", index: i, insn: raw, help: "Privileged instruction '" + mn + "' requires explicit //@ring0 capability." });
+            i = i + 1;
+            continue;
+        }
+
+        // 2. Callee-saved ABI clobber check on destination register (parts[1]; skip read-only branch/return ops like jr!)
+        if len(parts) >= 2 and mn != "ret" and mn != "nop" and mn != "syscall" and mn != "svc" and mn != "jr" {
+            let dst = parts[1];
+            let cs_list = if arch == "arm64" { arm_callee_saved } elif arch == "mips32" { mips_callee_saved } else { x64_callee_saved };
+            let is_cs = false;
+            let ci = 0;
+            while ci < len(cs_list) { if dst == cs_list[ci] { is_cs = true; } ci = ci + 1; }
+            if is_cs {
+                let declared = false;
+                let di = 0;
+                while di < len(declared_clobbers) { if str_lower(str(declared_clobbers[di])) == dst { declared = true; } di = di + 1; }
+                if not declared {
+                    push(errors, map{ code: "UNDECLARED_CALLEE_SAVED_CLOBBER", index: i, reg: dst, arch: arch, help: "Declare '" + dst + "' in clobbers or use a caller-saved scratch register." });
+                }
+            }
+        }
+
+        // 3. Direct Pure-PBLang machine-code emission (0 external assembler!)
+        if arch == "x86_64" {
+            if mn == "nop" { push(bytes, 0x90); encoded_count = encoded_count + 1; }
+            elif mn == "ret" { push(bytes, 0xC3); encoded_count = encoded_count + 1; }
+            elif mn == "syscall" { push(bytes, 0x0F); push(bytes, 0x05); encoded_count = encoded_count + 1; }
+            elif mn == "pause" { push(bytes, 0xF3); push(bytes, 0x90); encoded_count = encoded_count + 1; }
+            elif mn == "xor" and len(parts) >= 3 and parts[1] == "eax" and parts[2] == "eax" { push(bytes, 0x31); push(bytes, 0xC0); encoded_count = encoded_count + 1; }
+            elif mn == "mov" and len(parts) >= 3 and parts[1] == "eax" and _is_int_lit(parts[2]) { push(bytes, 0xB8); _le_push(bytes, to_int(parts[2]), 4); encoded_count = encoded_count + 1; }
+            elif mn == "mov" and len(parts) >= 3 and parts[1] == "edi" and _is_int_lit(parts[2]) { push(bytes, 0xBF); _le_push(bytes, to_int(parts[2]), 4); encoded_count = encoded_count + 1; }
+            elif mn == "add" and len(parts) >= 3 and parts[1] == "rax" and parts[2] == "rdi" { push(bytes, 0x48); push(bytes, 0x01); push(bytes, 0xF8); encoded_count = encoded_count + 1; }
+            elif mn == "hlt" and allow_ring0 { push(bytes, 0xF4); encoded_count = encoded_count + 1; }
+            elif mn == "cli" and allow_ring0 { push(bytes, 0xFA); encoded_count = encoded_count + 1; }
+            else { push(errors, map{ code: "UNSUPPORTED_CHECKED_ASM_INSN", index: i, arch: arch, insn: raw }); }
+        } elif arch == "arm64" {
+            if mn == "nop" { _le_push(bytes, 0xD503201F, 4); encoded_count = encoded_count + 1; }
+            elif mn == "ret" { _le_push(bytes, 0xD65F03C0, 4); encoded_count = encoded_count + 1; }
+            elif mn == "svc" { _le_push(bytes, 0xD4000001, 4); encoded_count = encoded_count + 1; }
+            elif mn == "movz" and len(parts) >= 3 and parts[1] == "x0" and _is_int_lit(parts[2]) {
+                let imm = to_int(parts[2]) % 65536;
+                _le_push(bytes, 0xD2800000 + (imm * 32), 4);
+                encoded_count = encoded_count + 1;
+            } elif mn == "add" and len(parts) >= 4 and parts[1] == "x0" and parts[2] == "x0" and parts[3] == "x1" {
+                _le_push(bytes, 0x8B010000, 4); encoded_count = encoded_count + 1;
+            } else { push(errors, map{ code: "UNSUPPORTED_CHECKED_ASM_INSN", index: i, arch: arch, insn: raw }); }
+        } elif arch == "mips32" {
+            if mn == "nop" { _be_push(bytes, 0x00000000, 4); encoded_count = encoded_count + 1; }
+            elif mn == "syscall" { _be_push(bytes, 0x0000000C, 4); encoded_count = encoded_count + 1; }
+            elif mn == "jr" and len(parts) >= 2 and parts[1] == "ra" { _be_push(bytes, 0x03E00008, 4); encoded_count = encoded_count + 1; }
+            else { push(errors, map{ code: "UNSUPPORTED_CHECKED_ASM_INSN", index: i, arch: arch, insn: raw }); }
+        } else {
+            push(errors, map{ code: "UNKNOWN_TARGET_ARCH", index: i, arch: arch });
+        }
+        i = i + 1;
+    }
+
+    return map{
+        ok: len(errors) == 0,
+        version: STRICT_INT_MEM_ASM_VERSION,
+        arch: arch,
+        allow_ring0: allow_ring0,
+        instructions_encoded: encoded_count,
+        machine_bytes_len: len(bytes),
+        machine_bytes: bytes,
+        errors_count: len(errors),
+        errors: errors,
+        zero_external_assembler: true,
+        audit_receipt_sha256: SHA.sha256_hex("asm|" + arch + "|" + str(encoded_count) + "|" + str(len(errors))),
+        mul_ops: 0
+    };
+}
+
+export
+    STRICT_INT_MEM_ASM_VERSION,
+    verify_strict_integers,
+    verify_function_memory_modes,
+    asm_verify_and_encode;
